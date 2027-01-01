@@ -61,7 +61,7 @@ for (const width of [320, 390, 768, 1280]) {
   });
 }
 
-test("mobile More navigation closes on selection, Escape, history and breakpoint changes", async ({ page }) => {
+test("phone workflow: More navigation closes on selection, Escape, history and breakpoint changes", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.route("**/api/v1/**", installMockApi([]));
   await page.goto("/");
@@ -176,7 +176,7 @@ test("invalid appearance and unavailable storage retain usable session choices",
   await expect(page.locator("html")).toHaveAttribute("data-bs-theme", "light");
 });
 
-test("mobile forms, row actions and direct diagnostic buttons preserve request mappings", async ({ page }) => {
+test("phone workflow: forms, row actions and direct diagnostic buttons preserve request mappings", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 });
   const requests: RecordedApiRequest[] = [];
   await page.route("**/api/v1/**", installMockApi(requests));

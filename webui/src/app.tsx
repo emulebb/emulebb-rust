@@ -75,6 +75,7 @@ import {
   UploadsView,
   type ActionNotice,
   type EventStreamStatus,
+  type LinkAttempt,
   type SearchViewProps
 } from "./views";
 import { UpdateWarning } from "./components";
@@ -125,6 +126,17 @@ const pollingEventStreamStatus: EventStreamStatus = {
   pollIntervalMs: REFRESH_INTERVAL_MS,
   retryIntervalMs: EVENT_STREAM_RETRY_MS
 };
+
+// Never put a link, a filename or server error text on the signed-out screen.
+function interruptedLinks(attempt: LinkAttempt | null): string {
+  if (!attempt || attempt.controller.signal.aborted) return "";
+  const { position, total } = attempt;
+  const check = `Session expired. After signing in, check link ${position} of ${total} in Downloads before trying again.`;
+  if (position === total) return check;
+  return position + 1 === total
+    ? `${check} Link ${total} was not attempted.`
+    : `${check} Links ${position + 1}–${total} were not attempted.`;
+}
 
 export function App({ appearance }: { appearance: Appearance }) {
   const [appearancePreference, setAppearancePreference] = useState(appearance.getPreference);
@@ -191,6 +203,8 @@ export function App({ appearance }: { appearance: Appearance }) {
   const [authError, setAuthError] = useState("");
   const [authAttempt, setAuthAttempt] = useState(0);
   const [storageWarning, setStorageWarning] = useState("");
+  const linkAttempt = useRef<LinkAttempt | null>(null);
+  const [linkWarning, setLinkWarning] = useState("");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [downloadPreview, setDownloadPreview] = useState<DownloadSummary[] | null>(null);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -321,7 +335,11 @@ export function App({ appearance }: { appearance: Appearance }) {
           setCapabilities(nextCapabilities);
           const authenticated = session.current.signal;
           client.setApiKey(apiKey, () => {
-            if (!cancelled && !authenticated.aborted) logOut();
+            if (cancelled || authenticated.aborted) return;
+            // Another request can lose the session while a create is outstanding.
+            const warning = interruptedLinks(linkAttempt.current);
+            logOut();
+            setLinkWarning(warning);
           });
           setAuthState("authenticated");
           setMessage(authAttempt > 0 ? "API key verified" : "");
@@ -646,6 +664,9 @@ export function App({ appearance }: { appearance: Appearance }) {
 
   const resetSession = () => {
     session.current.abort();
+    linkAttempt.current?.controller.abort();
+    linkAttempt.current = null;
+    setLinkWarning("");
     session.current = new AbortController();
     searchDownloads.reset();
     setAuthState("checking");
@@ -840,6 +861,13 @@ export function App({ appearance }: { appearance: Appearance }) {
     }
   };
   const downloadsProps = {
+    onLinkAttempt: (attempt: LinkAttempt) => {
+      if (sessionSignal.aborted) throw new OperationCancelledError();
+      linkAttempt.current = attempt;
+      return () => {
+        if (linkAttempt.current === attempt) linkAttempt.current = null;
+      };
+    },
     categories, client, run, refreshGeneration: downloadGeneration, downloadId: route.downloadId,
     onSelectDownload: (id: string | null) => navigate({ tab: "downloads", downloadId: id ?? undefined }),
     onDownloadRemoved: (id: string) => {
@@ -860,6 +888,7 @@ export function App({ appearance }: { appearance: Appearance }) {
         </div>
         {authError && <div class="notice alert alert-danger">{authError}</div>}
         {storageWarning && <div class="notice alert alert-warning">{storageWarning}</div>}
+        {linkWarning && <div role="alert" class="notice alert alert-warning">{linkWarning}</div>}
         <form
           class="auth-form"
           onSubmit={(event) => {

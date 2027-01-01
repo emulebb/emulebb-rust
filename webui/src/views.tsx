@@ -110,6 +110,12 @@ export type RunFunction = <T>(
 
 export { OperationCancelledError };
 
+export type LinkAttempt = {
+  controller: AbortController;
+  position: number;
+  total: number;
+};
+
 type LinkOutcome = {
   name: string;
   status: "Queued" | "Already present" | "Canceled" | "Failed" | "Not attempted" | "Saved" | "Check downloads";
@@ -119,7 +125,11 @@ type LinkOutcome = {
 
 /** Only confirmed per-link failures are independent. A lost reply, overloaded
  * listener or expired session stops this submission before the next write. */
-async function submitLinks(client: RestClient, links: string[], stopped: boolean, category: string, signal: AbortSignal) {
+async function submitLinks(
+  { client, onLinkAttempt }: Pick<DownloadsViewProps, "client" | "onLinkAttempt">,
+  links: string[], stopped: boolean, category: string, controller: AbortController,
+) {
+  const { signal } = controller;
   const rows: LinkOutcome[] = [];
   const retry: string[] = [];
   let stop = false;
@@ -135,6 +145,7 @@ async function submitLinks(client: RestClient, links: string[], stopped: boolean
       try {
         const reply = await createDownloadWithChoice(async (redownload) => {
           if (signal.aborted) throw new OperationCancelledError();
+          const finish = onLinkAttempt?.({ controller, position: rows.length + 1, total: links.length });
           try {
             return await client.postWithStatus<DownloadSummary>("downloads", {
               source: { type: "ed2k-link", link }, intent: stopped ? "stopped" : "started", category: category || null, redownload,
@@ -142,6 +153,8 @@ async function submitLinks(client: RestClient, links: string[], stopped: boolean
           } catch (caught) {
             if (signal.aborted) throw new OperationCancelledError();
             throw caught;
+          } finally {
+            finish?.();
           }
         });
         rows.push({ name, status: reply.status === 201 ? "Queued" : "Already present" });
@@ -376,6 +389,7 @@ export type DownloadsViewProps = {
   downloadId?: string;
   onSelectDownload?: (id: string | null) => void;
   onDownloadRemoved?: (id: string) => void;
+  onLinkAttempt?: (attempt: LinkAttempt) => () => void;
 };
 
 const downloadColumnLabels = {
@@ -555,7 +569,7 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     setLinkResults([]);
     consumeHandoff();
     try {
-      const { rows, retry } = await submitLinks(props.client, links, stoppedCreate, linkCategory, controller.signal);
+      const { rows, retry } = await submitLinks(props, links, stoppedCreate, linkCategory, controller);
       if (controller.signal.aborted) throw new OperationCancelledError();
       setLinkResults(rows);
       setEd2kLinks(retry.join("\n"));

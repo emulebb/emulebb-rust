@@ -281,6 +281,43 @@ for (const [layout, width] of [["desktop", 1280], ["phone workflow", 390]] as co
   });
 }
 
+test("phone workflow identifies skipped links after a session expires without retaining the paste", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.addInitScript(() => sessionStorage.setItem("emulebb.webui.apiKey", "sample-key"));
+  const mock = installMockApi([]);
+  const links = [1, 2, 3, 4].map(n => `ed2k://|file|Private-${n}.bin|42|${String(n).repeat(32)}|/`);
+  const writes: string[] = [];
+  await page.route("**/api/v1/**", route => {
+    const request = route.request();
+    if (request.method() !== "POST" || new URL(request.url()).pathname !== "/api/v1/downloads") return mock(route);
+    writes.push(request.postDataJSON().source.link);
+    if (writes.length === 1) return route.fulfill({ status: 201, json: { data: mockDownloadFixture()[0] } });
+    return route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: links[1] } } });
+  });
+  await page.goto("/downloads");
+  const toggle = page.getByRole("button", { name: "Add eD2K links", exact: true });
+  const input = page.getByRole("textbox", { name: "eD2K links" });
+  await toggle.click();
+  await input.fill(links.join("\n"));
+  await page.getByRole("button", { name: "Add links", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Connect to the local daemon" })).toBeVisible();
+  expect(writes).toEqual(links.slice(0, 2));
+  await expect(input).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("Private-");
+  const warning = page.getByRole("alert").filter({ hasText: "Session expired" });
+  await expect(warning).toContainText("check link 2 of 4 in Downloads");
+  await expect(warning).toContainText("Links 3–4 were not attempted");
+  await expectNoOverflow(page);
+  expect(await page.evaluate(() => sessionStorage.getItem("emulebb.webui.apiKey"))).toBeNull();
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain("Private-");
+  await page.getByLabel("API key", { exact: true }).fill("replacement");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await toggle.click();
+  await expect(input).toHaveValue("");
+  await expect(warning).toHaveCount(0);
+  expect(writes).toEqual(links.slice(0, 2));
+});
+
 test("phone workflow rejects the removed mobile URLs", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 640 });
   await page.route("**/api/v1/**", installMockApi([]));

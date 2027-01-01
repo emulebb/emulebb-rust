@@ -526,7 +526,9 @@ def render_notes(
             "VPN Guard in Block mode with allowed public IP networks still uses STUN and HTTPS.",
             "- **Adding downloads.** Set a destination for pasted links or files from a peer. Start them "
             "immediately or leave them stopped. Review each outcome. If the category disappears, choose a "
-            "new destination before retrying unresolved items. Retries skip files already queued.",
+            "new destination before retrying unresolved items. If your session expires during a paste, "
+            "note which link was interrupted and which links were skipped. Sign in and check **Downloads** "
+            "before pasting the remaining links again.",
             "- **Transfer progress.** Check **Sources** and the wait reason for a job. The client can try known "
             "peers while discovery continues, negotiate another eligible download on an existing connection and "
             "keep unrelated source replies and uploads active. When the availability of a partial file is "

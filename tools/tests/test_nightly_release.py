@@ -358,6 +358,8 @@ class TestNightlyNotes(unittest.TestCase):
                     self.assertIn("retries the scan", notes)
                     self.assertIn("pasted links or files from a peer", notes)
                     self.assertIn("retrying unresolved items", notes)
+                    self.assertIn("which link was interrupted and which links were skipped", notes)
+                    self.assertIn("check **Downloads** before pasting", notes)
                     self.assertIn("another eligible copy", notes)
                     self.assertIn("New upload requests recheck", notes)
                     self.assertIn("Hidden WebUI tabs pause routine reads", notes)
