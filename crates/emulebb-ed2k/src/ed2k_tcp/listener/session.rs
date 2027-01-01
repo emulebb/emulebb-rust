@@ -1041,7 +1041,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 // held for A (requested_file_hash is mutable and overwritten by
                 // every file-touching handler). Still close the connection when
                 // the peer signals end for the file it is currently working on.
-                let ends_slot = upload.upload_queue.slot_file_hash() == ended_hash;
+                let ends_slot = upload.upload_queue.observe_end_of_download(ended_hash);
                 if ends_slot {
                     upload.upload_queue.note_close_reason("end_of_download");
                     upload.release(transfer_runtime).await;
@@ -1162,17 +1162,14 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 ).await;
                 valid_buddy_activity = disposition != secure_ident::SignatureDisposition::Malformed;
                 if disposition == secure_ident::SignatureDisposition::VerdictChanged
-                    && !upload.upload_queue
-                    .complete_pending_tcp_ask(
+                    && let Some(reply) = upload.upload_queue.complete_pending_tcp_ask(
                         transfer_runtime,
                         upload.peer_upload_identity.clone(),
                         peer_secure_ident.verified_browse_key(),
-                    )
-                    .await
+                        true,
+                    ).await
                 {
-                    let _ = upload.upload_queue
-                        .refresh_peer_state(transfer_runtime, &upload.peer_upload_identity)
-                        .await;
+                    transport.write_all_diagnostic("listener", peer_addr, "queue_ranking", &reply).await?;
                 }
             }
             (OP_EMULEPROT, OP_PUBLICIP_REQ) => {

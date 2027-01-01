@@ -279,10 +279,10 @@ impl PeerUploadFacet {
         upload_context: Option<&Ed2kPeerUploadContext>,
         peer_secure_ident: &Ed2kPeerSecureIdentState,
         verdict: PeerSecureIdentVerificationOutcome,
-    ) {
+    ) -> Option<Vec<u8>> {
         // A duplicate or incomplete exchange cannot replace the first queue verdict.
         if !verdict.admitted() {
-            return;
+            return None;
         }
         let verified_peer = peer_secure_ident.verified_browse_key();
         let verified = verified_peer
@@ -291,20 +291,14 @@ impl PeerUploadFacet {
         let changed = self.peer_upload_identity.ident_verified != verified
             || self.peer_upload_identity.ident_bad_guy != conflict;
         if !changed && verified_peer.is_none() {
-            return;
+            return None;
         }
         self.peer_upload_identity.ident_verified = verified;
         self.peer_upload_identity.ident_bad_guy = conflict;
         let peer_identity = self.peer_identity_for_admission(upload_context).await;
-        let completed = self
-            .upload_queue
-            .complete_pending_tcp_ask(transfer_runtime, peer_identity.clone(), verified_peer)
-            .await;
-        if changed && !completed {
-            self.upload_queue
-                .refresh_peer_state(transfer_runtime, &peer_identity)
-                .await;
-        }
+        self.upload_queue
+            .complete_pending_tcp_ask(transfer_runtime, peer_identity, verified_peer, changed)
+            .await
     }
 
     pub(in crate::ed2k_tcp) async fn handle_packet(
@@ -492,7 +486,7 @@ impl PeerUploadFacet {
                         )
                     },
                 );
-                if self.upload_queue.slot_file_hash() == ended_hash {
+                if self.upload_queue.observe_end_of_download(ended_hash) {
                     self.upload_queue.note_close_reason("end_of_download");
                     self.release(transfer_runtime).await;
                 }

@@ -1308,14 +1308,17 @@ async fn run_download_session(
                         transfer_runtime,
                         &packet.payload,
                     ).await;
-                    upload_facet
+                    if let Some(reply) = upload_facet
                         .apply_secure_ident_verdict(
                             transfer_runtime,
                             upload_context,
                             &session_state.peer_secure_ident,
                             verdict,
                         )
-                        .await;
+                        .await
+                    {
+                        transport.write_all_diagnostic("native_download", peer_addr, "queue_ranking", &reply).await?;
+                    }
                 }
                 (OP_EMULEPROT, OP_PUBLICIP_REQ) => {
                     if let std::net::IpAddr::V4(peer_ip) = peer_addr.ip() {

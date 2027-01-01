@@ -96,6 +96,197 @@ fn note_block_request_flags_repeat_within_window() {
     assert_eq!(queue.note_block_request(&other, 0, 180_000), None);
 }
 
+async fn detached_waiter() -> (
+    Ed2kTransferRuntime,
+    ListenerUploadQueue,
+    Ed2kUploadPeerIdentity,
+    Ed2kHash,
+    uuid::Uuid,
+) {
+    let root = unique_test_dir("listener-detached-waiter");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    use_one_slot_queue(&runtime).await;
+    let file = Ed2kHash([0x72; 16]);
+    crate::ed2k_transfer::test_support::seed_upload_queue_catalog(&runtime, &[file]).await;
+    let mut holder = ListenerUploadQueue::new();
+    let first = emule_identity(SocketAddr::from(([198, 51, 100, 2], 4662)));
+    assert_eq!(
+        holder
+            .start_upload_reply(&runtime, first, &file, None)
+            .await,
+        Some(encode_accept_upload_req())
+    );
+    let mut peer = emule_identity(SocketAddr::from(([198, 51, 100, 3], 4662)));
+    peer.user_hash = Some([0x74; 16]);
+    let mut waiter = ListenerUploadQueue::new();
+    assert_eq!(
+        waiter
+            .start_upload_reply(&runtime, peer.clone(), &file, Some(([0x74; 16], &[1])))
+            .await,
+        Some(encode_queue_ranking(1))
+    );
+    waiter.release(&runtime).await;
+    let rows = runtime.upload_queue_snapshot().await;
+    assert_eq!(rows.len(), 2);
+    let row = rows.iter().find(|r| r.user_hash == peer.user_hash).unwrap();
+    assert!(!row.connected);
+    assert_eq!(row.queue_rank, Some(1));
+    (runtime, holder, peer, file, row.id)
+}
+
+#[tokio::test]
+async fn upload_wait_reconnect_accepts_either_tcp_verification_order_once() {
+    for early in [true, false] {
+        let (runtime, _holder, peer, file, id) = detached_waiter().await;
+        let mut returning = ListenerUploadQueue::new();
+        let proof = Some(([0x74; 16], &[1][..]));
+        let reply = returning
+            .start_upload_reply(
+                &runtime,
+                peer.clone(),
+                &file,
+                if early { proof } else { None },
+            )
+            .await;
+        if early {
+            assert_eq!(reply, Some(encode_queue_ranking(1)));
+        } else {
+            assert_eq!(reply, None);
+            assert!(returning.session.is_none());
+            assert!(
+                runtime
+                    .upload_queue_snapshot()
+                    .await
+                    .iter()
+                    .any(|row| row.id == id && !row.connected)
+            );
+            assert!(
+                returning.pending_tcp_ask.is_some(),
+                "keep only the exact ask while awaiting identity"
+            );
+            assert_eq!(
+                returning
+                    .complete_pending_tcp_ask(&runtime, peer.clone(), proof, true)
+                    .await,
+                Some(encode_queue_ranking(1))
+            );
+        }
+        assert_eq!(
+            returning
+                .complete_pending_tcp_ask(&runtime, peer, proof, false)
+                .await,
+            None
+        );
+        let rows = runtime.upload_queue_snapshot().await;
+        assert_eq!(rows.len(), 2);
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert!(row.connected);
+        assert_eq!(row.queue_rank, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn upload_wait_late_proof_cannot_replace_or_recreate_a_released_waiter() {
+    for replace in [false, true] {
+        let (runtime, _holder, peer, file, id) = detached_waiter().await;
+        let mut returning = ListenerUploadQueue::new();
+        let proof = Some(([0x74; 16], &[1][..]));
+        assert_eq!(
+            returning
+                .start_upload_reply(&runtime, peer.clone(), &file, None)
+                .await,
+            None
+        );
+        assert!(returning.pending_tcp_ask.is_some());
+        assert!(runtime.release_upload_client(&id.to_string(), true).await);
+        if replace {
+            let mut other = ListenerUploadQueue::new();
+            assert_eq!(
+                other
+                    .start_upload_reply(&runtime, peer.clone(), &file, proof)
+                    .await,
+                Some(encode_queue_ranking(1))
+            );
+            other.release(&runtime).await;
+        }
+        assert_eq!(
+            returning
+                .complete_pending_tcp_ask(&runtime, peer, proof, true)
+                .await,
+            None
+        );
+        assert!(returning.session.is_none());
+        assert!(returning.pending_tcp_ask.is_none());
+        let rows = runtime.upload_queue_snapshot().await;
+        assert_eq!(rows.len(), 1 + usize::from(replace));
+        assert!(
+            rows.iter()
+                .all(|row| row.id != id && (row.queue_rank.is_none() || !row.connected))
+        );
+    }
+}
+
+#[tokio::test]
+async fn upload_wait_pending_reconnect_cannot_claim_a_grant_or_survive_cancellation() {
+    let (runtime, mut holder, peer, file, id) = detached_waiter().await;
+    let proof = Some(([0x74; 16], &[1][..]));
+    let mut returning = ListenerUploadQueue::new();
+    assert_eq!(
+        returning
+            .start_upload_reply(&runtime, peer.clone(), &file, None)
+            .await,
+        None
+    );
+    assert!(returning.pending_tcp_ask.is_some());
+    assert!(!returning.observe_end_of_download(Some(Ed2kHash([0x75; 16]))));
+    assert!(returning.pending_tcp_ask.is_some());
+    assert!(!returning.observe_end_of_download(Some(file)));
+    assert!(returning.pending_tcp_ask.is_none());
+    assert_eq!(
+        returning
+            .complete_pending_tcp_ask(&runtime, peer.clone(), proof, true)
+            .await,
+        None
+    );
+    assert_eq!(
+        returning
+            .start_upload_reply(&runtime, peer.clone(), &file, None)
+            .await,
+        None
+    );
+    assert!(returning.pending_tcp_ask.is_some());
+    returning.release(&runtime).await;
+    assert!(returning.pending_tcp_ask.is_none());
+    assert_eq!(
+        returning
+            .complete_pending_tcp_ask(&runtime, peer.clone(), proof, true)
+            .await,
+        None
+    );
+    assert_eq!(
+        returning
+            .start_upload_reply(&runtime, peer.clone(), &file, None)
+            .await,
+        None
+    );
+    assert!(returning.pending_tcp_ask.is_some());
+    holder.release(&runtime).await;
+    assert_eq!(
+        returning
+            .complete_pending_tcp_ask(&runtime, peer, proof, true)
+            .await,
+        None
+    );
+    assert!(returning.session.is_none());
+    assert!(
+        runtime
+            .upload_queue_snapshot()
+            .await
+            .iter()
+            .any(|row| row.id == id && !row.connected && row.queue_rank.is_none())
+    );
+}
+
 #[tokio::test]
 async fn late_secure_ident_uses_only_the_current_waiting_tcp_ask() {
     let dir = unique_test_dir("late-upload-secure-ident");
@@ -126,25 +317,28 @@ async fn late_secure_ident_uses_only_the_current_waiting_tcp_ask() {
     assert_eq!(pending.file_hash, file);
     assert_eq!(pending.user_hash, user_hash);
     assert_eq!(
-        pending.connection_id,
-        waiter.session.as_ref().unwrap().connection_id()
+        pending.owner,
+        super::PendingWait::Attached(waiter.session.as_ref().unwrap().connection_id())
     );
-    assert!(
-        !waiter
-            .complete_pending_tcp_ask(&runtime, peer.clone(), None)
-            .await
+    assert_eq!(
+        waiter
+            .complete_pending_tcp_ask(&runtime, peer.clone(), None, false)
+            .await,
+        None
     );
     assert!(waiter.pending_tcp_ask.is_some());
-    assert!(
-        !waiter
-            .complete_pending_tcp_ask(&runtime, peer.clone(), Some(([0x73; 16], &[1])))
-            .await
+    assert_eq!(
+        waiter
+            .complete_pending_tcp_ask(&runtime, peer.clone(), Some(([0x73; 16], &[1])), false)
+            .await,
+        None
     );
     assert!(waiter.pending_tcp_ask.is_none());
-    assert!(
-        !waiter
-            .complete_pending_tcp_ask(&runtime, peer, Some((user_hash, &[1])))
-            .await
+    assert_eq!(
+        waiter
+            .complete_pending_tcp_ask(&runtime, peer, Some((user_hash, &[1])), false)
+            .await,
+        None
     );
 }
 

@@ -52,6 +52,8 @@ pub(crate) struct Ed2kUploadTcpAsk {
     pub(crate) requested_at: Instant,
     pub(crate) requested_at_s: i64,
     pub(crate) verified_public_key: Option<Vec<u8>>,
+    /// Late proof may only reattach the waiting row observed on this request.
+    pub(crate) expected_wait: Option<uuid::Uuid>,
 }
 
 impl Ed2kUploadTcpAsk {
@@ -60,6 +62,7 @@ impl Ed2kUploadTcpAsk {
             requested_at: Instant::now(),
             requested_at_s: unix_time_s(),
             verified_public_key,
+            expected_wait: None,
         }
     }
 }
@@ -162,6 +165,19 @@ impl Ed2kTransferRuntime {
             None,
         )
         .await
+    }
+
+    /// Inspect a refused ask without touching the row, its age or its owner.
+    pub(crate) async fn detached_upload_wait(
+        &self,
+        user_hash: [u8; 16],
+        file: &Ed2kHash,
+        requested_at: Instant,
+    ) -> Option<uuid::Uuid> {
+        self.upload_queue
+            .lock()
+            .await
+            .detached_wait(user_hash, file, requested_at)
     }
 
     /// Admit an exact upload ask with its transport's authentication evidence.

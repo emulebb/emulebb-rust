@@ -32,10 +32,16 @@ pub(in crate::ed2k_tcp) enum ListenerQueueDecision {
     Stale,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PendingWait {
+    Attached(u64),
+    Detached(uuid::Uuid),
+}
+
 struct PendingTcpUploadAsk {
     file_hash: Ed2kHash,
     user_hash: [u8; 16],
-    connection_id: u64,
+    owner: PendingWait,
     requested_at: std::time::Instant,
     requested_at_s: i64,
 }
@@ -219,45 +225,76 @@ impl ListenerUploadQueue {
         }
     }
 
+    /// END can refer to either transfer on a duplex socket. A detached ask
+    /// has no slot to release, but it must stop waiting for a signature.
+    pub(in crate::ed2k_tcp) fn observe_end_of_download(&mut self, ended: Option<Ed2kHash>) -> bool {
+        if self
+            .pending_tcp_ask
+            .as_ref()
+            .is_some_and(|pending| Some(pending.file_hash) == ended)
+        {
+            self.clear_pending_tcp_ask();
+        }
+        self.slot_file_hash() == ended
+    }
+
     pub(in crate::ed2k_tcp) fn clear_pending_tcp_ask(&mut self) {
         self.pending_tcp_ask = None;
     }
 
-    /// Secure Ident may finish after the initial TCP ask. Reuse that ask only
-    /// while it still names this connection's waiting session and verified peer.
+    /// Only an ask held by this transport can use the first verified verdict.
+    /// A live waiter already received its rank. A detached waiter has received
+    /// nothing and needs one reply if the same row is still available.
     pub(in crate::ed2k_tcp) async fn complete_pending_tcp_ask(
         &mut self,
         transfer_runtime: &Ed2kTransferRuntime,
         mut peer_identity: Ed2kUploadPeerIdentity,
         verified_peer: Option<([u8; 16], &[u8])>,
-    ) -> bool {
-        let Some((user_hash, public_key)) = verified_peer else {
-            return false;
-        };
-        let Some(pending) = self.pending_tcp_ask.take() else {
-            return false;
-        };
-        let Some(handle) = self.session.as_mut() else {
-            return false;
-        };
-        if self.file_hash != Some(pending.file_hash)
-            || handle.connection_id() != pending.connection_id
-            || peer_identity.user_hash != Some(pending.user_hash)
-            || user_hash != pending.user_hash
+        identity_changed: bool,
+    ) -> Option<Vec<u8>> {
+        if let Some((user_hash, public_key)) = verified_peer
+            && let Some(pending) = self.pending_tcp_ask.take()
+            && peer_identity.user_hash == Some(pending.user_hash)
+            && user_hash == pending.user_hash
         {
-            return false;
+            peer_identity.ident_verified = true;
+            let mut ask = Ed2kUploadTcpAsk {
+                requested_at: pending.requested_at,
+                requested_at_s: pending.requested_at_s,
+                verified_public_key: Some(public_key.to_vec()),
+                expected_wait: None,
+            };
+            match pending.owner {
+                PendingWait::Attached(connection) => {
+                    if let Some(handle) = self.session.as_mut()
+                        && connection == handle.connection_id()
+                        && self.file_hash == Some(pending.file_hash)
+                    {
+                        let status = transfer_runtime
+                            .refresh_tcp_upload_session_peer(handle, peer_identity.clone(), ask)
+                            .await;
+                        self.finish_peer_refresh(&peer_identity, status);
+                        return None;
+                    }
+                }
+                PendingWait::Detached(id) if self.session.is_none() && self.file_hash.is_none() => {
+                    ask.expected_wait = Some(id);
+                    let status = self
+                        .admit_tcp_ask(transfer_runtime, peer_identity, &pending.file_hash, ask)
+                        .await;
+                    return match status {
+                        Ed2kUploadSessionStatus::Waiting { rank } => self.rank_packet(rank),
+                        _ => None,
+                    };
+                }
+                PendingWait::Detached(_) => {}
+            }
         }
-        peer_identity.ident_verified = true;
-        let ask = Ed2kUploadTcpAsk {
-            requested_at: pending.requested_at,
-            requested_at_s: pending.requested_at_s,
-            verified_public_key: Some(public_key.to_vec()),
-        };
-        let status = transfer_runtime
-            .refresh_tcp_upload_session_peer(handle, peer_identity.clone(), ask)
-            .await;
-        self.finish_peer_refresh(&peer_identity, status);
-        true
+        if identity_changed {
+            self.refresh_peer_state(transfer_runtime, &peer_identity)
+                .await;
+        }
+        None
     }
 
     /// Whether a slot demotion/recycle owes the peer the OP_OUTOFPARTREQS
@@ -506,7 +543,7 @@ impl ListenerUploadQueue {
                     self.pending_tcp_ask = Some(PendingTcpUploadAsk {
                         file_hash: *requested,
                         user_hash,
-                        connection_id: handle.connection_id(),
+                        owner: PendingWait::Attached(handle.connection_id()),
                         requested_at,
                         requested_at_s,
                     });
@@ -520,6 +557,22 @@ impl ListenerUploadQueue {
             // only record the rejection locally.
             Ed2kUploadSessionStatus::Rejected => {
                 self.mark_waiting();
+                if self.session.is_none()
+                    && self.file_hash.is_none()
+                    && let Some(user_hash) = unverified_hash
+                    && let Some(id) = transfer_runtime
+                        .detached_upload_wait(user_hash, requested, requested_at)
+                        .await
+                {
+                    self.pending_tcp_ask = Some(PendingTcpUploadAsk {
+                        file_hash: *requested,
+                        user_hash,
+                        owner: PendingWait::Detached(id),
+                        requested_at,
+                        requested_at_s,
+                    });
+                    return None;
+                }
                 // Keyed on the REQUESTED file: a rejected candidate never
                 // updates `self.file_hash` (no session is retained for it).
                 if let Some(peer) = self.diag_peer.as_deref() {

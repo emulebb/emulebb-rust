@@ -1037,31 +1037,39 @@ impl Ed2kUploadQueueState {
         let low_id = key.peer.client_id.is_some_and(is_low_id_client_id);
         let score_modifiers =
             UploadScoreModifiers::from_peer(&key.peer, low_id, all_time_upload_ratio_permille);
+        let expected_wait = tcp_ask.as_ref().and_then(|ask| ask.expected_wait);
         if let Some(existing_key) = self.session_key_for_peer(&key.peer) {
-            let (
-                existing_connection_id,
-                existing_connected,
-                existing_phase,
-                existing_callback_entitlement,
-            ) = self
+            let existing = self
                 .sessions
                 .get(&existing_key)
-                .map(|session| {
-                    (
-                        session.connection_id,
-                        session.connected,
-                        session.phase,
-                        session.callback_promotion.is_some(),
-                    )
-                })
                 .expect("existing peer queue key missing from session map");
-            let attaching_disconnected_session = !existing_connected
-                && ((existing_phase == Ed2kUploadSessionPhase::Waiting
-                    && existing_callback_entitlement)
-                    || (existing_phase == Ed2kUploadSessionPhase::Granted
-                        && existing_key.peer.ip == key.peer.ip
-                        && existing_key.peer.tcp_port == key.peer.tcp_port));
-            if existing_connection_id != connection_id && !attaching_disconnected_session {
+            let attaching_disconnected_session = !existing.connected
+                && match existing.phase {
+                    Ed2kUploadSessionPhase::Waiting => {
+                        existing.callback_promotion.is_some()
+                            || self.accepts_verified_reask(
+                                existing,
+                                &existing_key,
+                                &key,
+                                tcp_ask.as_ref(),
+                                now,
+                            )
+                    }
+                    Ed2kUploadSessionPhase::Granted => {
+                        existing_key.peer.ip == key.peer.ip
+                            && existing_key.peer.tcp_port == key.peer.tcp_port
+                    }
+                    Ed2kUploadSessionPhase::Uploading => false,
+                };
+            if let Some(id) = expected_wait
+                && (existing.public_id != id
+                    || existing.phase != Ed2kUploadSessionPhase::Waiting
+                    || existing.callback_promotion.is_some()
+                    || !attaching_disconnected_session)
+            {
+                return Ed2kUploadSessionStatus::Rejected;
+            }
+            if existing.connection_id != connection_id && !attaching_disconnected_session {
                 // A matching hash or fallback endpoint on another TCP connection
                 // is an identity collision, not a reconnect permission. Match the
                 // maintained MFC trust matrix: a verified incumbent wins; a
@@ -1154,6 +1162,10 @@ impl Ed2kUploadQueueState {
                 self.observe_authenticated_tcp_ask(&key, tcp_ask, now);
                 return self.status_for_key(&key, now);
             }
+        }
+        // A delayed verdict cannot become fresh admission after expiry or replacement.
+        if expected_wait.is_some() {
+            return Ed2kUploadSessionStatus::Rejected;
         }
 
         // The oracle's per-IP guard is a client-list guard, not a waiting-list

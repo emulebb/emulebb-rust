@@ -257,15 +257,19 @@ pub(super) async fn exchange_probe(
                     &packet.payload,
                 )
                 .await;
-                if let Some((upload, context)) = options.upload.as_mut() {
-                    upload
+                if let Some((upload, context)) = options.upload.as_mut()
+                    && let Some(reply) = upload
                         .apply_secure_ident_verdict(
                             runtime,
                             Some(*context),
                             &state.peer_secure_ident,
                             verdict,
                         )
-                        .await;
+                        .await
+                {
+                    transport
+                        .write_all_diagnostic("source_probe", peer_addr, "queue_ranking", &reply)
+                        .await?;
                 }
             }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
