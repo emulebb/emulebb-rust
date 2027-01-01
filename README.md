@@ -184,8 +184,10 @@ and port.
 **To upgrade**, stop the old daemon and start the new version with the same
 profile. Schema 160 opens directly. For schemas 147–159, the daemon backs up
 the database and any existing bootstrap TOML before upgrading the database
-and saved settings. The TOML stays unchanged. For earlier schemas, keep
-the original profile and start with a fresh one. The
+and saved settings. The database upgrade leaves the TOML unchanged. The
+Android app updates its bundled WebUI path separately. Install a newer APK
+with the same signature over the existing app to keep your profile. For
+schemas older than 147, keep the original profile and start with a fresh one. The
 [getting-started guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/)
 covers everyday operation, shutdown and troubleshooting.
 
