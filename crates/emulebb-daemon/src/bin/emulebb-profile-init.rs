@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Package-private first-run provisioning; not a daemon CLI command.
 
 #[cfg(target_os = "linux")]

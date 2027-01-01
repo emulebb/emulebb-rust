@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Canonical product settings and declaration-derived public metadata.
 
 pub mod product;

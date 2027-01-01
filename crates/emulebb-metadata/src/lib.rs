@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! SQLite metadata store for the Rust eMuleBB client.
 
 /// Maximum file size accepted by the stock eMule client (256 GiB).

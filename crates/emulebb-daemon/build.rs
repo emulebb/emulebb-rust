@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Windows manifest and executable resources for the daemon targets.
 //!
 //! On Windows it embeds an application manifest that declares

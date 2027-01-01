@@ -5,6 +5,7 @@ import importlib.util
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -102,6 +103,31 @@ mod tests {
         advisories = CHECKER.changed_file_advisories("production", files, changed)
         self.assertEqual(len(advisories), CHECKER.CHANGED_FILES_REPORTED)
         self.assertIn("changed production file: src/file_24.rs", advisories[0])
+
+
+class TestUnsafeBoundaries(unittest.TestCase):
+    def test_new_libraries_and_programs_require_the_guard(self) -> None:
+        for target in ("src/lib.rs", "src/main.rs", "src/bin/run.rs", "src/bin/run/main.rs", "build.rs"):
+            with self.subTest(target=target):
+                self.assertTrue(CHECKER.requires_unsafe_guard(f"crates/example/{target}"))
+
+    def test_a_native_library_does_not_exempt_its_other_targets(self) -> None:
+        self.assertFalse(CHECKER.requires_unsafe_guard(r"crates\emulebb-ed2k\src\lib.rs"))
+        self.assertTrue(CHECKER.requires_unsafe_guard("crates/emulebb-ed2k/build.rs"))
+        self.assertTrue(CHECKER.requires_unsafe_guard("crates/emulebb-ed2k/src/bin/probe.rs"))
+        self.assertFalse(CHECKER.requires_unsafe_guard("crates/emulebb-ed2k/src/bin/probe/parse.rs"))
+        self.assertFalse(CHECKER.requires_unsafe_guard("crates/emulebb-index/tests/fixture.rs"))
+
+    def test_compiler_ban_must_be_active_at_the_crate_root(self) -> None:
+        target = "crates/example/src/lib.rs"
+        guard = "#![forbid(unsafe_code)]"
+        expected = [f"{target} must start with {guard}"]
+        with patch.object(CHECKER, "tracked_files", return_value=[target]):
+            for source in ("pub fn ok() {}", f"// {guard}", "#![cfg_attr(test, forbid(unsafe_code))]"):
+                with self.subTest(source=source), patch.object(Path, "read_text", return_value=source + "\n"):
+                    self.assertEqual(CHECKER.check_lint_suppressions(), expected)
+            with patch.object(Path, "read_text", return_value=f"{guard}\n\npub fn ok() {{}}\n"):
+                self.assertEqual(CHECKER.check_lint_suppressions(), [])
 
 
 class TestLintSuppressions(unittest.TestCase):

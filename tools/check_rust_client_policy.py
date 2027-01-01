@@ -2066,11 +2066,45 @@ def check_release_build_identity(workflow_text: str | None = None) -> list[str]:
     return errors
 
 
+# Native gateway providers, OS facilities and the application host own these
+# interfaces. Their build scripts and any new binaries are still Rust-only.
+NATIVE_LIBRARIES = {
+    "emulebb-android",  # JNI application host
+    "emulebb-core",  # resource and disk discovery
+    "emulebb-ed2k",  # filesystem, sockets, routes and Windows strings
+    "emulebb-kad-net",  # socket options
+    "emulebb-kad-proto",  # Windows string conversion
+    "emulebb-miniupnpc",
+    "emulebb-miniupnpc-sys",
+    "emulebb-pcpnatpmp",
+    "emulebb-pcpnatpmp-sys",
+    "emulebb-rest",  # process accounting
+}
+
+
+def requires_unsafe_guard(rel: str) -> bool:
+    """Default new production crate roots to the compiler's unsafe-code ban."""
+    path = PurePosixPath(rel.replace("\\", "/"))
+    if len(path.parts) < 3 or path.parts[0] != "crates":
+        return False
+    match path.parts[2:]:
+        case ("src", "lib.rs"):
+            return path.parts[1] not in NATIVE_LIBRARIES
+        case ("build.rs",) | ("src", "main.rs") | ("src", "bin", _, "main.rs"):
+            return True
+        case ("src", "bin", name):
+            return name.endswith(".rs")
+        case _:
+            return False
+
+
 def check_lint_suppressions() -> list[str]:
-    """Reject permanent broad Rust/Clippy suppression in production and tests."""
+    """Verify crate root safety and reject broad Rust and Clippy suppressions."""
     errors = []
     for rel in tracked_files("*.rs"):
         text = (ROOT / rel).read_text(encoding="utf-8")
+        if requires_unsafe_guard(rel) and not text.startswith("#![forbid(unsafe_code)]\n"):
+            errors.append(f"{rel} must start with #![forbid(unsafe_code)]")
         if contains_permanent_lint_allow(text):
             errors.append(
                 f"{rel.replace('\\', '/')} uses a permanent broad lint allow; "

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -94,7 +96,7 @@ enum SettingsCommand {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+pub(crate) async fn main() -> Result<()> {
     let cli = Cli::parse();
     if matches!(&cli.command, Some(CliCommand::BuildInfo)) {
         // rusqlite queries the linked library, independent of the build headers.

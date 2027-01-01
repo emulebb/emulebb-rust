@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared, bounded JSONL diagnostics for the Rust client.
 //!
 //! The writer is compile-time gated by the `enabled` feature and runtime-gated
