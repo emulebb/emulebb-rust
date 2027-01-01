@@ -224,11 +224,10 @@ impl EmulebbCore {
         let Some(path) = network.ip_filter_path.as_ref() else {
             return Ok(None);
         };
-        let body = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read ipfilter.dat at {}", path.display()))?;
         network
             .ip_filter
-            .reload_from(&body, network.ip_filter_level);
+            .reload_file(path, network.ip_filter_level)
+            .with_context(|| format!("failed to read ipfilter.dat at {}", path.display()))?;
         Ok(Some(network.ip_filter.len()))
     }
 

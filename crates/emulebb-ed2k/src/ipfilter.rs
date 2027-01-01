@@ -7,7 +7,13 @@
 //! matching `CIPFilter::IsFiltered` (`range.level < level`). Ranges parsed
 //! without an explicit level default to 100, so they are filtered by default.
 
-use std::{net::Ipv4Addr, sync::Arc};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader},
+    net::Ipv4Addr,
+    path::Path,
+    sync::Arc,
+};
 
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
@@ -60,7 +66,28 @@ impl IpFilter {
     /// Re-parse `body` at `filter_level` and swap it into this filter's shared
     /// backing, so every clone observes the new ranges (`CIPFilter::Reload`).
     pub fn reload_from(&self, body: &str, filter_level: u32) {
-        let inner = parse_inner(body, filter_level);
+        self.replace(parse_inner(body, filter_level));
+    }
+
+    /// Load a local UTF-8 list without retaining the full text alongside the
+    /// old and new indexes. Any read or decoding error leaves all clones intact.
+    pub fn reload_file(&self, path: &Path, filter_level: u32) -> io::Result<()> {
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut inner = IpFilterInner::default();
+        let mut digest = Sha256::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line)? != 0 {
+            // Hash before trimming. Comments, invalid entries and exact line
+            // endings are part of the operator's file fingerprint.
+            digest.update(line.as_bytes());
+            inner.add_line(&line, filter_level);
+            line.clear();
+        }
+        self.replace(inner.finish(hex::encode(digest.finalize())));
+        Ok(())
+    }
+
+    fn replace(&self, inner: IpFilterInner) {
         // WHY: packet admission shares this lock. Retire the old index only
         // after releasing the writer so readers never wait for deallocation.
         let previous = std::mem::replace(&mut *self.inner.write(), inner);
@@ -105,29 +132,36 @@ impl IpFilter {
 }
 
 fn parse_inner(body: &str, filter_level: u32) -> IpFilterInner {
-    let mut loaded_range_count = 0;
-    let mut blocked_ranges: Vec<_> = body
-        .lines()
-        .filter_map(parse_filter_line)
-        .filter(|range| range.start <= range.end)
-        .filter_map(|range| {
-            loaded_range_count += 1;
-            (range.level < filter_level).then_some((range.start, range.end))
-        })
-        .collect();
-    blocked_ranges.sort_unstable();
-    // WHY: Live UDP admission performs a lookup for each datagram. The
-    // cumulative endpoint lets binary search correctly handle overlapping
-    // ranges, including a shorter range nested inside an earlier one.
-    let mut furthest_end = 0;
-    for (_, end) in &mut blocked_ranges {
-        furthest_end = furthest_end.max(*end);
-        *end = furthest_end;
+    let mut inner = IpFilterInner::default();
+    for line in body.lines() {
+        inner.add_line(line, filter_level);
     }
-    IpFilterInner {
-        blocked_ranges,
-        loaded_range_count,
-        source_sha256: Some(hex::encode(Sha256::digest(body.as_bytes()))),
+    inner.finish(hex::encode(Sha256::digest(body.as_bytes())))
+}
+
+impl IpFilterInner {
+    fn add_line(&mut self, line: &str, filter_level: u32) {
+        let Some(range) = parse_filter_line(line).filter(|r| r.start <= r.end) else {
+            return;
+        };
+        self.loaded_range_count += 1;
+        if range.level < filter_level {
+            self.blocked_ranges.push((range.start, range.end));
+        }
+    }
+
+    fn finish(mut self, source_sha256: String) -> Self {
+        self.blocked_ranges.sort_unstable();
+        // WHY: Live UDP admission performs a lookup for each datagram. The
+        // cumulative endpoint lets binary search correctly handle overlapping
+        // ranges, including a shorter range nested inside an earlier one.
+        let mut furthest_end = 0;
+        for (_, end) in &mut self.blocked_ranges {
+            furthest_end = furthest_end.max(*end);
+            *end = furthest_end;
+        }
+        self.source_sha256 = Some(source_sha256);
+        self
     }
 }
 
@@ -262,6 +296,113 @@ mod tests {
             captured.source_sha256().as_deref(),
             Some("902eaff0cf61fee392a3ebf7edf3cfff4597a3fad3aedd2c1f4f856ad89f255d")
         );
+    }
+
+    #[test]
+    fn file_reload_hashes_original_bytes_and_preserves_filter_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipfilter.dat");
+        let body = format!(
+            "# {}\r\n9.0.0.0 - 9.0.0.255 , 126 , wide\r\n\
+             malformed\n9.0.0.1 - 9.0.0.3, 99\r\n\
+             8.0.0.2 - 8.0.0.1\n10.0.0.0 - 10.0.0.2 , 127\n\
+             Montréal:8.0.0.1-8.0.0.2",
+            "x".repeat(96 * 1024)
+        );
+        let filter = IpFilter::default();
+        let captured = filter.clone();
+        std::fs::write(&path, &body).unwrap();
+        filter.reload_file(&path, DEFAULT_FILTER_LEVEL).unwrap();
+        assert_eq!(
+            captured.loaded_snapshot(),
+            (4, Some(hex::encode(Sha256::digest(body.as_bytes()))))
+        );
+        assert!(captured.is_filtered(Ipv4Addr::new(9, 0, 0, 255)));
+        assert!(captured.is_filtered(Ipv4Addr::new(8, 0, 0, 1)));
+        assert!(!captured.is_filtered(Ipv4Addr::new(10, 0, 0, 1)));
+        std::fs::write(&path, []).unwrap();
+        filter.reload_file(&path, DEFAULT_FILTER_LEVEL).unwrap();
+        assert_eq!(
+            captured.loaded_snapshot(),
+            IpFilter::parse("", DEFAULT_FILTER_LEVEL).loaded_snapshot()
+        );
+    }
+
+    #[test]
+    fn file_reload_rejects_a_late_decode_error_without_installing_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipfilter.dat");
+        let filter = IpFilter::parse("9.0.0.0 - 9.0.0.255", DEFAULT_FILTER_LEVEL);
+        let captured = filter.clone();
+        let before = captured.loaded_snapshot();
+        let mut input = b"8.0.0.1 - 8.0.0.2\n".repeat(4096);
+        input.push(0xff);
+        std::fs::write(&path, input).unwrap();
+        let error = filter.reload_file(&path, DEFAULT_FILTER_LEVEL).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(captured.loaded_snapshot(), before);
+        assert!(captured.is_filtered(Ipv4Addr::new(9, 0, 0, 1)));
+        assert!(!captured.is_filtered(Ipv4Addr::new(8, 0, 0, 1)));
+    }
+
+    // Run each reader in a separate process to compare peak resident memory.
+    fn measure_file_load(load: impl Fn(&IpFilter, &std::path::Path)) {
+        use std::io::{BufWriter, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipfilter.dat");
+        {
+            let mut file = BufWriter::new(std::fs::File::create(&path).unwrap());
+            for a in 0..16 {
+                for b in 0..256 {
+                    for c in 0..256 {
+                        writeln!(
+                            file,
+                            "10.{a:03}.{b:03}.{c:03} - 10.{a:03}.{b:03}.{c:03} , 100 , local IP filter fixture"
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            file.flush().unwrap();
+        }
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(bytes, 64 * 1024 * 1024);
+        let filter = IpFilter::default();
+        for phase in ["initial", "replace"] {
+            let start = std::time::Instant::now();
+            load(&filter, &path);
+            let elapsed = start.elapsed();
+            assert_eq!(filter.len(), 1_048_576);
+            assert_eq!(
+                filter.source_sha256().as_deref(),
+                Some("4d1dc685cabc67a41ae59a1730edb862c87ced260dbc098bf42792bd06d09e82")
+            );
+            assert!(filter.is_filtered(Ipv4Addr::new(10, 15, 255, 255)));
+            assert!(!filter.is_filtered(Ipv4Addr::new(10, 16, 0, 0)));
+            println!(
+                "ipfilter phase={phase} bytes={bytes} ranges={} elapsed_us={}",
+                filter.len(),
+                elapsed.as_micros()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "controlled 64 MiB IP filter comparison, run alone"]
+    fn measure_whole_file_filter() {
+        measure_file_load(|filter, path| {
+            let body = std::fs::read_to_string(path).unwrap();
+            filter.reload_from(&body, DEFAULT_FILTER_LEVEL);
+        });
+    }
+
+    #[test]
+    #[ignore = "controlled 64 MiB IP filter comparison, run alone"]
+    fn measure_streamed_filter() {
+        measure_file_load(|filter, path| {
+            filter.reload_file(path, DEFAULT_FILTER_LEVEL).unwrap();
+        });
     }
 
     #[test]

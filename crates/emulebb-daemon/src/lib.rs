@@ -447,9 +447,10 @@ impl DaemonProfile {
             return Ok(IpFilter::default());
         };
         let path = self.product_path(path);
-        let body = std::fs::read_to_string(&path)
+        let filter = IpFilter::default();
+        filter
+            .reload_file(&path, self.ip_filter.level)
             .with_context(|| format!("failed to read ipfilter.dat at {}", path.display()))?;
-        let filter = IpFilter::parse(&body, self.ip_filter.level);
         info!(ranges = filter.len(), path = %path.display(), "loaded ip filter");
         Ok(filter)
     }
