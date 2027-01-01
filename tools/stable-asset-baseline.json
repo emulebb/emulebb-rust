@@ -177,5 +177,18 @@
     "emulebb-rust-v0.1.1-windows-x86.zip.manifest.json",
     "linux-amd64-partial-upgrade.json",
     "windows-x64-partial-upgrade.json"
+  ],
+  "retained": [
+    {
+      "version": "0.1.0",
+      "releaseId": 485881940,
+      "assets": [
+        "emulebb-rust-v0.1.0-distribution-macos-universal2-arm64-smoke.json",
+        "emulebb-rust-v0.1.0-distribution-macos-universal2-x64-smoke.json",
+        "emulebb-rust-v0.1.0-distribution-macos-universal2.json",
+        "emulebb-rust-v0.1.0-macos-universal2.dmg",
+        "emulebb-rust-v0.1.0-macos-universal2.dmg.manifest.json"
+      ]
+    }
   ]
 }

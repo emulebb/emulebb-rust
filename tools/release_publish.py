@@ -751,12 +751,12 @@ _BASE_PORTS = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"}
 
 
 def stable_distributions(version: str) -> set[str]:
-    """Carry forward every distribution shipped in the preceding Stable inventory."""
+    """Carry forward previously shipped distributions, including restored packages."""
     lanes = _BASE_PORTS | {"nas", "compose"}
     if version not in {"0.1.0", "0.1.1"}:
         lanes.update({
             "alpine-aarch64", "alpine-x86_64", "arch", "fedora-aarch64",
-            "fedora-x86_64", "openwrt", "openwrt-arm64", "scoop",
+            "fedora-x86_64", "macos-universal2", "openwrt", "openwrt-arm64", "scoop",
         })
     return lanes
 

@@ -20,7 +20,7 @@ from check_rust_client_policy import RELEASE_BUILDER_LAUNCHES, WINDOWS_PROFILE_I
 from check_stable_jobs import OPTIONAL_CALLERS
 from nightly_release import verify_profile_guidance, verify_windows_profile_import_cases
 from release_publish import (
-    OPENBSD_ARM64_DEFERRALS, PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE,
+    OPENBSD_ARM64_DEFERRALS, PUBLIC_RELEASE_CHANNELS, ROOT, SEMVER_RE, SHA256_RE, STABLE_VERSION_RE,
     checked_checkout, expected_native_bsd_deferral, workspace_version,
 )
 
@@ -366,24 +366,50 @@ def check_stable_job_gate(release: dict) -> None:
         raise RuntimeError("Stable sealing must check runner interruptions before downloading artifacts")
 
 
+def _baseline_assets(record: dict, version: str) -> set[str]:
+    release = record.get("version")
+    assets = record.get("assets")
+    release_id = record.get("releaseId")
+    if (not isinstance(release, str) or not STABLE_VERSION_RE.fullmatch(release)
+            or type(release_id) is not int or release_id <= 0
+            or not isinstance(assets, list) or not assets
+            or any(not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name
+                   for name in assets)
+            or sorted(set(assets)) != assets):
+        raise RuntimeError("Invalid Stable inventory baseline")
+    names = {name.replace(release, version) for name in assets}
+    if len(names) != len(assets):
+        raise RuntimeError("Stable inventory baseline has colliding asset names")
+    return names
+
+
 def check_previous_stable_assets(source: Path, version: str, names: set[str]) -> None:
-    """Keep a previous Stable asset floor independent of the proposed Builder."""
+    """Keep the shipped platform inventory independent of the proposed Builder."""
     if version in {"0.1.0", "0.1.1"}:
         return
     baseline = json.loads((source / "tools/stable-asset-baseline.json").read_bytes())
     previous = json.loads((source / "tools/stable-profile-baseline.json").read_bytes())["version"]
-    assets = baseline["assets"]
-    if (baseline["version"] != previous or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", previous)
-            or not isinstance(assets, list) or not assets
-            or any(not isinstance(name, str) or not name or Path(name).name != name for name in assets)
-            or sorted(set(assets)) != assets):
+    if (not isinstance(baseline, dict) or baseline.get("version") != previous
+            or not isinstance(baseline.get("retained"), list)):
         raise RuntimeError("Stable inventory baseline is invalid or differs from the upgrade baseline")
-    # WHY: producers and validators can change together. Check the previous public
-    # names independently, allowing additions and preserving unversioned files.
-    required = {name.replace(previous, version) for name in assets}
+    required = _baseline_assets(baseline, version)
+    # A missed build does not retire a package. Keep only the absent names
+    # under their original release until the next complete baseline covers them.
+    releases = {baseline["releaseId"]}
+    versions = {previous}
+    for earlier in baseline["retained"]:
+        if not isinstance(earlier, dict):
+            raise RuntimeError("Invalid retained Stable inventory baseline")
+        extra = _baseline_assets(earlier, version)
+        if (earlier["releaseId"] in releases or earlier["version"] in versions or required & extra
+                or tuple(map(int, earlier["version"].split("."))) >= tuple(map(int, previous.split(".")))):
+            raise RuntimeError("Conflicting retained Stable inventory baseline")
+        releases.add(earlier["releaseId"])
+        versions.add(earlier["version"])
+        required.update(extra)
     missing = required - names
     if missing:
-        raise RuntimeError(f"Missing assets from Stable {previous}: " + ", ".join(sorted(missing)))
+        raise RuntimeError("Missing previously shipped Stable assets: " + ", ".join(sorted(missing)))
 
 
 def check_stable_inventory(source: Path, validator: Path, version: str, apk_builder: str, apk_harness: str) -> list[str]:

@@ -1226,7 +1226,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
     def test_stable_requires_previously_shipped_distributions_and_their_evidence(self) -> None:
         baseline = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"}
         added = {"alpine-aarch64", "alpine-x86_64", "arch", "fedora-aarch64", "fedora-x86_64",
-                 "openwrt", "openwrt-arm64", "scoop"}
+                 "macos-universal2", "openwrt", "openwrt-arm64", "scoop"}
         for version in ("0.1.0", "0.1.1"):
             self.assertEqual(PUBLISH.stable_distributions(version), baseline)
         for version in ("0.1.2", "0.1.3"):
@@ -1234,6 +1234,9 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
 
         def distribution_files(_, lane):
             files = {lane + ".package"}
+            if lane == "macos-universal2":
+                files = {lane + suffix for suffix in (".dmg", ".dmg.manifest.json", "-x64-smoke.json",
+                                                       "-arm64-smoke.json")}
             if lane.startswith("alpine-"):
                 files.add(lane + ".rsa.pub")
             if lane.startswith("fedora-"):
@@ -1253,7 +1256,14 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         context = SimpleNamespace(version="0.1.2")
         with mock.patch.object(PUBLISH.importlib, "import_module", return_value=bsd):
             names = PUBLISH.stable_inventory(owner, context)
-            self.assertNotIn("macos-universal2.package", names)
+            receipt, _, mac = distribution_files(context, "macos-universal2")
+            self.assertLessEqual(mac | {receipt}, names)
+            win_receipt, _, windows = distribution_files(context, "windows-x86")
+            partial = names - windows - {win_receipt}
+            PUBLISH.require_stable_inventory(owner, context, partial, branch_rehearsal="with-loongarch")
+            for name in mac | {receipt}:
+                with self.subTest(branch_missing=name), self.assertRaisesRegex(RuntimeError, name):
+                    PUBLISH.require_stable_inventory(owner, context, partial - {name}, branch_rehearsal="with-loongarch")
             self.assertNotIn("gluetun.package", names)
             self.assertNotIn("fedora-x86_64-x64-smoke.json", names)
             for lane in added:

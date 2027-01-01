@@ -517,7 +517,15 @@ def render_notes(
             "name or press Tab to focus it. **Reported file names** shows up to six names. Press Escape to "
             "dismiss the preview or open **Details** for more. Global server searches stream results as they "
             "arrive. Large Kad searches limit optional file verification hints to keep space for saving "
-            "the final results.",
+            "the final results. In Kad, a required phrase can supply the lookup word for a search such as "
+            "`(alpha OR beta) AND \"red pine\"`. A search for `rain` skips `Train.bin` without using a result slot.",
+            "- **Media searches.** An eD2K server can match an artist, album or title in the filename. "
+            "Open **Search observations** and expand **Reported metadata** to see which values came from "
+            "the server. A conflicting tag still excludes that reply.",
+            "- **Server connections.** Fresh keyword searches on one TCP connection wait at least a second "
+            "after a reply. Callbacks can continue during the wait. Classic HighID file offers use the TCP port "
+            "from login when they include a port. If a server sends its publication limits late, the daemon can "
+            "reduce the next batch or wait longer before sending it.",
             "- **Discovery lists.** Import a local `server.met` or `nodes.dat` and choose whether to fetch "
             "missing lists at startup. On Android, automatic list downloads are off by default. To opt in, "
             "enable **Fetch initial discovery lists automatically** in Settings and restart.",
@@ -550,10 +558,15 @@ def render_notes(
             "retries the scan when part of a shared folder becomes unreadable. When a rename replaces a "
             "shared file, the old offer moves to another eligible copy or disappears.",
             "- **Kad.** Publication prioritizes overdue work, makes room for new files and responds to resource "
-            "pressure. Check attempted and acknowledged files separately in Diagnostics. A multipart keyword "
-            "batch counts only when one contact acknowledges every part. An acknowledgement "
+            "pressure. A multipart keyword batch counts only when one contact acknowledges every part. "
+            "Files omitted during a library change need a fresh attempt.",
+            "- **Kad coverage.** Compare distinct files attempted and acknowledged in Diagnostics. After each "
+            "five-hour interval on the same publisher, look for `Kad publication window completed` in the "
+            "info log. The summary separates first attempts from refreshes. An acknowledgement "
             "does not guarantee that another client can find a file. See the [controlled schedules and network "
             "measurements](https://github.com/emulebb/emulebb-rust/issues/720).",
+            "- **Kad cache.** A full keyword cache keeps live records while refusing new ones. "
+            "After a restart the daemon skips cached keywords with no current publisher.",
             "- **Buddy service.** Upload capacity and available connections limit the number of peers served. "
             "Set **Maximum Kad Buddy slots** to zero to stop serving other peers. You can still use a Buddy "
             "for your own connection.",
@@ -569,12 +582,16 @@ def render_notes(
             "- **Background work.** Hidden WebUI tabs pause routine reads and refresh when visible again. "
             "The daemon clears expired source request history in small batches independently of file "
             "delivery. Active downloads keep their retry delays.",
+            "- **IP filtering.** The daemon reads local lists one line at a time. After replacing the file, "
+            "choose **Reload IP filter** in Settings and check **Loaded SHA-256** and **Ranges**. If the file "
+            "cannot be read or decoded as UTF-8, the previous index stays active.",
             "- **Operations.** Inspect storage delays, download a limited support report or verify an upgrade "
             "backup offline with `check-backup`. Full diagnostic bundles contain credentials. Review and "
             "revoke individual peer or IP bans on the Uploads page. Use the [API "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/api/GUIDE-API-CONSUMERS/) for the "
             "updated settings, per-item outcomes and recovery counters.",
-            "- **Packages.** Check the package index on the release page for the exact systems, architectures, "
+            "- **Packages.** The Universal2 disk image returns for Macs. Use one installer on Intel and Apple "
+            "silicon. Check the package index on the release page for the exact systems, architectures, "
             "containers and checksums. The [platform "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-DOWNLOADS-PLATFORMS/) "
             "explains which checks ran on each kind of build.",

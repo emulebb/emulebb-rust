@@ -29,26 +29,45 @@ class StableAssetContinuityTests(unittest.TestCase):
         self.assertEqual(len(names), 175)
         digest = hashlib.sha256(("\n".join(names) + "\n").encode("utf-8")).hexdigest()
         self.assertEqual(digest, "c702ce925beaf13d3c2487a588b7331430a4571be46515434c90837049a023a6")
+        # Five public files from rust-v0.1.0 were absent in 0.1.1.
+        [retained] = baseline["retained"]
+        self.assertEqual((retained["version"], retained["releaseId"]), ("0.1.0", 485881940))
+        mac = retained["assets"]
+        self.assertEqual(len(mac), 5)
+        digest = hashlib.sha256(("\n".join(mac) + "\n").encode("utf-8")).hexdigest()
+        self.assertEqual(digest, "f23c48300290286de029f0cb8e52ea64dfebddf251b25f29cada2f3eff587a9d")
         proposed = {name.replace("0.1.1", "0.1.2") for name in names}
+        proposed.update(name.replace("0.1.0", "0.1.2") for name in mac)
+        self.assertEqual(len(proposed), 180)
         PREFLIGHT.check_previous_stable_assets(PREFLIGHT.ROOT, "0.1.2", proposed | {"new-platform.pkg"})
-        for missing in ("emulebb-rust-v0.1.2-openbsd-arm64.tgz", "emulebb-rust-v0.1.2-android-universal.apk",
-                        "RELEASE-0.1.2-PACKAGE-INDEX.md", "SHA256SUMS", "emulebb-rust-alpine-x86_64.rsa.pub"):
-            with self.subTest(missing=missing), self.assertRaises(RuntimeError) as caught:
-                PREFLIGHT.check_previous_stable_assets(PREFLIGHT.ROOT, "0.1.2", proposed - {missing})
-            self.assertIn(missing, str(caught.exception))
+        for missing in sorted(proposed):
+            with self.subTest(missing=missing):
+                with self.assertRaises(RuntimeError) as caught:
+                    PREFLIGHT.check_previous_stable_assets(PREFLIGHT.ROOT, "0.1.2", proposed - {missing})
+                self.assertIn(missing, str(caught.exception))
 
-    def test_floor_must_track_profile_upgrades_and_reject_duplicates(self) -> None:
+    def test_floor_requires_separate_older_assets_and_the_exact_upgrade_source(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary)
             tools = source / "tools"
             tools.mkdir()
             (tools / "stable-profile-baseline.json").write_text('{"version":"0.1.1"}', encoding="utf-8")
-            for previous, names in (("0.0.1", ["a"]), ("0.1.1", []), ("0.1.1", ["a", "a"])):
-                with self.subTest(previous=previous, names=names):
-                    (tools / "stable-asset-baseline.json").write_text(
-                        json.dumps({"version": previous, "assets": names}), encoding="utf-8")
-                    with self.assertRaisesRegex(RuntimeError, "baseline"):
-                        PREFLIGHT.check_previous_stable_assets(source, "0.1.2", {"a"})
+            path = tools / "stable-asset-baseline.json"
+            baseline = {"version": "0.1.1", "releaseId": 2, "assets": ["a-0.1.1"], "retained": []}
+            earlier = {"version": "0.1.0", "releaseId": 1, "assets": ["b-0.1.0"]}
+            names = {"a-0.1.2", "b-0.1.2"}
+            for retained in ([], [earlier]):
+                path.write_text(json.dumps(baseline | {"retained": retained}), encoding="utf-8")
+                PREFLIGHT.check_previous_stable_assets(source, "0.1.2", names)
+            for change in (
+                {"version": "0.0.1"}, {"assets": []}, {"assets": ["a", "a"]}, {"assets": ["a-0.1.1", "a-0.1.2"]},
+                {"retained": None}, {"retained": [None]}, {"retained": [earlier, earlier]},
+                {"retained": [earlier | {"releaseId": 2}]}, {"retained": [earlier | {"version": "0.1.3"}]},
+                {"retained": [earlier | {"assets": ["a-0.1.0"]}]}, {"retained": [earlier | {"assets": ["../b"]}]},
+            ):
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "baseline"):
+                    path.write_text(json.dumps(baseline | change), encoding="utf-8")
+                    PREFLIGHT.check_previous_stable_assets(source, "0.1.2", names)
 
 
 class StableBsdBindingTests(unittest.TestCase):
