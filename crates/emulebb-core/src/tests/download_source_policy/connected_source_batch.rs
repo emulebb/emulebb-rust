@@ -236,12 +236,30 @@ async fn cold_queue_rotates_real_tcp_frames_without_hydration() {
         for frame_index in 0..u32::from(count).div_ceil(15) {
             let elapsed = FRAME * frame_index;
             let now = initial + elapsed;
-            let batch = walk
-                .claim(&core, current, *first, flags, now)
-                .await
-                .unwrap();
+            let batch = after_mutation_capacity(async || {
+                walk.claim(&core, current, *first, flags, now).await
+            })
+            .await
+            .unwrap();
             assert!(!batch.targets.is_empty());
             assert!(batch.targets.len() <= 15);
+            // A claim reserves a position, not permission to write. Resolve transient
+            // read pressure before measuring rotation. Stop or replacement still fails
+            // the test, and the server owner checks each permit again on the wire.
+            let mut pending = handle.source_batch(generation);
+            for target in &batch.targets {
+                let hash = target.file_hash;
+                let job = &batch.transfers[&hash];
+                let permit = after_mutation_capacity(async || {
+                    core.ed2k_transfers
+                        .download_source_permit(job.token, hash, job.size_bytes)
+                        .await
+                })
+                .await
+                .unwrap()
+                .expect("cold job remains current");
+                pending.admit(hash, permit);
+            }
             let mut captured = Vec::new();
             let serve = async {
                 for target in &batch.targets {
@@ -258,17 +276,34 @@ async fn cold_queue_rotates_real_tcp_frames_without_hydration() {
                     answer(&mut stream, hash, None).await;
                 }
             };
-            let run = core.run_connected_source_batch(
-                handle.source_batch(generation),
-                &batch,
-                *first,
-                None,
-                Duration::from_secs(15),
-                &cancel,
+            let mut answered = HashSet::new();
+            let run = async {
+                let mut unsent = Vec::new();
+                pending
+                    .search(
+                        &batch.targets,
+                        Duration::from_secs(15),
+                        &cancel,
+                        &mut unsent,
+                        |hash, reply| {
+                            assert!(reply.sources.is_empty());
+                            assert!(batch.transfers.contains_key(&hash));
+                            assert!(answered.insert(hash));
+                            std::future::ready(())
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(unsent.is_empty(), "deferred writes: {unsent:?}");
+            };
+            let outcome =
+                tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, serve) })
+                    .await;
+            assert!(
+                outcome.is_ok(),
+                "jobs={count} frame={elapsed:?} requests={captured:?} replies={answered:?}"
             );
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, serve) })
-                .await
-                .expect("all eligible frames on the same connection");
+            assert_eq!(answered.len(), batch.targets.len());
             eprintln!("cold jobs={count} frame={elapsed:?} repeated hash octets={captured:?}");
             assert_eq!(
                 sent.len(),
@@ -286,17 +321,98 @@ async fn cold_queue_rotates_real_tcp_frames_without_hydration() {
                 .unwrap();
             assert!(early.targets.is_empty());
         }
-        let still_cold = core
-            .ed2k_transfers
-            .download_jobs_after(None, 60, true)
-            .await
-            .unwrap();
+        let still_cold = after_mutation_capacity(async || {
+            core.ed2k_transfers
+                .download_jobs_after(None, 60, true)
+                .await
+        })
+        .await
+        .unwrap();
         assert_eq!(still_cold.len(), usize::from(count));
         assert!(still_cold.iter().all(|job| job.storage.is_none()));
         drop(still_cold);
         assert!(core.state.lock().await.transfers.is_empty());
         core.disconnect_ed2k().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn cold_frame_refunds_capacity_deferrals_before_the_first_write() {
+    use crate::ed2k_source_batch::ConnectedSourceWalk;
+    use emulebb_ed2k::ed2k_transfer::LocalMutationError;
+
+    let (core, mut stream) = connected_without_scheduler().await;
+    let (first, job) = admit(&core, 1, 1024);
+    let (second, _) = admit(&core, 2, 1024);
+    let (handle, _, flags, generation) = core.connected_ed2k_search_session().await.unwrap();
+    let mut walk = ConnectedSourceWalk::default();
+    let now = Instant::now();
+    let cancel = CancellationToken::new();
+    let batch = walk.claim(&core, &job, first, flags, now).await.unwrap();
+    assert_eq!(batch.targets.len(), 2);
+
+    // Simulate a retained result leaving less than one exact job read available.
+    let runtime = &core.ed2k_transfers;
+    let limit = runtime.download_resource_snapshot().transient_limit;
+    let held = runtime
+        .download_job_counts()
+        .await
+        .unwrap()
+        .try_project(limit - 512 * 1024, |_| Ok(()))
+        .unwrap();
+    let refused = runtime
+        .download_source_permit(job.token, first, job.size_bytes)
+        .await;
+    assert!(matches!(
+        refused.as_ref().err().and_then(|e| e.downcast_ref()),
+        Some(LocalMutationError::Busy)
+    ));
+    core.run_connected_source_batch(
+        handle.source_batch(generation),
+        &batch,
+        first,
+        None,
+        Duration::from_secs(1),
+        &cancel,
+    )
+    .await;
+    {
+        let state = core.state.lock().await;
+        assert!(state.ed2k_server_source_last_queried.is_empty());
+        assert!(state.ed2k_server_source_last_frame_at.is_none());
+    }
+    drop(held);
+
+    // Reclaim both at the very same instant. Give the real dispatcher no extra
+    // frame or per-file cooldown and require both requests on this connection.
+    let retry = walk.claim(&core, &job, first, flags, now).await.unwrap();
+    assert_eq!(retry.targets.len(), 2);
+    let run = core.run_connected_source_batch(
+        handle.source_batch(generation),
+        &retry,
+        first,
+        None,
+        Duration::from_secs(5),
+        &cancel,
+    );
+    let serve = async {
+        for hash in [first, second] {
+            assert_eq!(request(&mut stream, 1024).await, hash);
+            answer(&mut stream, hash, None).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(run, serve) })
+        .await
+        .expect("both cold jobs reached the same server after capacity recovered");
+    assert_eq!(
+        core.state
+            .lock()
+            .await
+            .ed2k_server_source_last_queried
+            .len(),
+        2
+    );
+    core.disconnect_ed2k().await.unwrap();
 }
 
 #[tokio::test]
