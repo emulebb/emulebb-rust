@@ -182,7 +182,7 @@ checkip.amazonaws.com, v4.ident.me and ipecho.net) also see your IP address
 and port.
 
 **To upgrade**, stop the old daemon and start the new version with the same
-profile. Schema 160 opens directly. For schemas 147–159, the daemon backs up
+profile. Schema 161 opens directly. For schemas 147–160, the daemon backs up
 the database and any existing bootstrap TOML before upgrading the database
 and saved settings. The database upgrade leaves the TOML unchanged. The
 Android app updates its bundled WebUI path separately. Install a newer APK

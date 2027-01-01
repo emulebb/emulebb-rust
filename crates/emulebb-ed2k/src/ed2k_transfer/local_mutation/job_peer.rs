@@ -57,6 +57,7 @@ impl LocalMutationRegistry {
                     || matches!(
                         &delta,
                         MetadataDownloadPeerDelta::DiscoveryBatch { .. }
+                            | MetadataDownloadPeerDelta::VerifiedDirect { .. }
                             | MetadataDownloadPeerDelta::RemoveSourceById(_)
                             | MetadataDownloadPeerDelta::RemoveCallbackSource { .. }
                             | MetadataDownloadPeerDelta::ConsumeHostnameHint { .. }

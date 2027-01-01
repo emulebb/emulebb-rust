@@ -3,6 +3,8 @@ use crate::ed2k_tcp::{
     Ed2kPeerProbeOptions, Ed2kPeerProbeOutcome, Ed2kPreparedDownloadOptions, probe_file_from_peer,
 };
 
+mod expected_identity;
+
 fn assert_worker_owned<T: Send + 'static>(_: &T) {}
 
 #[tokio::test]

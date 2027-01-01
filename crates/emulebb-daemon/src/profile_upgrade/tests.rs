@@ -35,7 +35,9 @@ fn migrations() -> [Migration; 2] {
     ]
 }
 
-fn old_profile(profile: &Path, version: i64) -> Connection {
+// Synthetic migrations start with today's source layout. Production migration
+// tests restore the corresponding historical layout in prior_source_profile.
+fn synthetic_profile(profile: &Path, version: i64) -> Connection {
     let loaded = crate::DaemonProfile::load(Some(profile.to_owned())).unwrap();
     drop(loaded);
     host_bootstrap::publish(profile, BOOTSTRAP, host_bootstrap::Publication::Replace).unwrap();
@@ -63,7 +65,7 @@ fn backup_reads_wal_and_applying_a_skipped_version_preserves_settings_and_identi
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let source = SCHEMA_VERSION - 2;
-    let database = old_profile(profile, source);
+    let database = synthetic_profile(profile, source);
     // Only the synthetic migration in this test recreates this index.
     database
         .execute_batch("DROP INDEX download_jobs_live_storage_identity_idx")
@@ -128,7 +130,7 @@ fn interrupted_nightly_is_replayed_and_stable_requires_its_original_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let source = SCHEMA_VERSION - 1;
-    let database = old_profile(profile, source);
+    let database = synthetic_profile(profile, source);
     database.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     database
         .execute(
@@ -170,7 +172,7 @@ fn nightly_only_profile_can_enter_stable_after_a_nightly_upgrade() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let source = SCHEMA_VERSION - 1;
-    drop(old_profile(profile, source));
+    drop(synthetic_profile(profile, source));
 
     let nightly = prepare_owned(profile, "nightly", source, &migrations()).unwrap();
     let pending = nightly.pending.as_ref().unwrap();
@@ -197,7 +199,7 @@ fn database_only_profile_upgrades_with_current_bootstrap_defaults() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let source = SCHEMA_VERSION - 1;
-    let database = old_profile(profile, source);
+    let database = synthetic_profile(profile, source);
     // Leave the renamed setting unset and keep an explicit nullable override.
     let overrides = r#"{"transfers":{"maxConcurrentDownloads":null}}"#;
     database
@@ -256,7 +258,7 @@ fn offline_settings_leave_incompatible_sqlite_files_in_their_original_journal_mo
     for version in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path();
-        let database = old_profile(profile, version);
+        let database = synthetic_profile(profile, version);
         database
             .pragma_update(None, "journal_mode", "DELETE")
             .unwrap();
@@ -289,7 +291,7 @@ fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
     let source = SCHEMA_VERSION - 1;
-    let database = old_profile(profile, source);
+    let database = synthetic_profile(profile, source);
     let original = fs::read(profile.join(PROFILE_SETTINGS_FILE)).unwrap();
     let before = fs::read_dir(profile).unwrap().count();
     let unsupported = prepare_owned(profile, "stable", SCHEMA_VERSION, &migrations())
@@ -316,9 +318,17 @@ fn unsupported_and_failed_upgrade_leave_the_profile_in_its_source_format() {
 }
 
 fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
-    let db = old_profile(profile, revision);
-    db.execute_batch(include_str!("../../tests/fixtures/pre_153_sources.sql"))
+    let db = synthetic_profile(profile, revision);
+    if revision < 153 {
+        db.execute_batch(include_str!("../../tests/fixtures/pre_153_sources.sql"))
+            .unwrap();
+    } else if revision < 161 {
+        db.execute_batch(
+            "DROP INDEX download_job_sources_verified_direct_idx;
+             ALTER TABLE download_job_sources DROP COLUMN verified_direct_at_s;",
+        )
         .unwrap();
+    }
     db
 }
 
@@ -344,7 +354,7 @@ fn schema_159_uses_the_platform_stun_default_for_either_seed_choice() {
 fn check_discovery_upgrade(version: i64, auto_seed_discovery: Option<bool>) {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let db = old_profile(profile, version);
+    let db = prior_source_profile(profile, version);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute(
         "INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,?1)",
@@ -410,7 +420,7 @@ fn check_discovery_upgrade(version: i64, auto_seed_discovery: Option<bool>) {
 fn schema_156_adds_empty_buddy_hints_and_preserves_controls_and_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let db = old_profile(profile, 156);
+    let db = prior_source_profile(profile, 156);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch("DROP TABLE kad_buddy_candidates;
         INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,156);
@@ -479,7 +489,7 @@ fn schema_156_adds_empty_buddy_hints_and_preserves_controls_and_backup() {
 fn schema_155_preserves_sparse_overrides_and_defaults_new_kad_limits() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let db = old_profile(profile, 155);
+    let db = prior_source_profile(profile, 155);
     db.execute_batch("DROP TABLE kad_buddy_candidates").unwrap();
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch("INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,155);")
@@ -523,7 +533,7 @@ fn schema_155_preserves_sparse_overrides_and_defaults_new_kad_limits() {
 fn schema_154_keeps_sparse_peer_files_settings_and_original_backup() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let db = old_profile(profile, 154);
+    let db = prior_source_profile(profile, 154);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch(
         "DROP TABLE kad_buddy_candidates;
@@ -596,7 +606,7 @@ fn schema_154_keeps_sparse_peer_files_settings_and_original_backup() {
 fn schema_153_keeps_kad_clocks_without_inventing_a_source_route() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let db = old_profile(profile, 153);
+    let db = prior_source_profile(profile, 153);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
     db.execute_batch(
         "DROP TABLE kad_buddy_candidates;
@@ -650,15 +660,15 @@ fn schema_153_keeps_kad_clocks_without_inventing_a_source_route() {
     );
 }
 
-#[test]
-fn schema_152_keeps_direct_server_and_availability_identities_in_the_backup_and_live_profile() {
-    let temp = tempfile::tempdir().unwrap();
-    let profile = temp.path();
-    let db = prior_source_profile(profile, 152);
-    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+fn profile_with_source_availability(profile: &Path, revision: i64) -> Result<Connection> {
+    let db = prior_source_profile(profile, revision);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE)?;
+    db.execute(
+        "INSERT INTO profile_compatibility(id, stable_schema) VALUES (1,?1)",
+        [revision],
+    )?;
     db.execute_batch(
-        "INSERT INTO profile_compatibility(id, stable_schema) VALUES (1,152);
-         UPDATE app_settings SET overrides_json='{}' WHERE id=1;
+        "UPDATE app_settings SET overrides_json='{}' WHERE id=1;
          INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
            VALUES (1,x'102132435465768798A9BACBDCEDFE0F','Sample.bin',0,0,0);
          INSERT INTO download_jobs(id,known_file_id,expected_size_bytes,display_name,part_size_bytes,
@@ -668,8 +678,130 @@ fn schema_152_keeps_direct_server_and_availability_identities_in_the_backup_and_
            VALUES (11,7,'192.0.2.8',4662,NULL,NULL,NULL,x'33333333333333333333333333333333',3,'direct',unixepoch()-10,unixepoch()),
                   (13,7,'192.0.2.8',4662,8,3221225991,4661,NULL,1,'server',unixepoch()-11,unixepoch());
          INSERT INTO download_job_source_availability
-           SELECT 7,id,0,zeroblob(16),user_hash,16,1,x'01',unixepoch() FROM download_job_sources WHERE id=11;"
-    ).unwrap();
+           SELECT 7,id,0,zeroblob(16),user_hash,16,1,x'01',unixepoch() FROM download_job_sources WHERE id=11;",
+    )?;
+    Ok(db)
+}
+
+#[test]
+fn schema_160_preserves_routes_and_backup_without_inventing_direct_verification() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path();
+    let db = profile_with_source_availability(profile, 160)?;
+    db.execute_batch(
+        // Keep both routes inside the normal startup retention window.
+        "INSERT INTO download_job_sources(id,job_id,ip,tcp_port,user_hash,discovery_source,kad_low_id,
+           first_seen_at_s,last_seen_at_s)
+         VALUES (14,7,'192.0.2.9',4662,x'33333333333333333333333333333333',3,0,unixepoch()-5,unixepoch()),
+                (15,7,'192.0.2.8',4662,x'33333333333333333333333333333333',3,1,unixepoch()-5,unixepoch());",
+    )?;
+    let identity = profile_identity(&db)?;
+    drop(db);
+    let prepared = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )?;
+    let id = prepared.pending.as_ref().unwrap().id;
+    prepared.finish(profile)?;
+    check_upgrade_backup(profile, id)?;
+    let backup = backup_directory(profile, id);
+    for (directory, expected) in [(backup.as_path(), 160), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory)?.unwrap();
+        assert_eq!(schema_version(&db)?, expected);
+        assert_eq!(profile_identity(&db)?, identity);
+        let count = |sql| db.query_row::<i64, _, _>(sql, [], |row| row.get(0));
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM download_job_sources WHERE job_id=7 AND
+                 ((id IN (11,14) AND low_client_id IS NULL AND kad_low_id=0)
+                  OR (id=13 AND low_client_id=8) OR (id=15 AND kad_low_id=1))"
+            )?,
+            4
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM download_job_source_availability a
+                 JOIN download_job_sources s ON s.job_id=a.job_id AND s.id=a.source_id
+                 WHERE s.id=11 AND s.user_hash=a.observed_user_hash AND a.part_status=x'01'"
+            )?,
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM pragma_table_info('download_job_sources') WHERE name='verified_direct_at_s'"
+            )?,
+            i64::from(expected != 160)
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM sqlite_schema WHERE name='download_job_sources_verified_direct_idx'"
+            )?,
+            i64::from(expected != 160)
+        );
+    }
+    let db = open_existing(profile)?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(verified_direct_at_s) FROM download_job_sources",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        0
+    );
+    let verify = "UPDATE download_job_sources SET verified_direct_at_s=20 WHERE id=?1";
+    assert!(db.execute(verify, [15]).is_err());
+    assert_eq!(db.execute(verify, [11])?, 1);
+    assert!(db.execute(verify, [14]).is_err());
+    drop(db);
+    let reopened = crate::DaemonProfile::load_for_import(profile.to_owned())?;
+    let _metadata = reopened.open_metadata_store()?;
+    let db = existing_database(reopened.profile_io_dir())?.unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT verified_direct_at_s FROM download_job_sources WHERE id=11",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        20
+    );
+    Ok(())
+}
+
+#[test]
+fn schema_160_rejects_a_current_layout_with_a_downgraded_marker() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = synthetic_profile(profile, 160);
+    db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
+    db.execute_batch(
+        "INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,160);
+         UPDATE app_settings SET overrides_json='{}' WHERE id=1;",
+    )
+    .unwrap();
+    let error = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("migration from profile schema 160 failed")
+    );
+    assert_eq!(schema_version(&db).unwrap(), 160);
+    assert!(!profile.join(PENDING).exists());
+}
+
+#[test]
+fn schema_152_keeps_direct_server_and_availability_identities_in_the_backup_and_live_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path();
+    let db = profile_with_source_availability(profile, 152).unwrap();
     let identity = profile_identity(&db).unwrap();
     drop(db);
     let prepared = prepare_owned(

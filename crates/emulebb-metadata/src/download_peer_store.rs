@@ -35,6 +35,12 @@ impl MetadataDiscoveredSource {
 
 #[derive(Debug, Clone)]
 pub enum MetadataDownloadPeerDelta {
+    /// A verified part received from the authenticated outbound listener.
+    VerifiedDirect {
+        endpoint: SocketAddrV4,
+        user_hash: [u8; 16],
+        connect_options: Option<u8>,
+    },
     Availability {
         source: MetadataTransferSource,
         session_id: [u8; 16],
@@ -196,6 +202,8 @@ fn download_source_route(
 
 #[derive(Debug)]
 pub struct MetadataDownloadSourceEndpoint {
+    /// A different direct listener for this same job and peer has fresh proof.
+    pub has_verified_alternative: bool,
     pub id: i64,
     pub ip: std::net::Ipv4Addr,
     pub tcp_port: u16,
@@ -450,7 +458,7 @@ impl MetadataDownloadPeerDelta {
                 );
                 source_bytes(source)? + available_parts.capacity() + 128
             }
-            Self::KadLowId { .. } => 128,
+            Self::KadLowId { .. } | Self::VerifiedDirect { .. } => 128,
             Self::CallbackReply { description, .. } => {
                 let mut bytes = 128;
                 if let Some((comment, _)) = description {
@@ -510,6 +518,61 @@ impl MetadataDownloadPeerDelta {
     }
 }
 
+fn direct_proof_cutoff(now: i64) -> i64 {
+    now.saturating_sub(crate::store::TRANSFER_SOURCE_TTL_MS / 1000)
+}
+
+/// The immediate writer transaction fences both steps. A late result for a
+/// removed or replaced candidate must never demote the previous listener.
+fn verify_direct(
+    conn: &Connection,
+    token: JobToken,
+    endpoint: SocketAddrV4,
+    user_hash: &[u8; 16],
+    connect_options: Option<u8>,
+) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+
+    ensure!(
+        crate::has_usable_peer_user_hash(user_hash) && endpoint.port() != 0,
+        "invalid verified direct source"
+    );
+    let Some(id) = conn
+        .prepare_cached(
+            "SELECT id FROM download_job_sources
+         WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL
+           AND kad_low_id=0 AND user_hash=?4",
+        )?
+        .query_row(
+            params![
+                token.job_id,
+                endpoint.ip().to_string(),
+                endpoint.port(),
+                user_hash
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    conn.prepare_cached(
+        "UPDATE download_job_sources SET verified_direct_at_s=NULL
+         WHERE job_id=?1 AND user_hash=?2 AND verified_direct_at_s IS NOT NULL AND id<>?3",
+    )?
+    .execute(params![token.job_id, user_hash, id])?;
+    ensure!(
+        conn.prepare_cached(
+            "UPDATE download_job_sources SET verified_direct_at_s=?2,last_seen_at_s=?2,
+               connect_options=coalesce(?3,connect_options) WHERE id=?1"
+        )?
+        .execute(params![id, crate::store::unix_s(), connect_options])?
+            == 1,
+        "verified direct source update was ignored"
+    );
+    Ok(true)
+}
+
 fn upsert_source(
     conn: &Connection,
     token: JobToken,
@@ -526,17 +589,20 @@ fn upsert_source(
         // descriptions use the independently admitted identity instead.
         let existing: Option<i64> = conn.query_row(
             "SELECT coalesce(
-                (SELECT id FROM download_job_sources WHERE job_id=?1 AND user_hash=?4 AND low_client_id IS NULL AND kad_low_id=0 ORDER BY id LIMIT 1),
+                (SELECT id FROM download_job_sources WHERE job_id=?1 AND user_hash=?4 AND low_client_id IS NULL AND kad_low_id=0
+                 ORDER BY (ip=?2 AND tcp_port=?3) DESC,id LIMIT 1),
                 (SELECT id FROM download_job_sources
                  WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL AND kad_low_id=0 LIMIT 1))",
             params![token.job_id, source.ip, source.tcp_port, hash], |row| row.get(0),
         )?;
         if let Some(id) = existing {
             return Ok(conn.execute("UPDATE download_job_sources SET file_comment=?2,file_rating=?3,
-                user_hash=coalesce(user_hash,?4),connect_options=coalesce(connect_options,?5),last_seen_at_s=?6 WHERE id=?1
+                user_hash=coalesce(user_hash,?4),
+                connect_options=CASE WHEN ip=?7 AND tcp_port=?8 THEN coalesce(connect_options,?5) ELSE connect_options END,
+                last_seen_at_s=CASE WHEN ip=?7 AND tcp_port=?8 THEN ?6 ELSE last_seen_at_s END WHERE id=?1
                 AND (?4 IS NULL OR user_hash IS NULL OR user_hash=?4)
                 AND (?2<>'' OR ?3<>0 OR file_comment<>'' OR file_rating<>0)",
-                params![id, source.file_comment, rating, hash, source.connect_options, now])? != 0);
+                params![id, source.file_comment, rating, hash, source.connect_options, now, source.ip, source.tcp_port])? != 0);
         }
         if source.file_comment.is_empty() && rating == 0 {
             return Ok(false);
@@ -551,6 +617,8 @@ fn upsert_source(
     };
     // A different known hash starts a new route at this address. SQL NULL
     // keeps partial rediscovery eligible to enrich the existing observation.
+    // Rediscovery is a hint. It cannot replace the identity, options or
+    // service address of a listener proven by an authenticated transfer.
     Ok(conn.prepare_cached("INSERT INTO download_job_sources(job_id,ip,tcp_port,user_hash,connect_options,file_comment,file_rating,first_seen_at_s,last_seen_at_s,
             low_client_id,server_ip,server_port,discovery_source)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11,?12)
@@ -570,10 +638,13 @@ fn upsert_source(
             file_rating=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0
                 OR excluded.user_hash<>download_job_sources.user_hash
                 THEN excluded.file_rating ELSE download_job_sources.file_rating END,
-            last_seen_at_s=excluded.last_seen_at_s")?.execute(
+            verified_direct_at_s=NULL,
+            last_seen_at_s=excluded.last_seen_at_s
+        WHERE download_job_sources.verified_direct_at_s IS NULL
+           OR download_job_sources.verified_direct_at_s NOT BETWEEN ?13 AND ?8")?.execute(
         params![token.job_id, source.ip, source.tcp_port, hash, source.connect_options, source.file_comment,
             rating, now, low_client_id, server.map(|addr| u32::from(*addr.ip())),
-            server.map(|addr| addr.port()), discovery_source.map(|source| source as u8)])? != 0)
+            server.map(|addr| addr.port()), discovery_source.map(|source| source as u8), direct_proof_cutoff(now)])? != 0)
 }
 
 fn insert_observation(
@@ -624,7 +695,10 @@ impl MetadataStore {
             params![token.job_id, i64::try_from(token.generation)?, rename, discovery_hash],
             |row| row.get(0),
         )?;
-        if !current && discovery_hash.is_some() {
+        if !current
+            && (discovery_hash.is_some()
+                || matches!(delta, MetadataDownloadPeerDelta::VerifiedDirect { .. }))
+        {
             return Ok(MetadataDownloadPeerChange {
                 changed: false,
                 display_name: None,
@@ -633,6 +707,11 @@ impl MetadataStore {
         ensure!(current, "stale download peer callback");
         let mut name = None;
         let changed = match delta {
+            MetadataDownloadPeerDelta::VerifiedDirect {
+                endpoint,
+                user_hash,
+                connect_options,
+            } => verify_direct(&tx, token, *endpoint, user_hash, *connect_options)?,
             MetadataDownloadPeerDelta::Availability {
                 source,
                 session_id,
@@ -679,6 +758,7 @@ impl MetadataStore {
             MetadataDownloadPeerDelta::DiscoveryBatch { sources, .. } => {
                 // Keep wire order. Later reports can enrich an endpoint while
                 // the first known discovery mechanism stays authoritative.
+                let now = crate::store::unix_s();
                 for row in sources {
                     ensure!(
                         upsert_source(
@@ -688,7 +768,25 @@ impl MetadataStore {
                             false,
                             row.route,
                             row.discovery_source
-                        )?,
+                        )? || !matches!(
+                            row.route,
+                            Some(MetadataDownloadSourceRoute::ServerLowId { .. })
+                        ) && tx
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM download_job_sources
+                                 WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL
+                                   AND kad_low_id=0 AND verified_direct_at_s BETWEEN ?4 AND ?5)"
+                            )?
+                            .query_row(
+                                params![
+                                    token.job_id,
+                                    row.source.ip,
+                                    row.source.tcp_port,
+                                    direct_proof_cutoff(now),
+                                    now
+                                ],
+                                |row| row.get::<_, bool>(0),
+                            )?,
                         "discovered source upsert was ignored"
                     );
                 }
@@ -794,16 +892,24 @@ impl MetadataStore {
         };
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,
-                    s.low_client_id,s.server_ip,s.server_port
+                    s.low_client_id,s.server_ip,s.server_port,
+                    s.low_client_id IS NULL AND s.user_hash IS NOT NULL AND EXISTS(
+                        SELECT 1 FROM download_job_sources v
+                        WHERE v.job_id=s.job_id AND v.user_hash=s.user_hash AND v.id<>s.id
+                          AND v.verified_direct_at_s IS NOT NULL
+                          AND v.verified_direct_at_s BETWEEN ?5 AND ?6)
             FROM download_job_sources s JOIN download_jobs j ON j.id=s.job_id
             WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
             {predicate} ORDER BY s.id LIMIT ?4"
         ))?;
+        let now = crate::store::unix_s();
         let mut rows = stmt.query(params![
             token.job_id,
             after,
             i64::try_from(token.generation)?,
-            i64::try_from(limit)?
+            i64::try_from(limit)?,
+            direct_proof_cutoff(now),
+            now
         ])?;
         let mut result = Vec::with_capacity(limit);
         while let Some(row) = rows.next()? {
@@ -822,6 +928,7 @@ impl MetadataStore {
                 user_hash: hash,
                 connect_options: row.get(4)?,
                 route: download_source_route(row, 5)?,
+                has_verified_alternative: row.get(8)?,
             });
         }
         Ok(result)

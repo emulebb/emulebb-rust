@@ -953,12 +953,17 @@ CREATE TABLE download_job_sources (
     kad_low_id INTEGER NOT NULL DEFAULT 0 CHECK(
         kad_low_id = 0 OR (kad_low_id = 1 AND user_hash IS NOT NULL
             AND low_client_id IS NULL AND server_ip IS NULL AND discovery_source IS 3)),
+    verified_direct_at_s INTEGER CHECK(verified_direct_at_s IS NULL OR (
+        verified_direct_at_s >= 0 AND user_hash IS NOT NULL AND low_client_id IS NULL AND kad_low_id = 0)),
     CHECK((server_ip IS NULL) = (server_port IS NULL)),
     CHECK(low_client_id IS NULL OR server_ip IS NOT NULL)
 ) STRICT;
 
 CREATE UNIQUE INDEX download_job_sources_identity_idx
 ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL AND kad_low_id=0;
+
+CREATE UNIQUE INDEX download_job_sources_verified_direct_idx
+ON download_job_sources(job_id, user_hash) WHERE verified_direct_at_s IS NOT NULL;
 
 CREATE UNIQUE INDEX download_job_sources_kad_idx
 ON download_job_sources(job_id, user_hash) WHERE kad_low_id=1;

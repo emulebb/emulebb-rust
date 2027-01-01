@@ -202,6 +202,92 @@ async fn availability_summary_keeps_votes_beyond_the_snapshot_limit() {
     );
 }
 
+#[test]
+fn verified_direct_listener_requires_authenticated_outbound_identity() {
+    use super::{DownloadActivityPeer, PeerCreditIdentity};
+    let peer = endpoint(2);
+    let hash = [0x52; 16];
+    let outbound = DownloadActivityPeer::outbound(peer);
+    let valid = PeerCreditIdentity {
+        user_hash: hash,
+        verified: true,
+    };
+    let delta = |path: DownloadActivityPeer, identity, hello| {
+        path.verified_listener(identity, hello, Some(7))
+    };
+    assert!(matches!(delta(outbound,Some(valid),Some(hash)),
+        Some(emulebb_metadata::MetadataDownloadPeerDelta::VerifiedDirect{
+            endpoint,user_hash,connect_options:Some(7)
+        }) if SocketAddr::V4(endpoint)==peer && user_hash==hash));
+    for (identity, hello) in [
+        (None, Some(hash)),
+        (Some(valid), None),
+        (Some(valid), Some([0x53; 16])),
+        (
+            Some(PeerCreditIdentity {
+                verified: false,
+                ..valid
+            }),
+            Some(hash),
+        ),
+        (
+            Some(PeerCreditIdentity {
+                user_hash: [0; 16],
+                ..valid
+            }),
+            Some([0; 16]),
+        ),
+    ] {
+        assert!(delta(outbound, identity, hello).is_none());
+    }
+    let returned = DownloadActivityPeer::new(peer.into(), peer);
+    let callback =
+        DownloadActivityPeer::new(emulebb_metadata::DownloadRouteSource::KadLowId(hash), peer);
+    for path in [returned, callback] {
+        assert!(delta(path, Some(valid), Some(hash)).is_none());
+    }
+}
+
+#[tokio::test]
+async fn live_source_replacement_drops_the_previous_peers_options_and_parts() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let job = admit_download_job(&runtime, Ed2kHash([0x67; 16]), "identity.bin".into(), 1024);
+    drop(runtime.ensure_job(&job).await.unwrap());
+    let now = Instant::now();
+    let peer = endpoint(3);
+    let status = |id, options| {
+        assert!(runtime.note_download_source_part_bitmap_at(
+            job.token,
+            peer,
+            id,
+            options,
+            vec![true],
+            now
+        ));
+    };
+    let check = |id, options, parts: Option<&[bool]>| {
+        let mut seen = 0;
+        runtime.visit_live_source_protocol(job.token, |address, actual, flags, map| {
+            assert_eq!((address, actual, flags, map), (peer, id, options, parts));
+            seen += 1;
+            true
+        });
+        assert_eq!(seen, 1);
+    };
+    status(Some([1; 16]), Some(7));
+    status(Some([1; 16]), None);
+    check(Some([1; 16]), Some(7), Some(&[true]));
+    status(Some([2; 16]), None);
+    check(Some([2; 16]), None, Some(&[true]));
+    status(Some([2; 16]), Some(3));
+    runtime.note_download_source_bytes_at(job.token, peer, Some([3; 16]), None, 1, now);
+    check(Some([3; 16]), None, None);
+    status(Some([3; 16]), Some(1));
+    status(None, None);
+    check(None, None, Some(&[true]));
+}
+
 #[tokio::test]
 async fn availability_summary_preserves_votes_expiry_and_generation() {
     let root = tempfile::tempdir().unwrap();

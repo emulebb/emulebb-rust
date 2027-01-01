@@ -1358,3 +1358,4 @@ fn payload_verification_does_not_freeze_name_but_attempt_and_terminal_completion
 }
 
 mod discovery_batch;
+mod verified_direct;

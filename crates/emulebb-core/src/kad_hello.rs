@@ -362,31 +362,34 @@ async fn probe_kad_firewalled_tcp(
 async fn kad_firewalled_request_allowed(
     reachability: &ExternalReachability,
     kad_firewall: &Arc<Mutex<KadFirewallState>>,
-    our_tcp_port: u16,
-    from: SocketAddr,
-    requester_tcp_port: u16,
+    listener: SocketAddr,
+    requester: SocketAddr,
 ) -> bool {
-    let IpAddr::V4(from_ip) = from.ip() else {
+    if !requester.is_ipv4() {
         // Non-IPv4 requesters are already unanswered (send_kad_firewalled_response
         // only replies to IPv4); stay silent.
         return false;
-    };
-    // (a) self-endpoint.
-    if reachability.get() == Some(from_ip)
-        && (requester_tcp_port == our_tcp_port
-            || requester_tcp_port == reachability.advertised_tcp_port(our_tcp_port))
-    {
-        tracing::debug!("ignoring Kad firewalled-check from {from}: self endpoint");
+    }
+    // WHY: another client at the same public IPv4 can own our internal port
+    // after translation. Compare the actual listener and one current public pair.
+    let snapshot = reachability.snapshot();
+    let advertised = snapshot
+        .public_ip()
+        .map(|ip| SocketAddr::from((ip, snapshot.advertised_tcp_port(listener.port()))));
+    if requester == listener || Some(requester) == advertised {
+        tracing::debug!("ignoring Kad firewalled-check from {requester}: self endpoint");
         return false;
     }
-    // (b) Kad TCP firewall-check collision (we are probing this IP for our own
+    // Kad TCP firewall-check collision (we are probing this IP for our own
     // firewall recheck / buddy stuff), so don't also connect back to it.
     if kad_firewall
         .lock()
         .await
-        .is_tcp_firewall_check_ip(from.ip(), OffsetDateTime::now_utc())
+        .is_tcp_firewall_check_ip(requester.ip(), OffsetDateTime::now_utc())
     {
-        tracing::debug!("ignoring Kad firewalled-check from {from}: TCP firewall-check collision");
+        tracing::debug!(
+            "ignoring Kad firewalled-check from {requester}: TCP firewall-check collision"
+        );
         return false;
     }
     true
@@ -402,10 +405,9 @@ pub(crate) async fn answer_kad_firewalled_request(
     tcp_port: u16,
 ) {
     let from = reply.addr();
-    // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
-    if !kad_firewalled_request_allowed(&reachability, &kad_firewall, our_tcp_port, from, tcp_port)
-        .await
-    {
+    let listener = SocketAddr::from((binding.address, our_tcp_port));
+    let peer_addr = SocketAddr::new(from.ip(), tcp_port);
+    if !kad_firewalled_request_allowed(&reachability, &kad_firewall, listener, peer_addr).await {
         return;
     }
     if let Err(error) = send_kad_firewalled_response(&dht, reply).await {
@@ -416,7 +418,6 @@ pub(crate) async fn answer_kad_firewalled_request(
         return;
     }
 
-    let peer_addr = SocketAddr::new(from.ip(), tcp_port);
     let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
     match probe_kad_firewalled_tcp(binding, peer_addr, timeout).await {
         Ok(()) => {
@@ -472,15 +473,8 @@ pub(crate) async fn answer_modern_kad_firewalled_request(
     req: Firewalled2Req,
 ) {
     let from = reply.addr();
-    // Oracle RequestTCP gate (ClientList.cpp:836-866): silent when refused.
-    if !kad_firewalled_request_allowed(
-        &reachability,
-        &kad_firewall,
-        listener_addr.port(),
-        from,
-        req.tcp_port,
-    )
-    .await
+    let peer_addr = SocketAddr::new(from.ip(), req.tcp_port);
+    if !kad_firewalled_request_allowed(&reachability, &kad_firewall, listener_addr, peer_addr).await
     {
         return;
     }
@@ -492,7 +486,6 @@ pub(crate) async fn answer_modern_kad_firewalled_request(
         return;
     }
 
-    let peer_addr = SocketAddr::new(from.ip(), req.tcp_port);
     let timeout = Duration::from_secs(KAD_FIREWALLED_TCP_PROBE_TIMEOUT_SECS);
     let hello_identity = match kad_firewall_ack_hello_identity(&dht, listener_addr, &network) {
         Ok(identity) => identity,
@@ -581,64 +574,75 @@ mod tests {
     /// already running a Kad TCP firewall check against that IP (collision).
     #[tokio::test]
     async fn firewalled_request_gate_refuses_self_and_collision() {
-        let our_ip = Ipv4Addr::new(198, 51, 100, 7);
-        let our_tcp_port = 4662u16;
+        let listener = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 4662));
+        let public_ip = Ipv4Addr::new(198, 51, 100, 7);
+        let public = SocketAddr::from((public_ip, listener.port()));
+        let peer = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 20), listener.port()));
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
-        reachability_lease.writer().set_fallback_public_ip(our_ip);
         let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
+        let allowed =
+            |peer| kad_firewalled_request_allowed(&reachability, &kad_firewall, listener, peer);
 
-        // (a) self-endpoint: same IP + our TCP port -> refused.
-        let self_from = SocketAddr::new(IpAddr::V4(our_ip), 55000);
-        assert!(
-            !kad_firewalled_request_allowed(
-                &reachability,
-                &kad_firewall,
-                our_tcp_port,
-                self_from,
-                our_tcp_port,
-            )
-            .await
-        );
+        assert!(!allowed(listener).await);
+        assert!(allowed(public).await);
+        reachability_lease
+            .writer()
+            .set_fallback_public_ip(public_ip);
+        assert!(!allowed(public).await);
+        assert!(allowed(peer).await);
 
-        // (b) collision: an IP we are mid TCP firewall-check with -> refused.
-        let peer_ip = Ipv4Addr::new(203, 0, 113, 20);
-        let peer_from = SocketAddr::new(IpAddr::V4(peer_ip), 55000);
         kad_firewall
             .lock()
             .await
-            .add_tcp_firewall_check_ip(IpAddr::V4(peer_ip), OffsetDateTime::now_utc());
-        assert!(
-            !kad_firewalled_request_allowed(
-                &reachability,
-                &kad_firewall,
-                our_tcp_port,
-                peer_from,
-                our_tcp_port,
-            )
-            .await
-        );
+            .add_tcp_firewall_check_ip(peer.ip(), OffsetDateTime::now_utc());
+        assert!(!allowed(peer).await);
     }
 
-    /// LOWID-G6: a normal requester (not us, no in-flight firewall-check
-    /// collision) is allowed, so the responder answers with RES + the probe.
-    #[tokio::test]
-    async fn firewalled_request_gate_allows_normal_requester() {
+    #[tokio::test(start_paused = true)]
+    async fn firewalled_request_gate_follows_current_tcp_mapping_on_shared_ipv4() {
+        use emulebb_ed2k::reachability::NatPortGrant;
+
+        let listener = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 4662));
+        let shared_ip = Ipv4Addr::new(198, 51, 100, 7);
+        let peer = SocketAddr::from((shared_ip, listener.port()));
+        let mapped = SocketAddr::from((shared_ip, 45_000));
+        let replacement = SocketAddr::from((shared_ip, 45_001));
         let reachability_authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
         let reachability = reachability_authority.reader();
         let reachability_lease = reachability_authority.begin_runtime();
-        reachability_lease
-            .writer()
-            .set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 7));
+        let writer = reachability_lease.writer();
+        writer.set_fallback_public_ip(shared_ip);
         let kad_firewall = Arc::new(Mutex::new(KadFirewallState::default()));
-        let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30)), 55000);
-        assert!(
-            kad_firewalled_request_allowed(&reachability, &kad_firewall, 4662, from, 4662).await
+        let allowed =
+            |peer| kad_firewalled_request_allowed(&reachability, &kad_firewall, listener, peer);
+
+        writer.set_nat_mapped_ports(NatPortGrant::new(mapped.port(), None), None);
+        assert!(allowed(peer).await);
+        assert!(!allowed(listener).await);
+        assert!(!allowed(mapped).await);
+        assert!(allowed(SocketAddr::new(listener.ip(), mapped.port())).await);
+
+        let lifetime = Duration::from_secs(5);
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(
+                replacement.port(),
+                Some(tokio::time::Instant::now() + lifetime),
+            ),
+            None,
         );
-        // A matching TCP port but a different IP than ours is not a self-endpoint.
-        assert!(
-            kad_firewalled_request_allowed(&reachability, &kad_firewall, 4662, from, 4662).await
-        );
+        assert!(allowed(mapped).await);
+        assert!(!allowed(replacement).await);
+        tokio::time::advance(lifetime).await;
+        assert!(allowed(replacement).await);
+        assert!(!allowed(peer).await);
+        assert!(!allowed(listener).await);
+
+        kad_firewall
+            .lock()
+            .await
+            .add_tcp_firewall_check_ip(peer.ip(), OffsetDateTime::now_utc());
+        assert!(!allowed(replacement).await);
     }
 }

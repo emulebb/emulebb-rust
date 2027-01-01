@@ -115,6 +115,7 @@ pub(in crate::ed2k_tcp) async fn probe_accepted_file(
             options.dispatcher,
             ProbeExchangeOptions {
                 peer_addr: options.peer_addr,
+                expected_user_hash: None,
                 file_hash: options.file_hash,
                 file_size: options.file_size,
                 verified_parts: &parts.verified_parts,

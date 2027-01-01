@@ -82,6 +82,18 @@ use startup::{DownloadStartupStep, advance_download_startup, upload_request_dela
 pub(in crate::ed2k_tcp) use state::DownloadConnectionState;
 use state::DownloadSessionState;
 
+// WHY: a third-party route may reach another listener. Reject only this
+// attempt, before binding either direction of the socket to the wrong peer.
+fn check_expected_user_hash(expected: Option<[u8; 16]>, observed: [u8; 16]) -> Result<()> {
+    anyhow::ensure!(
+        expected
+            .filter(emulebb_metadata::has_usable_peer_user_hash)
+            .is_none_or(|hash| hash == observed),
+        "direct source HELLO did not match the expected user hash"
+    );
+    Ok(())
+}
+
 fn apply_emule_info_profile(
     session_state: &mut DownloadSessionState,
     profile: DecodedEmuleInfoProfile,
@@ -484,7 +496,7 @@ async fn run_download_session(
                 initial_hello_complete,
                 initial_secure_ident_started,
                 true,
-                peer_user_hash,
+                peer_user_hash.filter(|_| initial_hello_complete),
                 peer_connect_options,
                 connection_state.as_deref(),
             ),
@@ -498,7 +510,14 @@ async fn run_download_session(
         DownloadRouteSource::Endpoint(endpoint) => endpoint,
         _ => peer_addr,
     };
-    let source = DownloadActivityPeer::new(route_source, source_addr);
+    let source = if connection_route == crate::ed2k_transfer::DownloadConnectionRoute::DirectTcp
+        && session_state.returning_grant_stop.is_none()
+        && route_source == DownloadRouteSource::Endpoint(peer_addr)
+    {
+        DownloadActivityPeer::outbound(peer_addr)
+    } else {
+        DownloadActivityPeer::new(route_source, source_addr)
+    };
     // A returning grant can be retired by the queue owner. Reuse the
     // session's cooperative cancellation path so buffered prefixes flush.
     let redundant_peer = session_state
@@ -976,6 +995,23 @@ async fn run_download_session(
                     anyhow::bail!("timed out waiting for ED2K peer packet from {peer_addr}");
                 }
             };
+            let hello = match (packet.protocol, packet.opcode) {
+                (OP_EDONKEYPROT, OP_HELLO) => Some(decode_hello_profile(&packet.payload)?),
+                (OP_EDONKEYPROT, OP_HELLOANSWER) => Some(decode_hello_answer_profile(&packet.payload)?),
+                _ => None,
+            };
+            if let Some(profile) = &hello {
+                if session_state.hello_complete {
+                    anyhow::ensure!(
+                        session_state.peer_user_hash.is_none_or(|hash| hash == profile.identity.user_hash),
+                        "eD2k peer {peer_addr} changed its established user hash",
+                    );
+                } else {
+                    // A fresh connection has no observed identity. Only the
+                    // original dial request carries the expected hash.
+                    check_expected_user_hash(peer_user_hash, profile.identity.user_hash)?;
+                }
+            }
             upload_facet.extended_requests = session_state.extended_requests;
             upload_facet.note_packet();
             let upload_dispatch = upload_facet
@@ -1007,11 +1043,7 @@ async fn run_download_session(
             }
             match (packet.protocol, packet.opcode) {
                 (OP_EDONKEYPROT, OP_HELLO) => {
-                    let hello_profile = decode_hello_profile(&packet.payload)?;
-                    anyhow::ensure!(
-                        !session_state.hello_complete || session_state.peer_user_hash.is_none_or(|hash| hash == hello_profile.identity.user_hash),
-                        "eD2k peer {peer_addr} changed its established user hash",
-                    );
+                    let hello_profile = hello.expect("HELLO checked before upload dispatch");
                     if !upload_facet
                             .bind_hello(
                                 transfer_runtime,
@@ -1108,11 +1140,7 @@ async fn run_download_session(
                     }
                 }
                 (OP_EDONKEYPROT, OP_HELLOANSWER) => {
-                    let hello_profile = decode_hello_answer_profile(&packet.payload)?;
-                    anyhow::ensure!(
-                        !session_state.hello_complete || session_state.peer_user_hash.is_none_or(|hash| hash == hello_profile.identity.user_hash),
-                        "eD2k peer {peer_addr} changed its established user hash",
-                    );
+                    let hello_profile = hello.expect("HELLOANSWER checked before upload dispatch");
                     if !upload_facet
                             .bind_hello(
                                 transfer_runtime,

@@ -122,6 +122,17 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         if outcome.verification_failed_part().is_some() {
             *active_piece_request = None;
         }
+        if outcome.is_completed() {
+            transfer_runtime
+                .note_verified_direct_part(
+                    manifest.token,
+                    source,
+                    credit_identity,
+                    peer_user_hash,
+                    peer_connect_options,
+                )
+                .await;
+        }
         note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
         dump_ed2k_tcp_download_meta(
             peer_addr,
@@ -316,6 +327,17 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
         }
         if outcome.verification_failed_part().is_some() {
             *active_piece_request = None;
+        }
+        if outcome.is_completed() {
+            transfer_runtime
+                .note_verified_direct_part(
+                    manifest.token,
+                    source,
+                    credit_identity,
+                    peer_user_hash,
+                    peer_connect_options,
+                )
+                .await;
         }
         note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
         if let Some(identity) = credit_identity {

@@ -22,7 +22,7 @@ use crate::{
 /// Age cap for `download_job_sources` rows. A source last seen longer ago than this
 /// almost certainly no longer carries the file, and a live transfer re-learns
 /// its current sources from the network, so older rows are pruned on startup.
-const TRANSFER_SOURCE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub(crate) const TRANSFER_SOURCE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Canonical host folder values to commit together with a newly initialized schema.
 pub struct InitialProfileStorage {

@@ -373,7 +373,7 @@ async fn run_probe(
         false,
         false,
         false,
-        options.peer.user_hash,
+        None,
         options.peer.obfuscation_options,
         None,
     );
@@ -382,6 +382,7 @@ async fn run_probe(
         &mut transport,
         ProbeExchangeOptions {
             peer_addr,
+            expected_user_hash: options.peer.user_hash,
             file_hash: options.peer.file_hash,
             file_size: options.file_size,
             verified_parts: options.verified_parts,

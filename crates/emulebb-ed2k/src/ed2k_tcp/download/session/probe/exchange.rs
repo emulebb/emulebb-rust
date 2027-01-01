@@ -8,6 +8,7 @@ use crate::ed2k_tcp::{
 
 pub(super) struct ProbeExchangeOptions<'a> {
     pub peer_addr: SocketAddr,
+    pub expected_user_hash: Option<[u8; 16]>,
     pub file_hash: Ed2kHash,
     pub file_size: u64,
     pub verified_parts: &'a [bool],
@@ -148,11 +149,17 @@ pub(super) async fn exchange_probe(
                         .is_banned(Some(peer_ip), Some(&profile.identity.user_hash)),
                     "banned probe identity"
                 );
-                anyhow::ensure!(
-                    !state.hello_complete
-                        || state.peer_user_hash == Some(profile.identity.user_hash),
-                    "probe peer changed identity"
-                );
+                if state.hello_complete {
+                    anyhow::ensure!(
+                        state.peer_user_hash == Some(profile.identity.user_hash),
+                        "probe peer changed identity"
+                    );
+                } else {
+                    check_expected_user_hash(
+                        options.expected_user_hash,
+                        profile.identity.user_hash,
+                    )?;
+                }
                 if let Some((upload, _)) = options.upload.as_mut()
                     && !upload
                         .bind_hello(

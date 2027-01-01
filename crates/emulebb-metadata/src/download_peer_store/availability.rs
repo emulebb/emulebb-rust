@@ -86,12 +86,18 @@ pub(super) fn store(
         // hint. Its bitmap is not evidence about a distinct durable reporter.
         return Ok(source_changed);
     };
-    let source_id: i64 = tx.query_row(
-        "SELECT id FROM download_job_sources WHERE job_id=?1 AND ip=?2 AND tcp_port=?3
-         AND low_client_id IS NULL AND kad_low_id=0",
-        params![token.job_id, source.ip, source.tcp_port],
-        |row| row.get(0),
-    )?;
+    let Some(source_id) = tx
+        .query_row(
+            "SELECT id FROM download_job_sources WHERE job_id=?1 AND ip=?2 AND tcp_port=?3
+         AND low_client_id IS NULL AND kad_low_id=0 AND user_hash=?4",
+            params![token.job_id, source.ip, source.tcp_port, user],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        // The endpoint still belongs to a different verified listener.
+        return Ok(false);
+    };
     let mut packed = vec![0u8; parts.len().div_ceil(8)];
     for (index, present) in parts.iter().enumerate() {
         if *present {

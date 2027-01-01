@@ -554,23 +554,31 @@ impl EmulebbCore {
             let hash = guard.hash();
             let sources = page
                 .try_project(64 * 1024, |page| {
-                    let mut sources = page
+                    let sources = page
                         .iter()
                         .filter(|endpoint| fallback_end.is_none_or(|end| endpoint.id <= end))
-                        .map(|endpoint| found_source_from_endpoint(hash, endpoint))
-                        .filter(Ed2kFoundSource::is_direct_dialable)
+                        .filter_map(|endpoint| {
+                            let source = found_source_from_endpoint(hash, endpoint);
+                            if !source.is_direct_dialable()
+                                || own.matches(&source)
+                                || !crate::source_allowed_by_policy(
+                                    &source,
+                                    &network.ip_filter,
+                                    &bans,
+                                )
+                            {
+                                return None;
+                            }
+                            // The preference is per identity, even when its other
+                            // endpoint lies on a later page. Keep both as fallbacks.
+                            let deferred = endpoint.has_verified_alternative
+                                || preferences.repeatedly_empty(&source);
+                            if deferred && fallback_end.is_none() {
+                                fallback_start.get_or_insert(page_start);
+                            }
+                            (deferred == fallback_end.is_some()).then_some(source)
+                        })
                         .collect::<Vec<_>>();
-                    drop_self_sources(&mut sources, &own);
-                    sources.retain(|source| {
-                        crate::source_allowed_by_policy(source, &network.ip_filter, &bans)
-                    });
-                    sources.retain(|source| {
-                        let deferred = preferences.repeatedly_empty(source);
-                        if deferred && fallback_end.is_none() {
-                            fallback_start.get_or_insert(page_start);
-                        }
-                        deferred == fallback_end.is_some()
-                    });
                     Ok(sources)
                 })
                 .context("select eligible remembered direct sources")?;

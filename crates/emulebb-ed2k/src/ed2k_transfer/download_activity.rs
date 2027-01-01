@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::Ed2kTransferRuntime;
+use super::{Ed2kTransferRuntime, PeerCreditIdentity};
 use emulebb_metadata::{DownloadRouteSource, JobToken};
 
 #[cfg(test)]
@@ -135,14 +135,49 @@ impl Ed2kSourceActivity {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DownloadActivityPeer {
     owner: DownloadRouteSource,
+    dialed_listener: bool,
     #[cfg(feature = "packet-diagnostics")]
     socket: SocketAddr,
 }
 
 impl DownloadActivityPeer {
+    pub(crate) fn outbound(peer: SocketAddr) -> Self {
+        Self {
+            dialed_listener: true,
+            ..Self::new(peer.into(), peer)
+        }
+    }
+
+    fn verified_listener(
+        self,
+        identity: Option<PeerCreditIdentity>,
+        hello: Option<[u8; 16]>,
+        connect_options: Option<u8>,
+    ) -> Option<emulebb_metadata::MetadataDownloadPeerDelta> {
+        let DownloadRouteSource::Endpoint(SocketAddr::V4(endpoint)) = self.owner else {
+            return None;
+        };
+        let identity = identity?;
+        if !self.dialed_listener
+            || !identity.verified
+            || endpoint.port() == 0
+            || hello.filter(emulebb_metadata::has_usable_peer_user_hash) != Some(identity.user_hash)
+        {
+            return None;
+        }
+        Some(
+            emulebb_metadata::MetadataDownloadPeerDelta::VerifiedDirect {
+                endpoint,
+                user_hash: identity.user_hash,
+                connect_options,
+            },
+        )
+    }
+
     pub(crate) fn new(owner: DownloadRouteSource, _socket: SocketAddr) -> Self {
         Self {
             owner,
+            dialed_listener: false,
             #[cfg(feature = "packet-diagnostics")]
             socket: _socket,
         }
@@ -179,6 +214,25 @@ pub struct Ed2kLiveSource {
 }
 
 impl Ed2kTransferRuntime {
+    /// Only an authenticated outbound peer that contributed to a verified part
+    /// proves its listener. A callback's remote port can be ephemeral.
+    pub(crate) async fn note_verified_direct_part(
+        &self,
+        token: JobToken,
+        source: DownloadActivityPeer,
+        identity: Option<PeerCreditIdentity>,
+        hello: Option<[u8; 16]>,
+        connect_options: Option<u8>,
+    ) {
+        let Some(delta) = source.verified_listener(identity, hello, connect_options) else {
+            return;
+        };
+        // A retired job or a failed hint write cannot undo a committed part.
+        if let Err(error) = self.apply_peer_delta(token, delta).await {
+            tracing::debug!(job_id = %token.job_id, %error, "could not remember verified direct route");
+        }
+    }
+
     pub(crate) fn note_download_payload_bytes(&self, token: JobToken, byte_count: u64) {
         self.note_download_payload_bytes_at(token, byte_count, Instant::now());
     }
@@ -290,6 +344,7 @@ impl Ed2kTransferRuntime {
             if entry.user_hash != Some(user_hash) {
                 entry.part_bitmap = None;
                 entry.part_bitmap_at = None;
+                entry.connect_options = None;
             }
             entry.user_hash = Some(user_hash);
         }
@@ -422,14 +477,15 @@ impl Ed2kTransferRuntime {
             return false;
         }
         // The bitmap belongs to this observation, including when it is anonymous.
+        let same_peer = entry.user_hash == user_hash;
         entry.user_hash = user_hash;
-        if connect_options.is_some() {
+        if !same_peer || connect_options.is_some() {
             entry.connect_options = connect_options;
         }
         entry.last_seen_at = entry.last_seen_at.max(now);
         let previous = entry
             .part_bitmap_at
-            .filter(|received| !is_activity_stale(*received, now))
+            .filter(|received| same_peer && !is_activity_stale(*received, now))
             .and(entry.part_bitmap.as_deref());
         let newly_useful = our_parts.is_some_and(|ours| {
             ours.len() == bitmap.len()

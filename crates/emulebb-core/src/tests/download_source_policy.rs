@@ -597,6 +597,7 @@ async fn callback_fixture() -> CallbackFixture {
 
 mod callback_contact;
 mod connected_source_batch;
+mod verified_listener;
 
 #[tokio::test]
 async fn ordinary_download_probes_a_known_peer_before_waiting_for_discovery() {
@@ -2964,6 +2965,61 @@ fn drop_self_sources_keeps_foreign_when_only_port_collides() {
     assert_eq!(sources.len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn drop_self_sources_keeps_independent_routes_on_a_shared_public_ipv4() {
+    use emulebb_ed2k::reachability::NatPortGrant;
+
+    let root = unique_runtime_dir("shared-ipv4-sources");
+    let network = test_network_config_with_store(&root, Default::default(), Default::default());
+    let core = EmulebbCore::new("test", FileIndex::in_memory().unwrap(), &root).unwrap();
+    let runtime = core.ed2k_reachability_authority.begin_runtime();
+    let writer = runtime.writer();
+    let mut server = writer.begin_server_session().unwrap();
+    server.activate();
+    let shared_ip = Ipv4Addr::new(203, 0, 113, 7);
+    server.writer().set_server_public_ip(shared_ip);
+    let mapped_port = 45_000;
+    let lifetime = Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + lifetime;
+    writer.set_nat_mapped_ports(NatPortGrant::new(mapped_port, Some(deadline)), None);
+    let own = core.own_ed2k_source_identity(&network);
+
+    let file = Ed2kHash::from_bytes([0x49; 16]);
+    let bound = direct_test_source(file, network.bind_ip, network.listen_port);
+    let advertised = direct_test_source(file, shared_ip, mapped_port);
+    let mut peer = direct_test_source(file, shared_ip, network.listen_port);
+    let mut self_by_hash = peer.clone();
+    self_by_hash.user_hash = Some(network.user_hash);
+    let sibling = direct_test_source(file, shared_ip, 45_001);
+    let mut alternate = direct_test_source(file, Ipv4Addr::new(192, 0, 2, 20), network.listen_port);
+    alternate.user_hash = Some([0x55; 16]);
+    for hash in [None, alternate.user_hash] {
+        peer.user_hash = hash;
+        let mut sources = vec![
+            bound.clone(),
+            advertised.clone(),
+            self_by_hash.clone(),
+            peer.clone(),
+            sibling.clone(),
+            alternate.clone(),
+        ];
+        assert_eq!(drop_self_sources(&mut sources, &own), 3);
+        assert_eq!(sources, [peer.clone(), sibling.clone(), alternate.clone()]);
+        let attempted = HashSet::from([source_endpoint_key(&peer)]);
+        assert_eq!(
+            direct_download_candidate_sources(&sources, &attempted),
+            [sibling.clone(), alternate.clone()]
+        );
+    }
+
+    tokio::time::advance(lifetime).await;
+    let expired = core.own_ed2k_source_identity(&network);
+    assert!(expired.matches(&bound));
+    assert!(expired.matches(&peer));
+    assert!(!expired.matches(&advertised));
+    assert!(!expired.matches(&alternate));
+}
+
 #[test]
 fn remembered_source_endpoint_becomes_direct_dial_source() {
     let file_hash: Ed2kHash = "00112233445566778899aabbccddeeff".parse().unwrap();
@@ -2976,6 +3032,7 @@ fn remembered_source_endpoint_becomes_direct_dial_source() {
             user_hash: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
             connect_options: Some(0x07),
             route: None,
+            has_verified_alternative: false,
         },
     );
 
@@ -3099,6 +3156,7 @@ fn remembered_source_endpoint_does_not_fabricate_crypt_options_from_user_hash() 
         user_hash: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
         connect_options: None,
         route: None,
+        has_verified_alternative: false,
     };
     let source = found_source_from_endpoint(file_hash, &hint);
 
@@ -3121,6 +3179,7 @@ fn remembered_source_endpoint_preserves_every_crypt_bit_combination() {
                 user_hash: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
                 connect_options: Some(connect_options),
                 route: None,
+                has_verified_alternative: false,
             },
         );
 
