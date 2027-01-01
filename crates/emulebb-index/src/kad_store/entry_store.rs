@@ -37,11 +37,26 @@ impl KadFilePublishOutcome {
     }
 }
 
-pub(super) trait FilePublish {
+pub(super) enum FileMatch {
+    Refresh(u64),
+    /// A second listener may use a spare slot, never recycle a live one.
+    Additional {
+        restored: bool,
+    },
+    Refuse,
+}
+
+pub(super) trait FilePublish: Sized {
     fn observed_at(&self) -> OffsetDateTime;
     fn target(&self) -> NodeId;
     /// Compare publisher identities within the same file.
     fn replaces(&self, previous: &Self) -> bool;
+
+    /// A source can match more than one record behind a shared address.
+    /// Notes retain the first matching publisher in insertion order.
+    fn resolve_match(&self, _entries: &FileEntries<Self>, first: u64) -> FileMatch {
+        FileMatch::Refresh(first)
+    }
 }
 
 type BucketKey = ([u8; 16], u64);
@@ -95,11 +110,11 @@ impl<T: FilePublish> FileEntries<T> {
         let target = entry.target();
         let mut count = 0;
         let mut oldest = None;
-        let mut refresh = None;
+        let mut first_match = None;
         for (key, previous) in self.target(target) {
             oldest.get_or_insert(key);
-            if refresh.is_none() && entry.replaces(previous) {
-                refresh = Some(key);
+            if first_match.is_none() && entry.replaces(previous) {
+                first_match = Some(key);
             }
             count += 1;
         }
@@ -108,13 +123,25 @@ impl<T: FilePublish> FileEntries<T> {
         } else {
             (count * 100 / per_file_capacity.max(1)) as u8
         };
-        if let Some(key) = refresh {
-            let existing = self.buckets.get_mut(&(target.0, key)).unwrap();
-            on_change(Some(existing), &entry);
-            self.by_age.remove(&(existing.observed_at(), key));
-            self.by_age.insert((entry.observed_at(), key));
-            *existing = entry;
-            return KadFilePublishOutcome::Refreshed(load);
+        if let Some(key) = first_match {
+            match entry.resolve_match(self, key) {
+                FileMatch::Refresh(key) => {
+                    let existing = self.buckets.get_mut(&(target.0, key)).unwrap();
+                    on_change(Some(existing), &entry);
+                    self.by_age.remove(&(existing.observed_at(), key));
+                    self.by_age.insert((entry.observed_at(), key));
+                    *existing = entry;
+                    return KadFilePublishOutcome::Refreshed(load);
+                }
+                FileMatch::Refuse => return KadFilePublishOutcome::Refused,
+                FileMatch::Additional { restored } => {
+                    // WHY: SQLite hydrates in observation order. A refreshed
+                    // sibling may follow the last stock overflow slot on reload.
+                    if count > per_file_capacity || (!restored && count == per_file_capacity) {
+                        return KadFilePublishOutcome::Refused;
+                    }
+                }
+            }
         }
 
         // WHY: Stock recycles only once this file exceeds its cap. A full

@@ -1,5 +1,6 @@
 mod file_cache;
 mod helpers;
+mod shared_udp;
 
 use super::{
     KadFilePublishOutcome::{Inserted, Refreshed, Refused, Replaced},
@@ -1489,9 +1490,20 @@ fn advertised_source_udp_port_survives_restore_and_keys_refresh() {
     snapshot.source_publishes[0].source_udp_port = 5000;
     let mut restored = KadLocalStore::new(config());
     restored.merge_publish_snapshot(snapshot, ts(2));
+    assert!(restored.take_publish_cache_reconciliation_request());
     tags[1].value = TagValue::U16(4663);
     let next_publisher = NodeId::from_bytes([5; 16]);
-    restored.record_source_publish(target, next_publisher, source_ip, 5001, &tags, ts(3));
+    // The old key cannot certify a separate sender. An exact TCP refresh
+    // supplies live evidence again, even when the publisher ID changes.
+    assert_eq!(
+        restored.record_source_publish(target, next_publisher, source_ip, 5001, &tags, ts(3)),
+        Refused
+    );
+    tags[1].value = TagValue::U16(4662);
+    assert_eq!(
+        restored.record_source_publish(target, next_publisher, source_ip, 5001, &tags, ts(3)),
+        Refreshed(0)
+    );
 
     let entries = restored.publish_snapshot(ts(3)).source_publishes;
     assert_eq!(entries.len(), 1);

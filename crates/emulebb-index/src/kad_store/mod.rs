@@ -271,17 +271,17 @@ impl KadLocalStore {
         target: NodeId,
         publisher_id: NodeId,
         source_ip: Ipv4Addr,
-        source_udp_port: u16,
+        sender_udp_port: u16,
         tags: &[Tag],
         observed_at: OffsetDateTime,
     ) -> KadFilePublishOutcome {
         if !self.config.enabled || !is_stock_source_publish(tags) {
             return KadFilePublishOutcome::Refused;
         }
-        let source_udp_port = stock_source_udp_port(tags, source_udp_port);
-        if source_ip.octets() == [0, 0, 0, 0] || source_udp_port == 0 {
+        if source_ip.is_unspecified() || sender_udp_port == 0 {
             return KadFilePublishOutcome::Refused;
         }
+        let source_udp_port = stock_source_udp_port(tags, sender_udp_port);
         let Some(source_tcp_port) = stock_source_tcp_port(tags) else {
             return KadFilePublishOutcome::Refused;
         };
@@ -297,6 +297,7 @@ impl KadLocalStore {
                 source_ip,
                 source_tcp_port,
                 source_udp_port,
+                sender_udp_port: Some(sender_udp_port),
                 tags: stock_stored_source_publish_tags(tags),
             },
             |previous, entry| {
@@ -529,11 +530,7 @@ impl KadLocalStore {
 
         self.purge_expired_sources(now);
         let offset = usize::from(request.start_position & 0x7FFF);
-        let results = self
-            .source_entries
-            .target(request.target)
-            .rev()
-            .map(|(_, entry)| entry)
+        let results = source::reply_order(self.source_entries.target(request.target).rev())
             .skip(offset)
             .filter(|entry| stock_source_file_size_matches_request(&entry.tags, request.size))
             .take(limit)
@@ -664,7 +661,9 @@ impl KadLocalStore {
                 continue;
             }
             let tags = stock_stored_source_publish_tags(&entry.tags);
-            if tags != entry.tags {
+            // WHY: Older rows could key the publication by its sender port.
+            // A later refresh or expiry addresses only the advertised key.
+            if tags != entry.tags || source_udp_port != entry.source_udp_port {
                 self.publish_journal.request_reconciliation();
             }
             self.source_entries.upsert(
@@ -678,6 +677,8 @@ impl KadLocalStore {
                     source_ip: entry.source_ip,
                     source_tcp_port: entry.source_tcp_port,
                     source_udp_port,
+                    // The cache persists service ports, never evidence of a live sender.
+                    sender_udp_port: None,
                     tags,
                 },
                 |_, _| {},
