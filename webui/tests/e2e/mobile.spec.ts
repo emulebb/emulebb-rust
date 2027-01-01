@@ -98,14 +98,17 @@ for (const width of [320, 390]) {
     await page.clock.fastForward(10_000);
     await expect(details.getByRole("status", { name: "Update delayed: Details temporarily unavailable", exact: true })).toBeVisible();
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
+    const sections = details.getByRole("group", { name: "Download detail sections" });
+    await expect(sections).toBeVisible();
     await page.setViewportSize({ width: 1280, height: 840 });
+    await expect(sections).toHaveCount(0);
     await expect(page).toHaveURL("/downloads/1");
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
     await page.setViewportSize({ width, height: 640 });
+    await expect(sections).toBeVisible();
     await page.reload();
     await expect(page).toHaveURL("/downloads/1");
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
-    const sections = details.getByRole("group", { name: "Download detail sections" });
     const info = sections.getByRole("button", { name: "Info", exact: true });
     await expect(info).toHaveAttribute("aria-pressed", "true");
     await expect(details.getByRole("progressbar", { name: "Download progress" })).toBeVisible();

@@ -101,9 +101,13 @@ test("phone workflow: More navigation closes on selection, Escape, history and b
   await navigation.getByRole("link", { name: "Servers", exact: true }).click();
   await expect(menu).toHaveAttribute("aria-expanded", "false");
   await menu.click();
+  await expect(menu).toHaveAttribute("aria-expanded", "true");
+  await expect(navigation).toBeVisible();
   await page.setViewportSize({ width: 768, height: 844 });
   await expect(page.getByRole("navigation", { name: "Primary views" })).toBeVisible();
   await expect(navigation).toBeHidden();
+  // Desktop CSS can hide the panel before the media query listener dismisses it.
+  await expect(page.locator("#phone-tools")).toHaveJSProperty("hidden", true);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(navigation).toBeHidden();
   await expect(menu).toHaveAttribute("aria-expanded", "false");
