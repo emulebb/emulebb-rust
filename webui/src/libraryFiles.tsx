@@ -5,7 +5,8 @@ import { EmptyRow, PhoneRowActionButton, PhoneRowActions, StatusPill, TableScrol
 import { errorMessage, formatBytes } from "./format";
 import { FileTags } from "./libraryTags";
 import { LibraryLocations } from "./libraryLocations";
-import { pathForLibraryFile } from "./routes";
+import { useLibrarySharing } from "./librarySharing";
+import { pathForRoute } from "./routes";
 import { useRefreshRead } from "./useRefreshRead";
 import type { RunFunction } from "./views";
 
@@ -123,6 +124,8 @@ export function LibraryView(props: {
   run: RunFunction;
   fileHash?: string;
   onSelectFile?: (hash: string | null) => void;
+  rootId?: string;
+  onSelectRoot?: (id: string) => void;
 }) {
   const [pageRead, setPageRead] = useState<LibraryPageRead | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -130,13 +133,16 @@ export function LibraryView(props: {
   const [searchDraft, setSearchDraft] = useState("");
   const [search, setSearch] = useState("");
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [view, setView] = useState("present");
+  // A withdrawn root can still have known files with no currently available copy.
+  const [view, setView] = useState(props.rootId ? "allKnown" : "present");
   const [sort, setSort] = useState("displayName");
   const [order, setOrder] = useState("asc");
   const [tagDraft, setTagDraft] = useState("");
   const [tag, setTag] = useState("");
-  const [rootId, setRootId] = useState("");
-  const [rootLabel, setRootLabel] = useState("");
+  const [localRoot, setLocalRoot] = useState("");
+  const rootId = props.rootId ?? localRoot;
+  const [chosenRoot, setChosenRoot] = useState<{ id: string; label: string } | null>(null);
+  const rootLabel = chosenRoot?.id === rootId ? chosenRoot.label : "";
   const [roots, setRoots] = useState<CursorPage<LibraryRoot> | null>(null);
   const [rootCursor, setRootCursor] = useState<string | null>(null);
   const [rootsError, setRootsError] = useState("");
@@ -146,6 +152,7 @@ export function LibraryView(props: {
   const [selectedHash, setSelectedHash] = useState("");
   const [rowActions, setRowActions] = useState<{ hash: string; trigger: HTMLButtonElement } | null>(null);
   const [detail, setDetail] = useState<LibraryFileDetail | null>(null);
+  const [detailRefresh, setDetailRefresh] = useState(0);
   const [detailError, setDetailError] = useState("");
   const [priority, setPriority] = useState("normal");
   const [comment, setComment] = useState("");
@@ -173,6 +180,8 @@ export function LibraryView(props: {
   const actionFile = page?.data.find((file) => file.hash === rowActions?.hash);
   const loading = currentPage?.loading ?? true;
   const error = currentPage?.error ?? "";
+  const batch = useLibrarySharing(props.client, pagePath, page?.data, loading || Boolean(error),
+    () => setGeneration((value) => value + 1));
   const selectedFromPage = page?.data.find((file) => file.hash.toLowerCase() === (props.fileHash ?? selectedHash))
     ?? (props.fileHash ? undefined : page?.data[0]);
   const hash = props.fileHash ?? selectedFromPage?.hash ?? "";
@@ -260,7 +269,7 @@ export function LibraryView(props: {
       if (!signal.aborted) { setDetail(null); setDetailError(errorMessage(caught)); }
     }
   }, [props.client, hash]);
-  useRefreshRead(hash ? readDetail : null, generation);
+  useRefreshRead(hash ? readDetail : null, generation + detailRefresh);
 
   const markEdited = () => {
     editor.current.revision += 1;
@@ -292,18 +301,11 @@ export function LibraryView(props: {
       }
     }, `Library file metadata saved for ${name}`, { refresh: false });
   };
-  const toggleSharing = async () => {
-    if (!selected) return;
-    const results = await props.client.post<Array<{ status: string; error?: { message: string } }>>("library/files/sharing", {
-      hashes: [selected.hash], enabled: !selected.sharingEnabled
-    });
-    if (results[0]?.status === "failed") throw new Error(results[0].error?.message ?? "Sharing update failed");
-    setGeneration((value) => value + 1);
-  };
 
   return <section class={`view-stack library-view${props.fileHash ? " library-selected" : ""}`}>
     <section class="panel card library-list-panel">
       <div class="section-title"><h2>Library</h2><span>{page ? `${page.data.length} on this page · ` : ""}Page {history.length + 1}</span></div>
+      {rootId && <p class="hint library-root-scope">Root {rootId} · {roots?.data.find((root) => root.id === rootId)?.path || rootLabel || "Filtered library"}</p>}
       <form class="library-files-toolbar" onSubmit={(event) => { event.preventDefault(); if (searchError || tagError) return; setSearch(searchDraft.trim()); setTag(tagDraft); reset(); }}>
         <div class="library-files-search">
           <label class="library-search-caption" htmlFor="library-filename">Search filename</label>
@@ -321,8 +323,13 @@ export function LibraryView(props: {
         <label>Sort<select class="form-select" value={sort} onInput={(event) => { setSort(event.currentTarget.value); reset(); }}>{sorts.map((value) => <option value={value}>{value.replace(/([A-Z])/g, " $1").replace(/^./, (letter) => letter.toUpperCase())}</option>)}</select></label>
         <label>Order<select class="form-select" value={order} onInput={(event) => { setOrder(event.currentTarget.value); reset(); }}><option value="asc">Ascending</option><option value="desc">Descending</option></select></label>
         <label>Tag<input class="form-control" value={tagDraft} onInput={(event) => setTagDraft(event.currentTarget.value)} />{tagError && <span class="field-error">{tagError}</span>}</label>
-        <label>Root<select class="form-select" value={rootId} onInput={(event) => { setRootId(event.currentTarget.value); setRootLabel(event.currentTarget.selectedOptions[0]?.textContent ?? ""); reset(); }}>
-          <option value="">All roots</option>{rootId && !roots?.data.some((root) => root.id === rootId) && <option value={rootId}>{rootLabel}</option>}
+        <label>Root<select class="form-select" value={rootId} onInput={(event) => {
+          const id = event.currentTarget.value;
+          (props.onSelectRoot ?? setLocalRoot)(id);
+          setChosenRoot({ id, label: event.currentTarget.selectedOptions[0]?.textContent ?? "" });
+          reset();
+        }}>
+          <option value="">All roots</option>{rootId && !roots?.data.some((root) => root.id === rootId) && <option value={rootId}>{rootLabel || `Root ${rootId}`}</option>}
           {roots?.data.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}</select>
           {(rootCursor || roots?.meta.nextCursor) && <div class="copy-row"><button class="btn" type="button" disabled={!rootCursor} onClick={() => setRootCursor(null)}>First roots</button>
             <button class="btn" type="button" disabled={!roots?.meta.nextCursor} onClick={() => setRootCursor(roots?.meta.nextCursor ?? null)}>More roots</button></div>}
@@ -337,6 +344,7 @@ export function LibraryView(props: {
         </button>
         <LibraryMatchingCount key={countPath} path={countPath} client={props.client} />
       </div>
+      {batch.controls}
       {loading && <p role="status">{page ? "Refreshing library page…" : "Loading library page…"}</p>}
       {error && <p role="alert" class="field-error">{error}{currentPage?.updatedAt && <>
         {" "}Showing the last successful page from{" "}
@@ -344,7 +352,7 @@ export function LibraryView(props: {
       </>}</p>}
       <TableScroll label="Library files" pinFirstColumn><table class="table table-vcenter card-table library-files-table" aria-label="Library files"><thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Presence</th><th scope="col">Sharing</th><th scope="col">Session uploaded</th><th scope="col">Lifetime uploaded</th><th scope="col">Lifetime requests</th><th scope="col">Accepted uploads</th><th scope="col">Last uploaded</th><th scope="col">eD2K hash</th></tr></thead>
         <tbody>{page?.data.map((file) => <tr key={file.hash} class={hash.toLowerCase() === file.hash.toLowerCase() ? "selected-row" : ""}>
-          <td><div class="table-row-identity">{props.onSelectFile ? <a class="table-item-link" href={pathForLibraryFile(file.hash)} onClick={(event) => {
+          <td><div class="table-row-identity">{props.onSelectFile ? <a class="table-item-link" href={pathForRoute({ tab: "library", fileHash: file.hash, rootId })} onClick={(event) => {
             if (event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
             event.preventDefault();
             openFile(file);
@@ -352,7 +360,7 @@ export function LibraryView(props: {
           <PhoneRowActionButton name={file.displayName} onOpen={(trigger) => setRowActions({ hash: file.hash, trigger })} />
           </div></td>
           <td>{formatBytes(file.sizeBytes ?? undefined)}</td>
-          <td>{file.present ? "Present" : "Unavailable"}</td><td>{file.sharingEnabled ? "Enabled" : "Disabled"}</td><td>{formatBytes(file.sessionUploadedBytes)}</td><td>{formatBytes(file.lifetimeUploadedBytes)}</td><td>{file.lifetimeUploadRequests}</td>
+          <td>{file.present ? "Present" : "Unavailable"}</td><td>{batch.checkbox(file)}</td><td>{formatBytes(file.sessionUploadedBytes)}</td><td>{formatBytes(file.lifetimeUploadedBytes)}</td><td>{file.lifetimeUploadRequests}</td>
           <td>{file.lifetimeAcceptedUploads}</td><td>{file.lastUploadedAt == null ? "—" : new Date(file.lastUploadedAt * 1000).toLocaleString()}</td><td><code>{file.hash}</code></td>
         </tr>)}{!page?.data.length && <EmptyRow colSpan={10} text={loading ? "Loading library…" : error && !page ? "Library page unavailable." : "No library files match the current filters."} />}</tbody></table></TableScroll>
       <div class="library-files-pagination"><button class="btn" type="button" disabled={!history.length || loading} onClick={() => { const previous = [...history]; setSelectedHash(""); setCursor(previous.pop() ?? null); setHistory(previous); }}>Previous</button>
@@ -362,9 +370,10 @@ export function LibraryView(props: {
       onDismiss={() => setRowActions(null)} onDetails={() => { setRowActions(null); openFile(actionFile); }} />}
     <section class="panel card library-detail-panel"><div class="section-title"><h2 ref={detailHeading} tabIndex={-1}>Metadata</h2><span>{selected?.displayName ?? "No selection"}</span>
       {props.fileHash && <button type="button" class="btn" onClick={() => props.onSelectFile?.(null)}>Back to library</button>}</div>
+      {hash && <button class="btn" type="button" disabled={batch.busy} onClick={() => setDetailRefresh((value) => value + 1)}>Refresh file details</button>}
       {detailError && <p class="field-error">{detailError}</p>}
       {props.fileHash && !detail && !detailError && <p role="status">Loading file details…</p>}
-      {selected && detail?.hash.toLowerCase() === hash.toLowerCase() && <><button class="btn" type="button" onClick={() => void props.run(toggleSharing, "Sharing policy saved", { refresh: false })}>{selected.sharingEnabled ? "Disable sharing" : "Enable sharing"}</button>
+      {selected && detail?.hash.toLowerCase() === hash.toLowerCase() && <><button class="btn" type="button" disabled={batch.busy} onClick={() => void props.run(() => batch.changeOne(selected), "Sharing policy saved", { refresh: false })}>{selected.sharingEnabled ? "Disable sharing" : "Enable sharing"}</button>
         <form class="editor-grid" onSubmit={(event) => { event.preventDefault(); save(); }}>
           <label>Upload priority<select class="form-select" value={priority} onInput={(event) => { markEdited(); setPriority(event.currentTarget.value); }}>{priorities.map(([value,label]) => <option value={value}>{label}</option>)}</select></label>
           <label>Rating<input class="form-control" value={rating} inputMode="numeric" aria-invalid={ratingError ? "true" : "false"} onInput={(event) => { markEdited(); setRating(event.currentTarget.value); }} /></label>
@@ -372,14 +381,21 @@ export function LibraryView(props: {
           <label class="wide-field">eD2K link<div class="copy-row"><input class="form-control" value={detail.ed2kLink ?? ""} readOnly /><button class="btn" type="button" disabled={!detail.ed2kLink} onClick={() => void navigator.clipboard?.writeText(detail.ed2kLink ?? "")}><Clipboard size={15} />Copy</button></div></label>
           {ratingError && <p class="field-error">{ratingError}</p>}<button class="btn" type="submit" disabled={Boolean(ratingError) || savingHashes.has(hash)}><Save size={15} />Save</button>
         </form>
-        <h3>Publication</h3><dl class="detail-grid">{[
-          { label: "eD2K", lane: detail.publication.ed2k, extra: "", description: "Sent to the connected server; eD2K servers do not acknowledge individual files." },
-          { label: "Kad keywords", lane: detail.publication.kadKeyword, extra: ` ${detail.publication.kadKeyword.publishedKeywords}/${detail.publication.kadKeyword.totalKeywords} keywords`, description: "" },
-          { label: "Kad source", lane: detail.publication.kadSource, extra: "", description: "" }
-        ].map(({ label, lane, extra, description }) => <div key={label}><dt>{label}</dt><dd title={`${description ? `${description} ` : ""}${lane.lastSuccessAt != null ? `Last confirmed success: ${new Date(lane.lastSuccessAt * 1000).toLocaleString()}` : "No confirmed success in this runtime"}`}>
-          <StatusPill value={lane.state.charAt(0).toUpperCase() + lane.state.slice(1)} />
-          {extra}
-        </dd></div>)}</dl>
+        <h3>Publication</h3>
+        {!selected.sharingEnabled || !detail.sharingEnabled ? <p>Sharing is disabled for this file.</p>
+          : !selected.present || !detail.present ? <p>No available copy to publish.</p>
+          : <>
+            <dl class="detail-grid">{[
+              { label: "eD2K", lane: detail.publication.ed2k, extra: "", offer: true },
+              { label: "Kad keywords", lane: detail.publication.kadKeyword, extra: ` ${detail.publication.kadKeyword.publishedKeywords}/${detail.publication.kadKeyword.totalKeywords} keywords` },
+              { label: "Kad source", lane: detail.publication.kadSource, extra: "" }
+            ].map(({ label, lane, extra, offer }) => <div key={label}><dt>{label}</dt><dd>
+              <StatusPill value={offer && lane.state === "published" ? "Offered" : lane.state.charAt(0).toUpperCase() + lane.state.slice(1)} />
+              {extra}
+              {lane.lastSuccessAt != null && <div><small>{offer ? "Last offer" : "Last successful publish"} · {new Date(lane.lastSuccessAt * 1000).toLocaleString()}</small></div>}
+            </dd></div>)}</dl>
+            <p class="muted">eD2K servers do not acknowledge individual files. A successful Kad publish does not prove another peer can find or download this file.</p>
+          </>}
       </>}
       {selected && <FileTags key={hash} client={props.client} hash={hash} />}
     </section>

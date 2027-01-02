@@ -164,6 +164,317 @@ async fn unsolicited_queue_rank_bursts_disconnect_then_ban() {
 }
 
 #[tokio::test]
+async fn empty_grants_prefer_a_working_alternative() {
+    exercise_empty_grants(true).await;
+}
+
+#[tokio::test]
+async fn empty_grants_do_not_exclude_the_only_source_and_salvage_clears_history() {
+    exercise_empty_grants(false).await;
+}
+
+async fn exercise_empty_grants(alternative: bool) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GrantEnd {
+        FirstTimeout,
+        Redundant,
+        SchedulingYield,
+        SecondTimeout,
+    }
+
+    let root = unique_test_dir("ed2k-empty-grants");
+    let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());
+    let data = vec![0x51; 32_768];
+    let size = data.len() as u64;
+    let hash = Ed2kHash::from_bytes(Md4::digest(&data).into());
+    let mut job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        hash,
+        "anti-abuse.bin".to_owned(),
+        size,
+    );
+    drop(runtime.ensure_job(&job).await.unwrap());
+    let silent = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let working = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    let other = working.local_addr().unwrap();
+    let first = source(hash, addr);
+    let second = source(hash, other);
+    let key = Arc::new(
+        Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
+    );
+    for grant in [
+        GrantEnd::FirstTimeout,
+        GrantEnd::Redundant,
+        GrantEnd::SchedulingYield,
+        GrantEnd::SecondTimeout,
+    ] {
+        let peer = async {
+            let mut stream = serve_download_startup(
+                &silent,
+                addr,
+                hash,
+                size,
+                "anti-abuse.bin",
+                grant == GrantEnd::FirstTimeout,
+            )
+            .await;
+            stream.write_all(&encode_accept_upload_req()).await.unwrap();
+            let request = read_packet(&mut stream).await;
+            assert_eq!(request[5], OP_REQUESTPARTS);
+            assert_eq!(
+                decode_request_parts_payload(&request[6..], false).unwrap(),
+                (hash, vec![(0, size)])
+            );
+            // Every turn has a live request on the wire. Only a genuine
+            // timeout advances the peer clock past its response deadline.
+            match grant {
+                GrantEnd::FirstTimeout | GrantEnd::SecondTimeout => advance_peer_clock(76).await,
+                GrantEnd::Redundant => {
+                    runtime.retire_redundant_piece_leases(job.token, 0, other);
+                }
+                GrantEnd::SchedulingYield => {
+                    // Keep rare-part protection from vetoing the scheduler.
+                    for last in [2, 3] {
+                        assert!(runtime.note_download_source_part_bitmap(
+                            job.token,
+                            format!("192.0.2.{last}:4662").parse().unwrap(),
+                            Some([last; 16]),
+                            None,
+                            vec![true],
+                        ));
+                    }
+                    assert!(runtime.request_download_yield(job.token, 0).await.unwrap());
+                }
+            }
+            let mut end = [0; 1];
+            let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut end))
+                .await
+                .expect("the grant must settle without waiting for another deadline");
+            assert_eq!(read.unwrap(), 0);
+        };
+        let (result, ()) = tokio::join!(run_download(&runtime, &first, &key, size), peer);
+        assert_eq!(
+            result.unwrap(),
+            Ed2kPeerDownloadOutcome::AcceptedButIncomplete
+        );
+        let preference = runtime.download_source_preferences(job.token.job_id);
+        assert_eq!(
+            preference.repeatedly_empty(&first),
+            grant == GrantEnd::SecondTimeout,
+            "unexpected empty-grant preference after {grant:?}"
+        );
+        assert!(!preference.repeatedly_empty(&second));
+        if grant == GrantEnd::SchedulingYield {
+            // A new execution of the same job must retain the first strike.
+            let retired = runtime
+                .release_download_job_execution(job.token)
+                .await
+                .unwrap()
+                .unwrap();
+            let selected = runtime
+                .begin_download_job_execution(retired, None)
+                .await
+                .unwrap();
+            job.token = selected.as_ref().unwrap().token;
+        }
+    }
+
+    let preference = runtime.download_source_preferences(job.token.job_id);
+    // With no alternative the same endpoint can rescue the download.
+    // A prefix salvaged on disconnect is enough to clear both strikes.
+    let mut candidates = vec![first.clone()];
+    if alternative {
+        candidates.push(second);
+    }
+    preference.prefer_alternatives(&mut candidates);
+    let (listener, selected) = if alternative {
+        (&working, other)
+    } else {
+        (&silent, addr)
+    };
+    assert_eq!(candidates[0].tcp_port, selected.port());
+    let peer = async {
+        let mut stream =
+            serve_download_startup(listener, selected, hash, size, "anti-abuse.bin", false).await;
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
+        let request = read_packet(&mut stream).await;
+        assert_eq!(request[5], OP_REQUESTPARTS);
+        let bytes = if alternative {
+            &data[..]
+        } else {
+            &data[..4096]
+        };
+        stream
+            .write_all(&encode_sending_part(&hash, 0, bytes.len() as u64, bytes, false).unwrap())
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(run_download(&runtime, &candidates[0], &key, size), peer);
+    let outcome = result.unwrap();
+    let manifest = runtime.manifest(job.token).await.unwrap();
+    if alternative {
+        assert_eq!(outcome, Ed2kPeerDownloadOutcome::Completed);
+        assert!(manifest.completed);
+    } else {
+        assert_eq!(outcome, Ed2kPeerDownloadOutcome::AcceptedButIncomplete);
+        assert_eq!(manifest.pieces[0].bytes_written, 4096);
+        assert!(
+            !runtime
+                .download_source_preferences(job.token.job_id)
+                .repeatedly_empty(&first)
+        );
+    }
+    runtime.drain_local_mutations().await.unwrap();
+}
+
+async fn advance_peer_clock(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn peer_frame_barrier(stream: &mut TcpStream) {
+    // The reply proves all previous fragments on this socket were handled
+    // before the next time jump. Resume time for real loopback I/O.
+    stream
+        .write_all(&encode_packet(OP_EMULEPROT, OP_PUBLICIP_REQ, &[]))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(stream).await[5], OP_PUBLICIP_ANSWER);
+}
+
+#[derive(Clone, Copy)]
+enum PartProgress {
+    Plain,
+    Compressed,
+    Stalled,
+}
+
+#[tokio::test]
+async fn plain_fragments_refresh_block_inactivity_past_the_first_deadline() {
+    check_part_progress(PartProgress::Plain).await;
+}
+
+#[tokio::test]
+async fn compressed_header_and_data_refresh_inactivity_until_the_trailer() {
+    check_part_progress(PartProgress::Compressed).await;
+}
+
+#[tokio::test]
+async fn duplicates_and_control_traffic_do_not_refresh_block_inactivity() {
+    check_part_progress(PartProgress::Stalled).await;
+}
+
+async fn check_part_progress(case: PartProgress) {
+    let root = unique_test_dir("ed2k-block-inactivity");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    const FRAGMENT: usize = 10 * 1024;
+    let data = vec![0x51; 18 * FRAGMENT];
+    let size = data.len() as u64;
+    let hash = Ed2kHash::from_bytes(Md4::digest(&data).into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        &runtime,
+        hash,
+        "anti-abuse.bin".to_owned(),
+        size,
+    );
+    drop(runtime.ensure_job(&job).await.unwrap());
+    let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let remote = source(hash, addr);
+    let key = Arc::new(
+        Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
+    );
+    let peer = async {
+        let mut stream =
+            serve_download_startup(&listener, addr, hash, size, "anti-abuse.bin", true).await;
+        stream.write_all(&encode_accept_upload_req()).await.unwrap();
+        let request = read_packet(&mut stream).await;
+        assert_eq!(request[5], OP_REQUESTPARTS);
+        assert_eq!(
+            decode_request_parts_payload(&request[6..], false).unwrap(),
+            (hash, vec![(0, size)])
+        );
+        match case {
+            PartProgress::Plain => {
+                for i in 0..18 {
+                    advance_peer_clock(if i == 14 { 6 } else { 5 }).await;
+                    let start = i * FRAGMENT;
+                    let end = start + FRAGMENT;
+                    let packet = encode_sending_part(
+                        &hash,
+                        start as u64,
+                        end as u64,
+                        &data[start..end],
+                        false,
+                    )
+                    .unwrap();
+                    stream.write_all(&packet).await.unwrap();
+                    if end < data.len() {
+                        peer_frame_barrier(&mut stream).await;
+                    }
+                }
+            }
+            PartProgress::Compressed => {
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                std::io::Write::write_all(&mut encoder, &data).unwrap();
+                let compressed = encoder.finish().unwrap();
+                let trailer = compressed.len() - 4;
+                for (start, end) in [(0, 2), (2, trailer), (trailer, compressed.len())] {
+                    advance_peer_clock(45).await;
+                    let packet = super::encode_compressed_part_fragment(
+                        &hash,
+                        0,
+                        compressed.len(),
+                        &compressed[start..end],
+                        false,
+                    )
+                    .unwrap();
+                    stream.write_all(&packet).await.unwrap();
+                    if end < compressed.len() {
+                        peer_frame_barrier(&mut stream).await;
+                    }
+                }
+            }
+            PartProgress::Stalled => {
+                advance_peer_clock(50).await;
+                let prefix =
+                    encode_sending_part(&hash, 0, FRAGMENT as u64, &data[..FRAGMENT], false)
+                        .unwrap();
+                stream.write_all(&prefix).await.unwrap();
+                peer_frame_barrier(&mut stream).await;
+                advance_peer_clock(50).await;
+                stream.write_all(&prefix).await.unwrap();
+                peer_frame_barrier(&mut stream).await;
+                advance_peer_clock(26).await;
+                let mut end = [0; 1];
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(3), stream.read(&mut end))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+    };
+    let (result, ()) = tokio::join!(run_download(&runtime, &remote, &key, size), peer);
+    let manifest = runtime.manifest(job.token).await.unwrap();
+    if matches!(case, PartProgress::Stalled) {
+        assert_eq!(
+            result.unwrap(),
+            Ed2kPeerDownloadOutcome::AcceptedButIncomplete
+        );
+        assert_eq!(manifest.pieces[0].bytes_written, FRAGMENT as u64);
+    } else {
+        assert_eq!(result.unwrap(), Ed2kPeerDownloadOutcome::Completed);
+        assert!(manifest.completed);
+    }
+}
+
+#[tokio::test]
 async fn recycled_download_releases_block_and_resumes_on_the_same_socket() {
     let root = unique_test_dir("ed2k-download-slot-recycle");
     let transfer_runtime = Arc::new(Ed2kTransferRuntime::load_or_create(&root).unwrap());

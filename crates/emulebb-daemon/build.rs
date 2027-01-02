@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Windows manifest and executable resources for the daemon targets.
 //!
 //! On Windows it embeds an application manifest that declares
@@ -16,12 +18,19 @@
 //! Non-Windows targets do not embed Windows resources.
 
 fn main() {
+    use embed_manifest::manifest::Setting;
+    use embed_manifest::{embed_manifest, new_manifest};
+
     println!("cargo:rerun-if-changed=build.rs");
 
-    if std::env::var_os("CARGO_CFG_WINDOWS").is_some()
-        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-        && std::env::var("PROFILE").as_deref() == Ok("release")
-    {
+    // WHY: cfg(windows) describes the build host. Cargo's target flag also covers
+    // cross-builds that need the same process-wide long-path declaration.
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return;
+    }
+
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if msvc && std::env::var("PROFILE").as_deref() == Ok("release") {
         // WHY: an ambient RUSTFLAGS override can bypass the target Cargo config.
         // Fail the release build before it produces a ZIP that needs the VC++ runtime.
         let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
@@ -31,20 +40,13 @@ fn main() {
         );
     }
 
-    // The existing manifest integration runs on Windows hosts. Version and
-    // icon resources use the Windows SDK for the supported MSVC targets.
-    #[cfg(windows)]
-    {
-        use embed_manifest::manifest::Setting;
-        use embed_manifest::{embed_manifest, new_manifest};
+    embed_manifest(new_manifest("EmulebbRust").long_path_aware(Setting::Enabled))
+        .expect("failed to embed longPathAware Windows manifest");
 
-        if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-            embed_manifest(new_manifest("EmulebbRust").long_path_aware(Setting::Enabled))
-                .expect("failed to embed longPathAware Windows manifest");
-            if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-                embed_windows_resources();
-            }
-        }
+    // Only version and icon resources require the Windows SDK on the host.
+    #[cfg(windows)]
+    if msvc {
+        embed_windows_resources();
     }
 }
 

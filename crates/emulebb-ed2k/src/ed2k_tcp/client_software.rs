@@ -58,6 +58,10 @@ impl StockUploadSoftware {
         self.compatible_client = self.compatible_client.or(previous.compatible_client);
     }
 
+    pub(super) fn is_amule(self) -> bool {
+        self.compatible_client == Some(SO_AMULE)
+    }
+
     pub(super) fn is_hybrid(self) -> bool {
         self.hybrid
     }

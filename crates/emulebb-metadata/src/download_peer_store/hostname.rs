@@ -178,7 +178,7 @@ fn promote_source(
     let existing = connection
         .query_row(
             "SELECT user_hash,connect_options FROM download_job_sources
-         WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL",
+         WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL AND kad_low_id=0",
             params![token.job_id, source.ip, source.tcp_port],
             |row| {
                 Ok((

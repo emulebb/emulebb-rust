@@ -9,6 +9,8 @@ pub mod constants;
 pub mod error;
 pub mod hash;
 mod kad_text;
+mod keyword;
+mod legacy_text;
 pub mod node_id;
 pub mod packet;
 mod search_expr;
@@ -24,14 +26,19 @@ pub use constants::{
 pub use error::ProtoError;
 pub use hash::{Ed2kHash, KadUdpKey};
 pub use kad_text::kad_lowercase;
+pub use keyword::{contains_kad_keyword, contains_publish_keyword, kad_keyword_words};
+pub use legacy_text::decode_legacy_text;
 pub use node_id::NodeId;
 pub use packet::{
-    BootstrapRes, CallbackReq, ContactEntry, FindBuddyReq, FindBuddyRes, FirewallUdp,
-    Firewalled2Req, FirewalledAckRes, FirewalledReq, FirewalledRes, HelloReq, HelloRes,
-    HelloResAck, KadPacket, LegacyPublishRes, LegacySearchKind, LegacySearchNotesReq,
+    BootstrapRes, CallbackCrypt, CallbackReq, ContactEntry, FindBuddyReq, FindBuddyRes,
+    FirewallUdp, Firewalled2Req, FirewalledAckRes, FirewalledReq, FirewalledRes, HelloReq,
+    HelloRes, HelloResAck, KadPacket, LegacyPublishRes, LegacySearchKind, LegacySearchNotesReq,
     LegacySearchReq, LegacySearchRes, Ping, Pong, PublishEntry, PublishKeyReq, PublishNotesReq,
     PublishRes, PublishResAck, PublishSourceReq, Req, Res, SearchKeyReq, SearchNotesReq, SearchRes,
     SearchResultEntry, SearchSourceReq, pack_kad_packet,
 };
-pub use search_expr::matches_restrictive_keyword_payload;
+pub use search_expr::{
+    KAD_KEYWORD_SEPARATORS, RestrictiveKeywordFilter, matches_restrictive_keyword_payload,
+    tokenize_opt_quoted_search_term,
+};
 pub use tag::{Tag, TagName, TagValue};

@@ -1,4 +1,4 @@
-//! Decoder for the eMule `CT_EMULE_MISCOPTIONS1` hello tag bitfield.
+//! eMule HELLO miscellaneous options and crypt-layer flags.
 //!
 //! `CT_EMULE_MISCOPTIONS1` is a packed `u32` of capability sub-fields that a
 //! peer advertises in its OP_HELLO / OP_HELLOANSWER eMule tag set. The exact
@@ -82,13 +82,22 @@ pub(super) fn decode_misc_options1(value: u32) -> MiscOptions1 {
     }
 }
 
-/// Decode the crypt-layer subfields from `CT_EMULE_MISCOPTIONS2` into the same
-/// source-exchange v4 connect-options byte that `CreateSrcInfoPacket` writes.
+/// The three crypt flags shared by HELLO and HELLOANSWER, in connect-options order.
+pub(super) fn hello_crypt_options(options: u8) -> u8 {
+    // WHY: An orphan require bit can block an otherwise valid direct callback.
+    // Match stock ProcessHelloTypePacket here, leaving other option fields alone.
+    if options & EMULE_CRYPT_SUPPORTS == 0 {
+        0
+    } else if options & EMULE_CRYPT_REQUESTS == 0 {
+        EMULE_CRYPT_SUPPORTS
+    } else {
+        EMULE_CRYPT_SUPPORTS | EMULE_CRYPT_REQUESTS | (options & EMULE_CRYPT_REQUIRES)
+    }
+}
+
+/// Decode the crypt-layer subfields from `CT_EMULE_MISCOPTIONS2` bits 7 through 9.
 pub(super) fn decode_misc_options2_connect_options(value: u32) -> u8 {
-    let supports = u8::from(((value >> 7) & 1) != 0) * EMULE_CRYPT_SUPPORTS;
-    let requests = u8::from(((value >> 8) & 1) != 0) * EMULE_CRYPT_REQUESTS;
-    let requires = u8::from(((value >> 9) & 1) != 0) * EMULE_CRYPT_REQUIRES;
-    supports | requests | requires
+    hello_crypt_options((value >> 7) as u8)
 }
 
 #[cfg(test)]

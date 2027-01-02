@@ -36,6 +36,7 @@ async fn listener_hashset_request2_returns_aich_when_available() {
     assert!(manifest.aich_hashset_acquired);
     let requested_identifier = super::Ed2kFileIdentifier::from_manifest(&manifest).unwrap();
 
+    let cases = seed_hashset_cases(&transfer_runtime).await;
     let listener = TcpListener::bind((test_bind_ip(), 0)).await.unwrap();
     let peer_addr = listener.local_addr().unwrap();
     let dht = DhtNode::new(DhtConfig {
@@ -113,7 +114,7 @@ async fn listener_hashset_request2_returns_aich_when_available() {
     stream.write_all(&modern_hashset_request).await.unwrap();
     let modern_hashset_answer =
         read_until_opcode(&mut stream, OP_EMULEPROT, super::OP_HASHSETANSWER2).await;
-    let returned = super::decode_hashset_answer2(&modern_hashset_answer[6..]).unwrap();
+    let returned = super::decode_hashset_answer2(&modern_hashset_answer[6..], true).unwrap();
     assert_eq!(returned.file_identifier.file_hash, file_hash);
     assert_eq!(
         returned.file_identifier.aich_root,
@@ -128,6 +129,9 @@ async fn listener_hashset_request2_returns_aich_when_available() {
         requested_identifier.aich_root.unwrap()
     );
     assert_eq!(returned_aich.part_hashes.len(), 2);
+
+    check_unavailable_hashsets(&transfer_runtime, &mut stream, &cases).await;
+    check_hashset_cases(&mut stream, &cases).await;
 
     drop(stream);
     server.await.unwrap();

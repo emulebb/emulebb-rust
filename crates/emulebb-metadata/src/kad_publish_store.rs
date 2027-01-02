@@ -4,9 +4,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::{
     kad_publish_model::{
         KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadKeywordPublish,
-        MetadataKadNotePublish, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
-        MetadataKadOutboundPublishSchedule, MetadataKadPublishCache, MetadataKadPublishChange,
-        MetadataKadPublishFamily, MetadataKadPublishKey, MetadataKadSourcePublish,
+        MetadataKadNotePublish, MetadataKadOutboundKeyword, MetadataKadOutboundPublish,
+        MetadataKadOutboundPublishKey, MetadataKadOutboundPublishSchedule, MetadataKadPublishCache,
+        MetadataKadPublishChange, MetadataKadPublishFamily, MetadataKadPublishKey,
+        MetadataKadSourcePublish, MetadataKadSourceReachability, MetadataKadSourceRoute,
     },
     store::decode_fixed_hex,
 };
@@ -21,6 +22,25 @@ impl MetadataKadPublishFamily {
             Self::Note => ("kad_note_publishes", 2),
         }
     }
+}
+
+fn read_source_route(row: &rusqlite::Row<'_>) -> Result<Option<MetadataKadSourceRoute>> {
+    let reachability = match row.get_ref(4)?.as_str_or_null()? {
+        None => return Ok(None),
+        Some("open") => MetadataKadSourceReachability::Open,
+        Some("direct_udp") => MetadataKadSourceReachability::DirectUdpCallback,
+        Some("buddy") => MetadataKadSourceReachability::BuddyRelay {
+            buddy_ip: row.get::<_, u32>(8)?.into(),
+            buddy_kad_port: row.get(9)?,
+        },
+        Some(_) => anyhow::bail!("invalid Kad source route"),
+    };
+    Ok(Some(MetadataKadSourceRoute {
+        public_ip: row.get::<_, Option<u32>>(5)?.map(Into::into),
+        tcp_port: row.get(6)?,
+        udp_port: row.get(7)?,
+        reachability,
+    }))
 }
 
 impl super::MetadataStore {
@@ -304,25 +324,71 @@ impl super::MetadataStore {
         updated_at_s: i64,
     ) -> Result<()> {
         let file_hash = decode_fixed_hex(&publish.file_hash, 16, "Kad outbound file hash")?;
-        let (kind, keyword) = publish.key.storage_parts();
-        self.connection()?.execute(
-            r#"
-            INSERT INTO kad_outbound_publish_schedule(
-                ed2k_hash, publish_kind, keyword, published_at_s, updated_at_s
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(ed2k_hash, publish_kind, keyword) DO UPDATE SET
-                published_at_s = excluded.published_at_s,
-                updated_at_s = excluded.updated_at_s
-            "#,
-            params![
-                file_hash,
-                kind,
-                keyword,
-                publish.published_at_s,
-                updated_at_s,
-            ],
-        )?;
+        let conn = self.connection()?;
+        let mut stmt = conn.prepare_cached(UPSERT_OUTBOUND_CLOCK)?;
+        upsert_outbound_clock(
+            &mut stmt,
+            &file_hash,
+            &publish.key,
+            publish.published_at_s,
+            updated_at_s,
+            publish.source_route,
+        )
+    }
+
+    /// Persist all clocks for one keyword admission in a single transaction.
+    pub fn upsert_kad_keyword_batch(
+        &self,
+        file_hashes: &[String],
+        keyword: &MetadataKadOutboundKeyword,
+        published_at_s: i64,
+        updated_at_s: i64,
+    ) -> Result<()> {
+        self.write_kad_keyword_batch(file_hashes, keyword, Some((published_at_s, updated_at_s)))
+    }
+
+    /// Roll back a keyword admission without clearing any sibling clocks.
+    pub fn delete_kad_keyword_batch(
+        &self,
+        file_hashes: &[String],
+        keyword: &MetadataKadOutboundKeyword,
+    ) -> Result<()> {
+        self.write_kad_keyword_batch(file_hashes, keyword, None)
+    }
+
+    fn write_kad_keyword_batch(
+        &self,
+        file_hashes: &[String],
+        keyword: &MetadataKadOutboundKeyword,
+        clock: Option<(i64, i64)>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            file_hashes.len() <= KAD_KEYWORD_BATCH_LIMIT,
+            "Kad keyword admission exceeds {KAD_KEYWORD_BATCH_LIMIT} files"
+        );
+        if file_hashes.is_empty() {
+            return Ok(());
+        }
+        let hashes = file_hashes
+            .iter()
+            .map(|hash| decode_fixed_hex(hash, 16, "Kad outbound file hash"))
+            .collect::<Result<Vec<_>>>()?;
+        let key = MetadataKadOutboundPublishKey::Keyword(keyword.clone());
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        if let Some((published, updated)) = clock {
+            let mut stmt = tx.prepare_cached(UPSERT_OUTBOUND_CLOCK)?;
+            for hash in hashes {
+                upsert_outbound_clock(&mut stmt, &hash, &key, published, updated, None)?;
+            }
+        } else {
+            let (kind, term) = key.storage_parts();
+            let mut stmt = tx.prepare_cached(DELETE_OUTBOUND_CLOCK)?;
+            for hash in hashes {
+                stmt.execute(params![hash, kind, term])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -341,7 +407,8 @@ impl super::MetadataStore {
         let conn = self.connection()?;
         let mut stmt = conn.prepare(
             r#"
-            SELECT lower(hex(ed2k_hash)), publish_kind, keyword, published_at_s
+            SELECT lower(hex(ed2k_hash)), publish_kind, keyword, published_at_s,
+                   source_route, source_ip, source_tcp_port, source_udp_port, buddy_ip, buddy_kad_port
             FROM kad_outbound_publish_schedule
             ORDER BY ed2k_hash, publish_kind, keyword
             "#,
@@ -358,6 +425,7 @@ impl super::MetadataStore {
                 file_hash: row.get(0)?,
                 key,
                 published_at_s: row.get(3)?,
+                source_route: read_source_route(row)?,
             });
         }
         Ok(MetadataKadOutboundPublishSchedule { publishes })
@@ -465,17 +533,73 @@ fn prune_kad_keyword_load_deferrals_in(conn: &Connection, now_s: i64) -> Result<
     Ok(())
 }
 
+// One outbound keyword search carries at most three packets of 50 files.
+const KAD_KEYWORD_BATCH_LIMIT: usize = 150;
+const UPSERT_OUTBOUND_CLOCK: &str = r#"
+INSERT INTO kad_outbound_publish_schedule(
+    ed2k_hash, publish_kind, keyword, published_at_s, updated_at_s,
+    source_route, source_ip, source_tcp_port, source_udp_port, buddy_ip, buddy_kad_port
+)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+ON CONFLICT(ed2k_hash, publish_kind, keyword) DO UPDATE SET
+    published_at_s = excluded.published_at_s,
+    updated_at_s = excluded.updated_at_s,
+    source_route = excluded.source_route,
+    source_ip = excluded.source_ip,
+    source_tcp_port = excluded.source_tcp_port,
+    source_udp_port = excluded.source_udp_port,
+    buddy_ip = excluded.buddy_ip,
+    buddy_kad_port = excluded.buddy_kad_port
+"#;
+const DELETE_OUTBOUND_CLOCK: &str = "DELETE FROM kad_outbound_publish_schedule
+    WHERE ed2k_hash = ?1 AND publish_kind = ?2 AND keyword = ?3";
+
+fn upsert_outbound_clock(
+    stmt: &mut rusqlite::Statement<'_>,
+    file_hash: &[u8],
+    key: &MetadataKadOutboundPublishKey,
+    published_at_s: i64,
+    updated_at_s: i64,
+    route: Option<MetadataKadSourceRoute>,
+) -> Result<()> {
+    let (kind, keyword) = key.storage_parts();
+    let (mode, buddy_ip, buddy_port) = match route.map(|r| r.reachability) {
+        None => (None, None, None),
+        Some(MetadataKadSourceReachability::Open) => (Some("open"), None, None),
+        Some(MetadataKadSourceReachability::DirectUdpCallback) => (Some("direct_udp"), None, None),
+        Some(MetadataKadSourceReachability::BuddyRelay {
+            buddy_ip,
+            buddy_kad_port,
+        }) => (
+            Some("buddy"),
+            Some(u32::from(buddy_ip)),
+            Some(buddy_kad_port),
+        ),
+    };
+    stmt.execute(params![
+        file_hash,
+        kind,
+        keyword,
+        published_at_s,
+        updated_at_s,
+        mode,
+        route.and_then(|r| r.public_ip).map(u32::from),
+        route.map(|r| r.tcp_port),
+        route.map(|r| r.udp_port),
+        buddy_ip,
+        buddy_port,
+    ])?;
+    Ok(())
+}
+
 pub(crate) fn delete_kad_outbound_publish_in(
     conn: &Connection,
     file_hash: &[u8],
     key: &MetadataKadOutboundPublishKey,
 ) -> Result<()> {
     let (kind, keyword) = key.storage_parts();
-    conn.execute(
-        "DELETE FROM kad_outbound_publish_schedule
-         WHERE ed2k_hash = ?1 AND publish_kind = ?2 AND keyword = ?3",
-        params![file_hash, kind, keyword],
-    )?;
+    conn.prepare_cached(DELETE_OUTBOUND_CLOCK)?
+        .execute(params![file_hash, kind, keyword])?;
     Ok(())
 }
 
@@ -836,7 +960,7 @@ mod delta_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MetadataKadOutboundKeyword, MetadataStore};
+    use crate::MetadataStore;
 
     #[test]
     fn kad_publish_cache_roundtrips_all_families() {
@@ -922,6 +1046,7 @@ mod tests {
                     file_hash: "11112222333344445555666677778888".to_string(),
                     key: keyword.clone(),
                     published_at_s: 10,
+                    source_route: None,
                 },
                 11,
             )
@@ -932,6 +1057,7 @@ mod tests {
                     file_hash: "11112222333344445555666677778888".to_string(),
                     key: keyword.clone(),
                     published_at_s: 20,
+                    source_route: None,
                 },
                 21,
             )
@@ -942,6 +1068,7 @@ mod tests {
                     file_hash: "99992222333344445555666677778888".to_string(),
                     key: MetadataKadOutboundPublishKey::Source,
                     published_at_s: 30,
+                    source_route: None,
                 },
                 31,
             )
@@ -955,15 +1082,146 @@ mod tests {
                         file_hash: "11112222333344445555666677778888".to_string(),
                         key: keyword,
                         published_at_s: 20,
+                        source_route: None,
                     },
                     MetadataKadOutboundPublish {
                         file_hash: "99992222333344445555666677778888".to_string(),
                         key: MetadataKadOutboundPublishKey::Source,
                         published_at_s: 30,
+                        source_route: None,
                     },
                 ],
             }
         );
+    }
+
+    #[test]
+    fn kad_keyword_batch_validates_and_roundtrips_a_full_admission() -> Result<()> {
+        let store = MetadataStore::in_memory()?;
+        let word = MetadataKadOutboundKeyword::new("archive").unwrap();
+        let hashes: Vec<_> = (1..=151).map(|i| format!("{i:032x}")).collect();
+        let full = &hashes[..150];
+        store.upsert_kad_keyword_batch(full, &word, 10, 11)?;
+        store.upsert_kad_keyword_batch(full, &word, 20, 21)?;
+        store.upsert_kad_keyword_batch(&[], &word, 30, 31)?;
+        store.delete_kad_keyword_batch(&[], &word)?;
+        let invalid = [hashes[0].clone(), "invalid".to_owned()];
+        for rejected in [hashes.as_slice(), invalid.as_slice()] {
+            assert!(
+                store
+                    .upsert_kad_keyword_batch(rejected, &word, 30, 31)
+                    .is_err()
+            );
+            assert!(store.delete_kad_keyword_batch(rejected, &word).is_err());
+        }
+        let rows = store.load_kad_outbound_publish_schedule()?.publishes;
+        let key = MetadataKadOutboundPublishKey::Keyword(word.clone());
+        assert_eq!(rows.len(), full.len());
+        for (row, hash) in rows.iter().zip(full) {
+            assert_eq!(&row.file_hash, hash);
+            assert_eq!(row.key, key);
+            assert_eq!(row.published_at_s, 20);
+            assert_eq!(row.source_route, None);
+        }
+        store.delete_kad_keyword_batch(full, &word)?;
+        assert!(
+            store
+                .load_kad_outbound_publish_schedule()?
+                .publishes
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn kad_keyword_batch_rolls_back_midway_on_insert_and_delete() -> Result<()> {
+        let store = MetadataStore::in_memory()?;
+        let word = MetadataKadOutboundKeyword::new("archive").unwrap();
+        let sibling = MetadataKadOutboundKeyword::new("sample").unwrap();
+        let hashes: Vec<_> = (1..=3).map(|i| format!("{i:032x}")).collect();
+        store.upsert_kad_keyword_batch(&hashes, &sibling, 1, 2)?;
+        store.upsert_kad_outbound_publish(
+            &MetadataKadOutboundPublish {
+                file_hash: hashes[0].clone(),
+                key: MetadataKadOutboundPublishKey::Source,
+                published_at_s: 3,
+                source_route: None,
+            },
+            4,
+        )?;
+        let siblings = store.load_kad_outbound_publish_schedule()?;
+        store.connection()?.execute_batch(
+            "CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON main.kad_outbound_publish_schedule
+             WHEN NEW.ed2k_hash = X'00000000000000000000000000000002' AND NEW.published_at_s = 10
+             BEGIN SELECT RAISE(ABORT, 'second insert'); END;",
+        )?;
+        let error = store
+            .upsert_kad_keyword_batch(&hashes, &word, 10, 11)
+            .unwrap_err();
+        assert!(error.to_string().contains("second insert"));
+        assert_eq!(store.load_kad_outbound_publish_schedule()?, siblings);
+
+        store.connection()?.execute_batch(
+            "CREATE TEMP TRIGGER reject_delete BEFORE DELETE ON main.kad_outbound_publish_schedule
+             WHEN OLD.ed2k_hash = X'00000000000000000000000000000002' AND OLD.published_at_s = 11
+             BEGIN SELECT RAISE(ABORT, 'second delete'); END;",
+        )?;
+        store.upsert_kad_keyword_batch(&hashes, &word, 11, 12)?;
+        let admitted = store.load_kad_outbound_publish_schedule()?;
+        let error = store.delete_kad_keyword_batch(&hashes, &word).unwrap_err();
+        assert!(error.to_string().contains("second delete"));
+        assert_eq!(store.load_kad_outbound_publish_schedule()?, admitted);
+        // A subsequent successful admission replaces the faulted clock.
+        store.upsert_kad_keyword_batch(&hashes, &word, 12, 13)?;
+        store.delete_kad_keyword_batch(&hashes, &word)?;
+        assert_eq!(store.load_kad_outbound_publish_schedule()?, siblings);
+        Ok(())
+    }
+
+    #[test]
+    fn source_snapshot_is_replaced_with_its_clock_and_rejected_for_other_kinds() {
+        use MetadataKadSourceReachability::{BuddyRelay, DirectUdpCallback, Open};
+        let store = MetadataStore::in_memory().unwrap();
+        let mut clock = MetadataKadOutboundPublish {
+            file_hash: "99992222333344445555666677778888".to_string(),
+            key: MetadataKadOutboundPublishKey::Source,
+            published_at_s: 10,
+            source_route: None,
+        };
+        let buddy = BuddyRelay {
+            buddy_ip: "203.0.113.7".parse().unwrap(),
+            buddy_kad_port: 4680,
+        };
+        for reachability in [buddy, DirectUdpCallback, Open] {
+            clock.source_route = Some(MetadataKadSourceRoute {
+                public_ip: (reachability != Open).then_some("192.0.2.50".parse().unwrap()),
+                tcp_port: 4662,
+                udp_port: 53001,
+                reachability,
+            });
+            clock.published_at_s += 1;
+            store.upsert_kad_outbound_publish(&clock, 20).unwrap();
+            let loaded = store.load_kad_outbound_publish_schedule().unwrap();
+            assert_eq!(loaded.publishes.as_slice(), std::slice::from_ref(&clock));
+        }
+        clock.key = MetadataKadOutboundPublishKey::Notes;
+        assert!(store.upsert_kad_outbound_publish(&clock, 21).is_err());
+        let db = store.connection().unwrap();
+        for invalid in [
+            "source_tcp_port = 0",
+            "source_udp_port = 65536",
+            "source_route = 'buddy'",
+            "buddy_ip = 1",
+            "source_route = NULL",
+        ] {
+            assert!(
+                db.execute(
+                    &format!("UPDATE kad_outbound_publish_schedule SET {invalid}"),
+                    []
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

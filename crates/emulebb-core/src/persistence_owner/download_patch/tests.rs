@@ -58,6 +58,7 @@ fn patch_request_distinguishes_omission_null_and_current_non_null_fields() {
     assert_eq!(clear.category, Some(None));
     for invalid in [
         r#"{"name":null}"#,
+        r#"{"name":"Edited","expectedName":null}"#,
         r#"{"sizeBytes":null}"#,
         r#"{"unexpected":true}"#,
     ] {
@@ -75,6 +76,7 @@ async fn combined_patch_replans_metadata_discovery_without_starting_or_allocatin
         .unwrap();
     let update = DownloadUpdate {
         name: Some("Renamed.bin".into()),
+        expected_name: None,
         category: Some(Some("media".into())),
         size_bytes: Some(32),
     };
@@ -121,6 +123,7 @@ async fn conflicting_patch_never_applies_valid_fields() {
         (
             DownloadUpdate {
                 name: Some("Renamed.bin".into()),
+                expected_name: None,
                 category: Some(Some("Missing".into())),
                 size_bytes: Some(32),
             },
@@ -129,6 +132,7 @@ async fn conflicting_patch_never_applies_valid_fields() {
         (
             DownloadUpdate {
                 name: Some("Renamed.bin".into()),
+                expected_name: None,
                 category: Some(Some("Media".into())),
                 size_bytes: Some(33),
             },

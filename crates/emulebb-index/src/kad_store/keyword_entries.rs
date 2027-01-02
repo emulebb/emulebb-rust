@@ -63,34 +63,56 @@ impl KeywordEntries {
         self.buckets.get(&(key.0.0, *position))
     }
 
-    pub(super) fn upsert(
+    /// Only recovery can replace an older row to fit a smaller cache.
+    /// SQLite orders whole seconds, so recovered vote times can be out of
+    /// order. Retain insertion order as the tie-breaker for equal times.
+    pub(super) fn restore(
         &mut self,
         capacity: usize,
         entry: StoredKeywordPublish,
-    ) -> Option<KeywordPublishKey> {
+        remove: impl FnOnce(KeywordPublishKey),
+    ) -> bool {
+        if self.len() >= capacity && !self.contains(&entry.key()) {
+            if self
+                .by_age
+                .first()
+                .is_none_or(|(oldest, ..)| entry.observed_at < *oldest)
+            {
+                return false;
+            }
+            if let Some(evicted) = self.remove_oldest() {
+                remove(evicted);
+            }
+        }
+        self.upsert(entry);
+        true
+    }
+
+    pub(super) fn upsert(&mut self, entry: StoredKeywordPublish) {
         let key = entry.key();
         let target = entry.target.0;
         let observed_at = entry.observed_at;
         if let Some(&position) = self.positions.get(&key) {
-            let previous = self.buckets.insert((target, position), entry).unwrap();
-            self.by_age
-                .remove(&(previous.observed_at, position, target));
-            self.by_age.insert((observed_at, position, target));
-            return None;
+            let current = self.buckets.get_mut(&(target, position)).unwrap();
+            // The publisher tracker also ignores stale refreshes. Keep the
+            // row and its expiry index in step across a backward clock jump.
+            if observed_at < current.observed_at {
+                return;
+            }
+            if observed_at != current.observed_at {
+                self.by_age.remove(&(current.observed_at, position, target));
+                self.by_age.insert((observed_at, position, target));
+            }
+            *current = entry;
+            return;
         }
 
-        let evicted = if self.len() >= capacity {
-            self.remove_oldest()
-        } else {
-            None
-        };
         let position = self.next_position;
         self.next_position += 1;
         self.buckets.insert((target, position), entry);
         self.positions.insert(key, position);
         self.by_position.insert(position, target);
         self.by_age.insert((observed_at, position, target));
-        evicted
     }
 
     pub(super) fn purge_expired(

@@ -10,6 +10,8 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 mod availability;
+mod callback;
+pub use callback::DownloadRouteSource;
 pub(crate) mod hostname;
 mod useful;
 pub use availability::{
@@ -17,8 +19,28 @@ pub use availability::{
     MetadataDownloadSourceAvailability,
 };
 
+/// An endpoint observation. Availability, peer descriptions and Kad callback
+/// publication have separate ownership and must never be folded into a batch.
+#[derive(Debug, Clone)]
+pub struct MetadataDiscoveredSource {
+    pub source: MetadataTransferSource,
+    pub route: Option<MetadataDownloadSourceRoute>,
+    pub discovery_source: Option<DownloadDiscoverySource>,
+}
+
+impl MetadataDiscoveredSource {
+    pub const MAX_ROWS: usize = 32;
+    pub const MAX_BYTES: usize = 8 * 1024;
+}
+
 #[derive(Debug, Clone)]
 pub enum MetadataDownloadPeerDelta {
+    /// A verified part received from the authenticated outbound listener.
+    VerifiedDirect {
+        endpoint: SocketAddrV4,
+        user_hash: [u8; 16],
+        connect_options: Option<u8>,
+    },
     Availability {
         source: MetadataTransferSource,
         session_id: [u8; 16],
@@ -35,6 +57,25 @@ pub enum MetadataDownloadPeerDelta {
         route: Option<MetadataDownloadSourceRoute>,
         discovery_source: Option<DownloadDiscoverySource>,
     },
+    /// Ordered upserts for exactly one live job. A false receipt denotes
+    /// retirement, never an ignored write or a storage failure.
+    DiscoveryBatch {
+        file_hash: [u8; 16],
+        sources: Vec<MetadataDiscoveredSource>,
+    },
+    /// Display identity only. No stored endpoint can reconstruct a Kad callback.
+    KadLowId {
+        ip: Ipv4Addr,
+        tcp_port: u16,
+        user_hash: [u8; 16],
+        limit: usize,
+    },
+    CallbackReply {
+        owner: DownloadRouteSource,
+        user_hash: [u8; 16],
+        connect_options: Option<u8>,
+        description: Option<(String, u8)>,
+    },
     ConsumeHostnameHint {
         hint: hostname::MetadataDownloadHostnameHint,
         accepted_ipv4: Option<Ipv4Addr>,
@@ -45,6 +86,12 @@ pub enum MetadataDownloadPeerDelta {
     },
     RemoveSource {
         endpoint: Option<(std::net::Ipv4Addr, u16)>,
+        user_hash: Option<[u8; 16]>,
+    },
+    /// A negative response applies only to the original callback route.
+    RemoveCallbackSource {
+        owner: DownloadRouteSource,
+        tcp_port: u16,
         user_hash: Option<[u8; 16]>,
     },
     RemoveSourceById(DownloadSourceId),
@@ -58,6 +105,7 @@ pub struct MetadataDownloadPeerChange {
 #[derive(Debug)]
 pub struct MetadataDownloadSourceEntry {
     pub id: DownloadSourceId,
+    pub identity: Option<DownloadRouteSource>,
     pub source: MetadataTransferSource,
     pub route: Option<MetadataDownloadSourceRoute>,
     pub discovery_source: Option<DownloadDiscoverySource>,
@@ -76,6 +124,7 @@ pub struct MetadataDownloadSourcePage {
 #[derive(Debug)]
 pub struct MetadataDownloadCommentEntry {
     pub id: i64,
+    pub low_id: bool,
     pub ip: String,
     pub tcp_port: u16,
     pub user_hash: Option<String>,
@@ -89,11 +138,15 @@ pub struct MetadataDownloadCommentPage {
     pub has_more: bool,
 }
 
-const COMMENTS_SQL: &str = "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.file_comment,s.file_rating
+// Match the partial index first, then skip legacy rows with neither a
+// usable rating nor a comment before applying the page limit.
+const COMMENTS_SQL: &str = "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.file_comment,s.file_rating,
+           (s.low_client_id IS NOT NULL OR s.kad_low_id=1)
     FROM download_job_sources s INDEXED BY download_job_sources_comments_idx
     JOIN download_jobs j ON j.id=s.job_id
     WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
-    AND (s.file_comment<>'' OR s.file_rating>0) ORDER BY s.id LIMIT ?4";
+    AND (s.file_comment<>'' OR s.file_rating>0)
+    AND (s.file_comment<>'' OR s.file_rating<=5) ORDER BY s.id LIMIT ?4";
 /// Server provenance for a direct peer or the callback identity of a LowID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataDownloadSourceRoute {
@@ -149,6 +202,8 @@ fn download_source_route(
 
 #[derive(Debug)]
 pub struct MetadataDownloadSourceEndpoint {
+    /// A different direct listener for this same job and peer has fresh proof.
+    pub has_verified_alternative: bool,
     pub id: i64,
     pub ip: std::net::Ipv4Addr,
     pub tcp_port: u16,
@@ -403,8 +458,43 @@ impl MetadataDownloadPeerDelta {
                 );
                 source_bytes(source)? + available_parts.capacity() + 128
             }
+            Self::KadLowId { .. } | Self::VerifiedDirect { .. } => 128,
+            Self::CallbackReply { description, .. } => {
+                let mut bytes = 128;
+                if let Some((comment, _)) = description {
+                    ensure!(comment.len() <= 65_536, "invalid callback description");
+                    bytes += comment.capacity();
+                }
+                bytes
+            }
             Self::Source { source, .. } | Self::DiscoveredSource { source, .. } => {
                 source_bytes(source)?
+            }
+            Self::DiscoveryBatch { sources, .. } => {
+                ensure!(
+                    (1..=MetadataDiscoveredSource::MAX_ROWS).contains(&sources.len()),
+                    "invalid discovery batch row count"
+                );
+                // Charge unused slots too, before the owner clones the command.
+                let mut bytes = std::mem::size_of::<Self>().saturating_add(
+                    sources
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<MetadataDiscoveredSource>()),
+                );
+                for row in sources {
+                    ensure!(
+                        row.source.file_comment.is_empty() && row.source.file_rating == 0,
+                        "description in discovery batch"
+                    );
+                    bytes = bytes.saturating_add(
+                        source_bytes(&row.source)? - std::mem::size_of::<MetadataTransferSource>(),
+                    );
+                }
+                ensure!(
+                    bytes <= MetadataDiscoveredSource::MAX_BYTES,
+                    "discovery batch exceeds byte allowance"
+                );
+                bytes
             }
             Self::ConsumeHostnameHint { hint, .. } => hint.payload_bytes()?,
             Self::ObserveName {
@@ -414,7 +504,9 @@ impl MetadataDownloadPeerDelta {
                 observation_bytes(value)?
                     + source.as_ref().map(source_bytes).transpose()?.unwrap_or(0)
             }
-            Self::RemoveSource { .. } | Self::RemoveSourceById(_) => 128,
+            Self::RemoveSource { .. }
+            | Self::RemoveCallbackSource { .. }
+            | Self::RemoveSourceById(_) => 128,
             Self::Rename(name) => {
                 ensure!(
                     !name.is_empty() && name.len() <= 65_536,
@@ -424,6 +516,61 @@ impl MetadataDownloadPeerDelta {
             }
         })
     }
+}
+
+fn direct_proof_cutoff(now: i64) -> i64 {
+    now.saturating_sub(crate::store::TRANSFER_SOURCE_TTL_MS / 1000)
+}
+
+/// The immediate writer transaction fences both steps. A late result for a
+/// removed or replaced candidate must never demote the previous listener.
+fn verify_direct(
+    conn: &Connection,
+    token: JobToken,
+    endpoint: SocketAddrV4,
+    user_hash: &[u8; 16],
+    connect_options: Option<u8>,
+) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+
+    ensure!(
+        crate::has_usable_peer_user_hash(user_hash) && endpoint.port() != 0,
+        "invalid verified direct source"
+    );
+    let Some(id) = conn
+        .prepare_cached(
+            "SELECT id FROM download_job_sources
+         WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL
+           AND kad_low_id=0 AND user_hash=?4",
+        )?
+        .query_row(
+            params![
+                token.job_id,
+                endpoint.ip().to_string(),
+                endpoint.port(),
+                user_hash
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    conn.prepare_cached(
+        "UPDATE download_job_sources SET verified_direct_at_s=NULL
+         WHERE job_id=?1 AND user_hash=?2 AND verified_direct_at_s IS NOT NULL AND id<>?3",
+    )?
+    .execute(params![token.job_id, user_hash, id])?;
+    ensure!(
+        conn.prepare_cached(
+            "UPDATE download_job_sources SET verified_direct_at_s=?2,last_seen_at_s=?2,
+               connect_options=coalesce(?3,connect_options) WHERE id=?1"
+        )?
+        .execute(params![id, crate::store::unix_s(), connect_options])?
+            == 1,
+        "verified direct source update was ignored"
+    );
+    Ok(true)
 }
 
 fn upsert_source(
@@ -436,21 +583,29 @@ fn upsert_source(
 ) -> Result<bool> {
     let hash = decode_source_user_hash(source.user_hash.as_deref())?;
     let now = crate::store::unix_s();
+    let rating = crate::normalize_peer_file_rating(source.file_rating);
     if description {
-        if source.file_comment.is_empty() && source.file_rating == 0 {
-            return Ok(false);
-        }
+        // Direct replies may identify a peer at a new address. Callback
+        // descriptions use the independently admitted identity instead.
         let existing: Option<i64> = conn.query_row(
-            "SELECT min(id) FROM (
-                SELECT id FROM (SELECT id FROM download_job_sources
-                    WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL LIMIT 1)
-                UNION ALL SELECT id FROM (SELECT id FROM download_job_sources WHERE job_id=?1 AND user_hash=?4 ORDER BY id LIMIT 1))",
+            "SELECT coalesce(
+                (SELECT id FROM download_job_sources WHERE job_id=?1 AND user_hash=?4 AND low_client_id IS NULL AND kad_low_id=0
+                 ORDER BY (ip=?2 AND tcp_port=?3) DESC,id LIMIT 1),
+                (SELECT id FROM download_job_sources
+                 WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL AND kad_low_id=0 LIMIT 1))",
             params![token.job_id, source.ip, source.tcp_port, hash], |row| row.get(0),
         )?;
         if let Some(id) = existing {
             return Ok(conn.execute("UPDATE download_job_sources SET file_comment=?2,file_rating=?3,
-                user_hash=coalesce(user_hash,?4),connect_options=coalesce(connect_options,?5),last_seen_at_s=?6 WHERE id=?1",
-                params![id, source.file_comment, source.file_rating, hash, source.connect_options, now])? != 0);
+                user_hash=coalesce(user_hash,?4),
+                connect_options=CASE WHEN ip=?7 AND tcp_port=?8 THEN coalesce(connect_options,?5) ELSE connect_options END,
+                last_seen_at_s=CASE WHEN ip=?7 AND tcp_port=?8 THEN ?6 ELSE last_seen_at_s END WHERE id=?1
+                AND (?4 IS NULL OR user_hash IS NULL OR user_hash=?4)
+                AND (?2<>'' OR ?3<>0 OR file_comment<>'' OR file_rating<>0)",
+                params![id, source.file_comment, rating, hash, source.connect_options, now, source.ip, source.tcp_port])? != 0);
+        }
+        if source.file_comment.is_empty() && rating == 0 {
+            return Ok(false);
         }
     }
     let (low_client_id, server) = match route {
@@ -460,22 +615,36 @@ fn upsert_source(
         }
         None => (None, None),
     };
-    Ok(conn.execute("INSERT INTO download_job_sources(job_id,ip,tcp_port,user_hash,connect_options,file_comment,file_rating,first_seen_at_s,last_seen_at_s,
+    // A different known hash starts a new route at this address. SQL NULL
+    // keeps partial rediscovery eligible to enrich the existing observation.
+    // Rediscovery is a hint. It cannot replace the identity, options or
+    // service address of a listener proven by an authenticated transfer.
+    Ok(conn.prepare_cached("INSERT INTO download_job_sources(job_id,ip,tcp_port,user_hash,connect_options,file_comment,file_rating,first_seen_at_s,last_seen_at_s,
             low_client_id,server_ip,server_port,discovery_source)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11,?12)
         ON CONFLICT DO UPDATE SET
             tcp_port=excluded.tcp_port,
-            server_ip=coalesce(excluded.server_ip,download_job_sources.server_ip),
-            server_port=coalesce(excluded.server_port,download_job_sources.server_port),
+            server_ip=CASE WHEN excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.server_ip ELSE coalesce(excluded.server_ip,download_job_sources.server_ip) END,
+            server_port=CASE WHEN excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.server_port ELSE coalesce(excluded.server_port,download_job_sources.server_port) END,
             user_hash=coalesce(excluded.user_hash,download_job_sources.user_hash),
-            connect_options=coalesce(excluded.connect_options,download_job_sources.connect_options),
+            connect_options=CASE WHEN excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.connect_options ELSE coalesce(excluded.connect_options,download_job_sources.connect_options) END,
             discovery_source=coalesce(download_job_sources.discovery_source,excluded.discovery_source),
-            file_comment=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0 THEN excluded.file_comment ELSE download_job_sources.file_comment END,
-            file_rating=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0 THEN excluded.file_rating ELSE download_job_sources.file_rating END,
-            last_seen_at_s=excluded.last_seen_at_s",
+            file_comment=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0
+                OR excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.file_comment ELSE download_job_sources.file_comment END,
+            file_rating=CASE WHEN excluded.file_comment<>'' OR excluded.file_rating<>0
+                OR excluded.user_hash<>download_job_sources.user_hash
+                THEN excluded.file_rating ELSE download_job_sources.file_rating END,
+            verified_direct_at_s=NULL,
+            last_seen_at_s=excluded.last_seen_at_s
+        WHERE download_job_sources.verified_direct_at_s IS NULL
+           OR download_job_sources.verified_direct_at_s NOT BETWEEN ?13 AND ?8")?.execute(
         params![token.job_id, source.ip, source.tcp_port, hash, source.connect_options, source.file_comment,
-            source.file_rating, now, low_client_id, server.map(|addr| u32::from(*addr.ip())),
-            server.map(|addr| addr.port()), discovery_source.map(|source| source as u8)])? != 0)
+            rating, now, low_client_id, server.map(|addr| u32::from(*addr.ip())),
+            server.map(|addr| addr.port()), discovery_source.map(|source| source as u8), direct_proof_cutoff(now)])? != 0)
 }
 
 fn insert_observation(
@@ -509,17 +678,40 @@ impl MetadataStore {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rename = matches!(delta, MetadataDownloadPeerDelta::Rename(_));
+        let discovery_hash = match delta {
+            MetadataDownloadPeerDelta::DiscoveryBatch { file_hash, .. } => {
+                Some(file_hash.as_slice())
+            }
+            _ => None,
+        };
         let current: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM download_jobs
             WHERE id=?1 AND execution_generation=?2 AND removed_at_s IS NULL
               AND finalized_at_s IS NULL AND delete_requested_at_s IS NULL
-              AND (?3 OR intent='started'))",
-            params![token.job_id, i64::try_from(token.generation)?, rename],
+              AND (?3 OR intent='started')
+              AND (?4 IS NULL OR (storage_failure_code IS NULL AND (payload_complete=0 OR final_rehash_pending=1)
+                  AND (expected_size_bytes IS NULL OR checkpointed_bytes<expected_size_bytes)
+                  AND known_file_id=(SELECT id FROM known_files WHERE ed2k_hash=?4))))",
+            params![token.job_id, i64::try_from(token.generation)?, rename, discovery_hash],
             |row| row.get(0),
         )?;
+        if !current
+            && (discovery_hash.is_some()
+                || matches!(delta, MetadataDownloadPeerDelta::VerifiedDirect { .. }))
+        {
+            return Ok(MetadataDownloadPeerChange {
+                changed: false,
+                display_name: None,
+            });
+        }
         ensure!(current, "stale download peer callback");
         let mut name = None;
         let changed = match delta {
+            MetadataDownloadPeerDelta::VerifiedDirect {
+                endpoint,
+                user_hash,
+                connect_options,
+            } => verify_direct(&tx, token, *endpoint, user_hash, *connect_options)?,
             MetadataDownloadPeerDelta::Availability {
                 source,
                 session_id,
@@ -535,6 +727,25 @@ impl MetadataStore {
                 available_parts,
                 *observed_at_s,
             )?,
+            MetadataDownloadPeerDelta::KadLowId {
+                ip,
+                tcp_port,
+                user_hash,
+                limit,
+            } => callback::discover(&tx, token, *ip, *tcp_port, user_hash, *limit)?,
+            MetadataDownloadPeerDelta::CallbackReply {
+                owner,
+                user_hash,
+                connect_options,
+                description,
+            } => callback::reply(
+                &tx,
+                token,
+                *owner,
+                user_hash,
+                *connect_options,
+                description.as_ref(),
+            )?,
             MetadataDownloadPeerDelta::Source {
                 source,
                 description_only,
@@ -544,6 +755,43 @@ impl MetadataStore {
                 route,
                 discovery_source,
             } => upsert_source(&tx, token, source, false, *route, *discovery_source)?,
+            MetadataDownloadPeerDelta::DiscoveryBatch { sources, .. } => {
+                // Keep wire order. Later reports can enrich an endpoint while
+                // the first known discovery mechanism stays authoritative.
+                let now = crate::store::unix_s();
+                for row in sources {
+                    ensure!(
+                        upsert_source(
+                            &tx,
+                            token,
+                            &row.source,
+                            false,
+                            row.route,
+                            row.discovery_source
+                        )? || !matches!(
+                            row.route,
+                            Some(MetadataDownloadSourceRoute::ServerLowId { .. })
+                        ) && tx
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM download_job_sources
+                                 WHERE job_id=?1 AND ip=?2 AND tcp_port=?3 AND low_client_id IS NULL
+                                   AND kad_low_id=0 AND verified_direct_at_s BETWEEN ?4 AND ?5)"
+                            )?
+                            .query_row(
+                                params![
+                                    token.job_id,
+                                    row.source.ip,
+                                    row.source.tcp_port,
+                                    direct_proof_cutoff(now),
+                                    now
+                                ],
+                                |row| row.get::<_, bool>(0),
+                            )?,
+                        "discovered source upsert was ignored"
+                    );
+                }
+                true
+            }
             MetadataDownloadPeerDelta::ConsumeHostnameHint {
                 hint,
                 accepted_ipv4,
@@ -565,7 +813,9 @@ impl MetadataStore {
                 let endpoint = endpoint.map(|(ip, port)| (ip.to_string(), port));
                 tx.execute(
                     "DELETE FROM download_job_sources WHERE job_id=?1 AND
-                    ((ip=?2 AND tcp_port=?3 AND low_client_id IS NULL) OR user_hash=?4)",
+                    low_client_id IS NULL AND kad_low_id=0 AND
+                    ((ip=?2 AND tcp_port=?3 AND (?4 IS NULL OR user_hash IS NULL OR user_hash=?4))
+                     OR (?2 IS NULL AND user_hash=?4))",
                     params![
                         token.job_id,
                         endpoint.as_ref().map(|v| &v.0),
@@ -574,6 +824,11 @@ impl MetadataStore {
                     ],
                 )? != 0
             }
+            MetadataDownloadPeerDelta::RemoveCallbackSource {
+                owner,
+                tcp_port,
+                user_hash,
+            } => callback::remove(&tx, token, *owner, *tcp_port, *user_hash)?,
             MetadataDownloadPeerDelta::RemoveSourceById(id) => {
                 tx.execute(
                     "DELETE FROM download_job_sources WHERE job_id=?1 AND id=?2",
@@ -633,20 +888,28 @@ impl MetadataStore {
         let predicate = if server_callbacks_only {
             "AND s.low_client_id IS NOT NULL"
         } else {
-            ""
+            "AND s.kad_low_id=0"
         };
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,
-                    s.low_client_id,s.server_ip,s.server_port
+                    s.low_client_id,s.server_ip,s.server_port,
+                    s.low_client_id IS NULL AND s.user_hash IS NOT NULL AND EXISTS(
+                        SELECT 1 FROM download_job_sources v
+                        WHERE v.job_id=s.job_id AND v.user_hash=s.user_hash AND v.id<>s.id
+                          AND v.verified_direct_at_s IS NOT NULL
+                          AND v.verified_direct_at_s BETWEEN ?5 AND ?6)
             FROM download_job_sources s JOIN download_jobs j ON j.id=s.job_id
             WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
             {predicate} ORDER BY s.id LIMIT ?4"
         ))?;
+        let now = crate::store::unix_s();
         let mut rows = stmt.query(params![
             token.job_id,
             after,
             i64::try_from(token.generation)?,
-            i64::try_from(limit)?
+            i64::try_from(limit)?,
+            direct_proof_cutoff(now),
+            now
         ])?;
         let mut result = Vec::with_capacity(limit);
         while let Some(row) = rows.next()? {
@@ -665,6 +928,7 @@ impl MetadataStore {
                 user_hash: hash,
                 connect_options: row.get(4)?,
                 route: download_source_route(row, 5)?,
+                has_verified_alternative: row.get(8)?,
             });
         }
         Ok(result)
@@ -717,7 +981,8 @@ impl MetadataStore {
                 tcp_port: row.get(2)?,
                 user_hash: row.get::<_, Option<Vec<u8>>>(3)?.map(hex::encode),
                 comment: comment.to_owned(),
-                rating: row.get(5)?,
+                low_id: row.get(6)?,
+                rating: crate::normalize_peer_file_rating(row.get(5)?),
             });
         }
         Ok(MetadataDownloadCommentPage { comments, has_more })
@@ -767,7 +1032,7 @@ impl MetadataStore {
         };
         let sql = format!(
             "SELECT s.id,s.ip,s.tcp_port,s.user_hash,s.connect_options,s.file_comment,s.file_rating,
-                    s.low_client_id,s.server_ip,s.server_port,s.discovery_source
+                    s.low_client_id,s.server_ip,s.server_port,s.discovery_source,s.kad_low_id
             FROM download_job_sources s INDEXED BY download_job_sources_page_idx JOIN download_jobs j ON j.id=s.job_id
             WHERE s.job_id=?1 AND s.id>?2 AND j.execution_generation=?3 AND j.removed_at_s IS NULL
             {predicate} ORDER BY s.id LIMIT ?4"
@@ -809,15 +1074,33 @@ impl MetadataStore {
                 user_hash: row.get::<_, Option<Vec<u8>>>(3)?.map(hex::encode),
                 connect_options: row.get(4)?,
                 file_comment: comment.to_owned(),
-                file_rating: row.get(6)?,
+                file_rating: crate::normalize_peer_file_rating(row.get(6)?),
             };
             // The outer source cursor keeps this connection's read snapshot
             // alive while the two indexed identity windows are queried.
             let route = download_source_route(row, 7)?;
+            let identity = if row.get::<_, bool>(11)? {
+                Some(DownloadRouteSource::KadLowId(
+                    decode_source_user_hash(source.user_hash.as_deref())?
+                        .context("missing Kad LowID identity")?,
+                ))
+            } else if let Some(MetadataDownloadSourceRoute::ServerLowId { client_id, server }) =
+                route
+            {
+                Some(DownloadRouteSource::ServerLowId {
+                    server: server.into(),
+                    client_id,
+                })
+            } else {
+                ip.parse().ok().map(|ip| {
+                    DownloadRouteSource::Endpoint(std::net::SocketAddr::new(ip, source.tcp_port))
+                })
+            };
             let (reported_file_names, reported_file_names_has_more) =
                 source_name_window(&conn, token, &source, route, &mut bytes, &mut name_bytes)?;
             result.push(MetadataDownloadSourceEntry {
                 id: row.get(0)?,
+                identity,
                 source,
                 route,
                 discovery_source: row

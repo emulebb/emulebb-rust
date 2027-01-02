@@ -126,6 +126,7 @@ pub(super) fn manifest_has_structural_progress(manifest: &Ed2kResumeManifest) ->
         || manifest.pieces.iter().any(|piece| piece.bytes_written != 0)
 }
 
+#[cfg(test)]
 pub(super) fn verify_piece_against_manifest(
     manifest: &Ed2kResumeManifest,
     piece_index: u32,
@@ -146,26 +147,42 @@ pub(super) fn verify_piece_for_write(
     piece_index: u32,
     data: &[u8],
 ) -> Result<PieceVerification> {
-    if !verify_piece_md4(manifest, piece_index, data)? {
-        return Ok(PieceVerification::Retry);
-    }
-    let Some(expected) = trusted_aich_part_hash(manifest, piece_index)? else {
-        return Ok(PieceVerification::Verified);
-    };
-    let spec = aich_part_spec(manifest.file_size, piece_index);
-    let leaves: Vec<[u8; 20]> = data
-        .chunks(ED2K_EMBLOCK_SIZE as usize)
-        .map(|block| sha1::Sha1::digest(block).into())
-        .collect();
-    let actual = build_aich_block_tree_root(spec.size, spec.is_left_branch, &leaves, 0)?;
-    Ok(if actual == expected {
-        PieceVerification::Verified
-    } else if manifest.file_size <= ED2K_EMBLOCK_SIZE {
-        // WHY: recovery has no finer proof for a one-block file. Retain the
-        // MD4-matching payload for a recheck without requesting the same bytes.
-        PieceVerification::HoldAichConflict
-    } else {
-        PieceVerification::Retry
+    piece_verifier(manifest, piece_index)?(data)
+}
+
+/// Capture only this part's evidence. Keep the draft and its resident memory
+/// reservation with the writer while the blocking worker owns the payload.
+pub(super) fn piece_verifier(
+    manifest: &Ed2kResumeManifest,
+    piece_index: u32,
+) -> Result<impl FnOnce(&[u8]) -> Result<PieceVerification> + Send + 'static + use<>> {
+    let md4 = expected_piece_md4(manifest, piece_index)?;
+    let aich = trusted_aich_part_hash(manifest, piece_index);
+    let file_size = manifest.file_size;
+    Ok(move |data: &[u8]| {
+        let digest: [u8; 16] = Md4::digest(data).into();
+        if Some(digest) != md4 {
+            return Ok(PieceVerification::Retry);
+        }
+        // Preserve MD4 mismatch precedence even when trusted evidence is malformed.
+        let Some(expected) = aich? else {
+            return Ok(PieceVerification::Verified);
+        };
+        let spec = aich_part_spec(file_size, piece_index);
+        let leaves: Vec<[u8; 20]> = data
+            .chunks(ED2K_EMBLOCK_SIZE as usize)
+            .map(|block| sha1::Sha1::digest(block).into())
+            .collect();
+        let actual = build_aich_block_tree_root(spec.size, spec.is_left_branch, &leaves, 0)?;
+        Ok(if actual == expected {
+            PieceVerification::Verified
+        } else if file_size <= ED2K_EMBLOCK_SIZE {
+            // WHY: recovery has no finer proof for a one-block file. Retain the
+            // MD4-matching payload for a recheck without requesting the same bytes.
+            PieceVerification::HoldAichConflict
+        } else {
+            PieceVerification::Retry
+        })
     })
 }
 
@@ -199,13 +216,12 @@ pub(super) fn trusted_aich_part_hash(
     decode_aich_hash_hex(hash).map(Some)
 }
 
-fn verify_piece_md4(manifest: &Ed2kResumeManifest, piece_index: u32, data: &[u8]) -> Result<bool> {
-    let digest: [u8; 16] = Md4::digest(data).into();
+fn expected_piece_md4(manifest: &Ed2kResumeManifest, piece_index: u32) -> Result<Option<[u8; 16]>> {
     if manifest.md4_hashset_acquired {
         if manifest.md4_hashset.is_empty() {
             let expected = Ed2kHash::from_str(&manifest.file_hash)
                 .with_context(|| format!("invalid ED2K file hash {}", manifest.file_hash))?;
-            return Ok(digest == expected.0);
+            return Ok(Some(expected.0));
         }
         let expected = manifest
             .md4_hashset
@@ -216,9 +232,9 @@ fn verify_piece_md4(manifest: &Ed2kResumeManifest, piece_index: u32, data: &[u8]
         let expected: [u8; 16] = expected
             .try_into()
             .map_err(|_| anyhow::anyhow!("stored MD4 hashset entry has wrong length"))?;
-        return Ok(digest == expected);
+        return Ok(Some(expected));
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(super) fn rebuild_verified_ranges(manifest: &mut Ed2kResumeManifest) {

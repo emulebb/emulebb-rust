@@ -18,12 +18,8 @@ use std::net::IpAddr;
 use time::{OffsetDateTime, SignedDuration};
 
 use super::{KadFirewallState, TcpFirewallCheckRound};
+use crate::reachability::CallbackEndpoint;
 
-/// Open-result threshold for the TCP firewall verdict (oracle `GetFirewalled`:
-/// `m_uFirewalled >= 2` means open). Two independent helper TCP connect-backs
-/// (signalled by `OP_KAD_FWTCPCHECK_ACK`) must succeed before we declare the
-/// eD2k/Kad TCP port open.
-const TCP_FIREWALL_OPEN_THRESHOLD: u8 = 2;
 /// How long a probed helper IP stays an accepted firewall-check responder
 /// (oracle `CClientList::AddKadFirewallRequest` / `IsKadFirewallCheckIP`,
 /// `SEC2MS(180)`): inbound `OP_KAD_FWTCPCHECK_ACK` / `KADEMLIA_FIREWALLED_RES`
@@ -31,6 +27,60 @@ const TCP_FIREWALL_OPEN_THRESHOLD: u8 = 2;
 const TCP_FIREWALL_CHECK_IP_TTL_SECS: i64 = 180;
 
 impl KadFirewallState {
+    /// Independent TCP connect-backs required for an open verdict (stock
+    /// `GetFirewalled`). A requester needs at least this many distinct helpers.
+    pub const TCP_FIREWALL_OPEN_THRESHOLD: u8 = 2;
+
+    /// A same-address NAT remap need not replace the Kad socket. Gate reads
+    /// and replies here as well as in the requester so a delayed task cannot
+    /// accept proof for a previous external port.
+    pub(super) fn tcp_endpoint_current(&self) -> bool {
+        self.tcp_endpoint
+            .as_ref()
+            .is_none_or(CallbackEndpoint::is_current)
+    }
+
+    /// Invalidate only the TCP evidence. The independent UDP check, its
+    /// deadlines and any peer-confirmed UDP port keep their original owner.
+    pub fn retire_stale_tcp_endpoint(&mut self) -> bool {
+        if self.tcp_endpoint_current() {
+            return false;
+        }
+        self.clear_tcp_endpoint();
+        true
+    }
+
+    fn clear_tcp_endpoint(&mut self) {
+        self.tcp_endpoint = None;
+        self.cancel_tcp_recheck();
+        self.tcp_firewall_check_ips.clear();
+        self.tcp_open_acks = 0;
+        self.tcp_firewalled_verdict = None;
+        self.tcp_firewall_last_state = false;
+    }
+
+    /// The requester and the listener must agree on the exact incarnation
+    /// of the public TCP endpoint while waiting for independent helpers.
+    pub fn begin_tcp_recheck_for_endpoint(
+        &mut self,
+        endpoint: &CallbackEndpoint,
+        started_at: OffsetDateTime,
+    ) -> bool {
+        if !endpoint.is_current() {
+            return false;
+        }
+        if self
+            .tcp_endpoint
+            .as_ref()
+            .is_some_and(|previous| previous != endpoint)
+        {
+            self.clear_tcp_endpoint();
+        }
+        self.tcp_endpoint = Some(endpoint.clone());
+        self.begin_tcp_recheck(started_at);
+        true
+    }
+
     /// Start a fresh TCP firewall recheck round (oracle `SetFirewalled` +
     /// `SetRecheckIP`): snapshot the previous verdict, reset the open-ack count,
     /// and open a new 4-helper budget round. Idempotent while a round is active.
@@ -68,11 +118,13 @@ impl KadFirewallState {
     /// (oracle `IsKadFirewallCheckIP`).
     #[must_use]
     pub fn is_tcp_firewall_check_ip(&self, ip: IpAddr, now: OffsetDateTime) -> bool {
-        self.tcp_firewall_check_ips
-            .get(&ip)
-            .is_some_and(|probed_at| {
-                (now - *probed_at) < SignedDuration::seconds(TCP_FIREWALL_CHECK_IP_TTL_SECS)
-            })
+        self.tcp_endpoint_current()
+            && self
+                .tcp_firewall_check_ips
+                .get(&ip)
+                .is_some_and(|probed_at| {
+                    (now - *probed_at) < SignedDuration::seconds(TCP_FIREWALL_CHECK_IP_TTL_SECS)
+                })
     }
 
     fn prune_tcp_firewall_check_ips(&mut self, now: OffsetDateTime) {
@@ -85,20 +137,25 @@ impl KadFirewallState {
     /// TCP connect-back to our listener (oracle ListenSocket.cpp ->
     /// `IncFirewalled`). Only counts when the source IP was actually probed.
     /// Returns `true` when the ack was accepted.
-    pub fn record_tcp_open_ack(&mut self, ip: IpAddr, now: OffsetDateTime) -> bool {
+    pub fn record_tcp_open_ack(
+        &mut self,
+        ip: IpAddr,
+        accepted_at: tokio::time::Instant,
+        now: OffsetDateTime,
+    ) -> bool {
         if !self.is_tcp_firewall_check_ip(ip, now) {
             return false;
         }
-        let Some(counted) = self
+        let Some(helper) = self
             .active_tcp_round
             .as_mut()
             .and_then(|round| round.tcp_open_helpers.get_mut(&ip))
         else {
             return false;
         };
-        // WHY: one helper can reconnect repeatedly. Its UDP address report
-        // has a different lifetime and cannot spend this TCP proof slot.
-        if std::mem::replace(counted, true) {
+        // A transfer already connected when we reserved the helper cannot
+        // prove a new TCP path. A stale ACK must not consume the valid slot.
+        if accepted_at < helper.reserved_at || std::mem::replace(&mut helper.counted, true) {
             return false;
         }
         self.tcp_open_acks = self.tcp_open_acks.saturating_add(1);
@@ -106,7 +163,7 @@ impl KadFirewallState {
         self.last_tcp_check_completed_at = Some(now);
         // Reaching the open threshold settles the verdict immediately (oracle
         // GetFirewalled returns open as soon as m_uFirewalled >= 2).
-        if self.tcp_open_acks >= TCP_FIREWALL_OPEN_THRESHOLD {
+        if self.tcp_open_acks >= Self::TCP_FIREWALL_OPEN_THRESHOLD {
             self.tcp_firewalled_verdict = Some(false);
             self.tcp_recheck_active = false;
             self.active_tcp_round = None;
@@ -124,7 +181,10 @@ impl KadFirewallState {
     /// recheck has completed it reports the finalized verdict.
     #[must_use]
     pub fn tcp_firewalled(&self) -> Option<bool> {
-        if self.tcp_open_acks >= TCP_FIREWALL_OPEN_THRESHOLD {
+        if !self.tcp_endpoint_current() {
+            return None;
+        }
+        if self.tcp_open_acks >= Self::TCP_FIREWALL_OPEN_THRESHOLD {
             return Some(false);
         }
         if self.active_tcp_round.is_some() {
@@ -141,7 +201,7 @@ impl KadFirewallState {
     /// open threshold: the node is TCP-firewalled. No-op if the threshold was
     /// already reached or no round is in flight.
     pub fn finish_tcp_recheck(&mut self, completed_at: OffsetDateTime) {
-        if !self.tcp_recheck_in_progress() {
+        if self.retire_stale_tcp_endpoint() || !self.tcp_recheck_in_progress() {
             return;
         }
         self.tcp_firewalled_verdict = Some(true);

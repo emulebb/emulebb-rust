@@ -10,7 +10,11 @@ use emulebb_metadata::{
 };
 use time::OffsetDateTime;
 
-use crate::{SearchCreate, SearchResult, search_queue_runtime::SearchLiveUpdate};
+use crate::{
+    SearchCreate,
+    search_query::{search_result_from_ed2k, search_result_from_kad},
+    search_queue_runtime::SearchLiveUpdate,
+};
 
 /// Drain already decoded observations even when the network operation settles.
 /// A bounded channel carries backpressure to the page decoder.
@@ -52,29 +56,23 @@ async fn forward_one(
     observation: emulebb_ed2k::ed2k_server::Ed2kServerSearchObservation,
 ) {
     if let Some(sink) = sink {
-        let result = crate::search_query::search_result_from_ed2k(
+        let update = ed2k(
             search_id,
             request,
-            origin.as_str(),
+            origin,
             Some(observation.server_endpoint),
-            observation.file.clone(),
+            observation.file,
         );
-        let _ = sink
-            .send(ed2k(
-                result,
-                origin,
-                Some(observation.server_endpoint),
-                &observation.file,
-            ))
-            .await;
+        let _ = sink.send(update).await;
     }
 }
 
 pub(crate) fn ed2k(
-    result: SearchResult,
+    search_id: &str,
+    request: &SearchCreate,
     origin: MetadataObservationOrigin,
     reporter: Option<SocketAddr>,
-    raw: &Ed2kSearchFile,
+    raw: Ed2kSearchFile,
 ) -> SearchLiveUpdate {
     let event = MetadataContentObservationEvent {
         claim: MetadataContentClaim {
@@ -114,14 +112,30 @@ pub(crate) fn ed2k(
         },
         observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
     };
+    let result = search_result_from_ed2k(search_id, request, origin.as_str(), reporter, raw);
     SearchLiveUpdate::Result {
         result: Box::new(result),
         observations: vec![event],
     }
 }
 
-pub(crate) fn kad(result: SearchResult, raw: &KadSearchResult) -> SearchLiveUpdate {
-    let base = MetadataContentObservationEvent {
+pub(crate) fn kad(
+    search_id: &str,
+    request: &SearchCreate,
+    raw: KadSearchResult,
+) -> SearchLiveUpdate {
+    // Capture exact names before projection sorts, folds and filters aliases.
+    // The projection can then consume the result without copying its wire tags.
+    let observations = kad_observations(&raw);
+    let result = search_result_from_kad(search_id, request, raw);
+    SearchLiveUpdate::Result {
+        result: Box::new(result),
+        observations,
+    }
+}
+
+fn kad_observations(raw: &KadSearchResult) -> Vec<MetadataContentObservationEvent> {
+    let mut base = MetadataContentObservationEvent {
         claim: MetadataContentClaim {
             hash: raw.hash.0,
             size_bytes: raw.size,
@@ -142,22 +156,20 @@ pub(crate) fn kad(result: SearchResult, raw: &KadSearchResult) -> SearchLiveUpda
         },
         observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
     };
-    let mut observations = Vec::new();
+    if raw.names.len() <= 1 {
+        base.metadata.name = raw.names.first().cloned();
+        return vec![base];
+    }
     let mut seen = std::collections::HashSet::new();
-    for name in &raw.names {
-        if seen.insert(name) {
+    raw.names
+        .iter()
+        .filter(|name| seen.insert(*name))
+        .map(|name| {
             let mut event = base.clone();
             event.metadata.name = Some(name.clone());
-            observations.push(event);
-        }
-    }
-    if observations.is_empty() {
-        observations.push(base);
-    }
-    SearchLiveUpdate::Result {
-        result: Box::new(result),
-        observations,
-    }
+            event
+        })
+        .collect()
 }
 
 #[cfg(test)]

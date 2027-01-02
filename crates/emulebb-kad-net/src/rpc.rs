@@ -6,21 +6,25 @@
 //! accepted or dropped.
 
 mod config;
+mod destination;
 mod fresh_probe;
 mod observability;
 mod outbound;
 mod packet_info;
 mod peer_state;
+mod progress;
 mod receive_loop;
 mod search_response_registry;
 
 pub use config::{MassiveFloodHandler, RpcClassBudgetConfig, RpcConfig, RpcWorkClass};
+pub use destination::{DESTINATION_WINDOW, PUBLICATION_WINDOW_PPS};
 pub use fresh_probe::KadUdpProbeReservation;
 use observability::RpcObservabilityState;
 pub use observability::{
     RpcObservabilitySnapshot, RpcResponseOpcodeSnapshot, RpcTrackerBucketSnapshot,
     RpcWorkClassSnapshot,
 };
+pub use outbound::KeywordSlot;
 pub use search_response_registry::SearchResponseRegistration;
 
 use crate::obfuscation::ObfuscationLayer;
@@ -45,7 +49,7 @@ struct PendingEntry {
     response_target: Option<NodeId>,
     dispatched_at: Option<Instant>,
     /// A detached send such as a legacy challenge uses the unsolicited receiver.
-    tx: Option<oneshot::Sender<ReceivedKadPacket>>,
+    tx: Option<oneshot::Sender<(ReceivedKadPacket, tokio::time::Instant)>>,
     created_at: std::time::Instant,
 }
 
@@ -155,6 +159,9 @@ pub type KadIpFilter = Arc<dyn Fn(std::net::Ipv4Addr) -> bool + Send + Sync>;
 
 struct RpcInner {
     transport: Arc<dyn Transport>,
+    // A new transport owns each binding. Capture the actual port (including
+    // ephemeral binds) once, without querying the socket on every referral.
+    bound_endpoint: Option<SocketAddr>,
     obfuscation: ObfuscationLayer,
     /// Optional handler for non-Kad inbound datagrams (e.g. eD2k reask on the
     /// shared port). Late-bound and at-most-once; `None` until the eD2k layer
@@ -169,18 +176,20 @@ struct RpcInner {
     /// enabled. This is the stock `CPrefs::m_tLastContact` connection signal;
     /// it is deliberately independent from routing-table bootstrap state.
     last_contact_at: Mutex<Option<Instant>>,
+    progress: Mutex<progress::Progress>,
+    destinations: Arc<Mutex<destination::Destinations>>,
     global_rate_limiter: RateLimiter,
     interactive_rate_limiter: RateLimiter,
     harvest_rate_limiter: RateLimiter,
     maintenance_rate_limiter: RateLimiter,
     publish_rate_limiter: RateLimiter,
-    max_outbound_pps: u32,
     class_budgets: RpcClassBudgetConfig,
     tracker: Mutex<PacketTracker>,
     outbound_tracker: Mutex<OutboundRequestTracker>,
     recent_udp: Mutex<fresh_probe::RecentUdp>,
     pending: Mutex<HashMap<u64, PendingEntry>>,
     udp_probe_epoch: AtomicU64,
+    matched_reply: Mutex<Option<(u64, tokio::time::Instant)>>,
     search_response_registry: search_response_registry::SearchResponseRegistry,
     next_id: AtomicU64,
     unsolicited_tx: broadcast::Sender<ReceivedKadPacket>,
@@ -209,12 +218,18 @@ impl RpcManager {
     ) -> Self {
         let (unsolicited_tx, _) = broadcast::channel(config.broadcast_capacity);
         let inner = Arc::new(RpcInner {
+            bound_endpoint: transport
+                .local_addr()
+                .ok()
+                .filter(|addr| !addr.ip().is_unspecified() && addr.port() != 0),
             transport: Arc::new(transport),
             obfuscation,
             foreign_datagram_handler: OnceLock::new(),
             ip_filter: OnceLock::new(),
             kad_enabled: AtomicBool::new(true),
             last_contact_at: Mutex::new(None),
+            progress: Mutex::default(),
+            destinations: Arc::default(),
             global_rate_limiter: RateLimiter::new(config.max_outbound_pps),
             interactive_rate_limiter: RateLimiter::new(
                 config
@@ -236,7 +251,6 @@ impl RpcManager {
                     .class_budgets
                     .max_outbound_pps_for(RpcWorkClass::Publish),
             ),
-            max_outbound_pps: config.max_outbound_pps,
             class_budgets: config.class_budgets,
             tracker: Mutex::new(PacketTracker::new(
                 config.max_inbound_per_ip,
@@ -248,6 +262,7 @@ impl RpcManager {
             recent_udp: Mutex::new(fresh_probe::RecentUdp::default()),
             pending: Mutex::new(HashMap::new()),
             udp_probe_epoch: AtomicU64::new(0),
+            matched_reply: Mutex::new(None),
             search_response_registry: search_response_registry::SearchResponseRegistry::default(),
             next_id: AtomicU64::new(0),
             unsolicited_tx,
@@ -300,6 +315,14 @@ impl RpcManager {
     #[must_use]
     pub fn udp_probe_epoch(&self) -> u64 {
         self.inner.udp_probe_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Latest admitted reply to a pending or tracked request on this route.
+    /// Unsolicited traffic cannot establish that outbound UDP works.
+    #[must_use]
+    pub fn last_matched_reply(&self) -> Option<tokio::time::Instant> {
+        let (epoch, at) = (*self.inner.matched_reply.lock())?;
+        (self.kad_enabled() && epoch == self.udp_probe_epoch()).then_some(at)
     }
 
     /// Whether the enabled Kad runtime has observed a decoded packet within the

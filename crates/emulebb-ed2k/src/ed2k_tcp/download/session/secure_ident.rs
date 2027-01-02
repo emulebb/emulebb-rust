@@ -1,7 +1,7 @@
 //! Download-session secure-identification handlers (OP_SECIDENTSTATE,
 //! OP_PUBLICKEY, OP_SIGNATURE). These drive the eMule SUI challenge/response:
 //! send our public key + signature on demand, and RSA-verify the uploader's
-//! returned signature for the diagnostic dump.
+//! returned signature for both transfer directions.
 
 use std::net::SocketAddr;
 
@@ -13,11 +13,9 @@ use crate::ed2k_tcp::{
     Ed2kSecureIdent, Ed2kTransport, OP_EMULEPROT, OP_PUBLICKEY, begin_persisted_secure_ident_probe,
     decode_public_key_payload, decode_secident_state, decode_signature_payload,
     dump_ed2k_tcp_download_meta, encode_packet, try_send_secure_ident_signature,
-    verify_peer_secure_ident_signature,
 };
 
 use crate::ed2k_transfer::Ed2kTransferRuntime;
-use tracing::debug;
 
 use super::state::DownloadSessionState;
 
@@ -107,8 +105,7 @@ pub(super) async fn handle_public_key(
     Ok(())
 }
 
-/// OP_SIGNATURE: RSA-verify the uploader's signature against the challenge we
-/// issued and record the verified/unverified verdict in the diagnostic dump.
+/// Return the signature verdict to the upload side of this connection.
 pub(super) async fn handle_signature(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
@@ -116,65 +113,24 @@ pub(super) async fn handle_signature(
     session_state: &mut DownloadSessionState,
     transfer_runtime: &Ed2kTransferRuntime,
     payload: &[u8],
-) {
+) -> PeerSecureIdentVerificationOutcome {
     match decode_signature_payload(payload) {
         Ok(signature) => {
-            // A valid signature on an anonymous connection proves key
-            // ownership only. It cannot bind the placeholder to that key.
-            let user_hash = session_state.peer_user_hash.filter(|hash| *hash != [0; 16]);
-            if let Some(user_hash) = user_hash {
-                match transfer_runtime.pinned_secure_ident_public_key(user_hash) {
-                    Ok(pinned_public_key) => {
-                        session_state.peer_secure_ident.pinned_public_key = pinned_public_key;
-                    }
-                    Err(error) => {
-                        debug!("failed to hydrate pinned secure-ident pubkey: {error:#}");
-                        session_state.peer_secure_ident.peer_ident_verified = false;
-                        return;
-                    }
-                }
-            }
-            let receiver_ip = session_state
+            let verification = session_state
                 .peer_secure_ident
-                .signature_receiver_ipv4(&signature, transport.stream.local_addr().ok())
-                .await;
-            let verification = verify_peer_secure_ident_signature(
-                secure_ident,
-                &mut session_state.peer_secure_ident,
-                &signature,
-                peer_addr,
-                receiver_ip,
-            );
-            if verification == PeerSecureIdentVerificationOutcome::Ignored {
-                return;
-            }
-            let mut verified = verification.verified();
-            if verification.newly_verified()
-                && let (Some(user_hash), Some(public_key)) = (
-                    user_hash,
-                    session_state.peer_secure_ident.peer_public_key.as_deref(),
+                .verify_and_bind(
+                    secure_ident,
+                    transfer_runtime,
+                    session_state.peer_user_hash,
+                    &signature,
+                    peer_addr,
+                    transport.stream.local_addr().ok(),
                 )
-            {
-                match transfer_runtime.bind_verified_secure_ident(user_hash, public_key) {
-                    Ok(bind_outcome) => {
-                        session_state.peer_secure_ident.pinned_public_key =
-                            Some(bind_outcome.pinned_public_key().to_vec());
-                        if !bind_outcome.accepted() {
-                            verified = false;
-                            session_state.peer_secure_ident.peer_ident_verified = false;
-                            debug!("rejected mismatched secure-ident pubkey for pinned identity");
-                        }
-                    }
-                    Err(error) => {
-                        verified = false;
-                        session_state.peer_secure_ident.peer_ident_verified = false;
-                        debug!("failed to bind verified secure-ident pubkey: {error:#}");
-                    }
-                }
+                .await;
+            if !verification.admitted() {
+                return verification;
             }
-            if verified && verification.newly_verified() {
-                session_state.peer_secure_ident.verified_user_hash = user_hash;
-            }
+            let verified = verification.verified();
             dump_ed2k_tcp_download_meta(
                 peer_addr,
                 Some(transport.mode),
@@ -194,6 +150,7 @@ pub(super) async fn handle_signature(
                     )
                 },
             );
+            verification
         }
         Err(error) => {
             dump_ed2k_tcp_download_meta(
@@ -202,6 +159,124 @@ pub(super) async fn handle_signature(
                 "secure_ident_signature_invalid",
                 || format!("error={error:#}"),
             );
+            PeerSecureIdentVerificationOutcome::Ignored
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use emulebb_kad_proto::Ed2kHash;
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::{
+        ed2k_tcp::{
+            Ed2kTransportMode, PeerUploadFacet, listener::session::upload_peer_identity_from_socket,
+        },
+        ed2k_transfer::{
+            Ed2kUploadQueueConfig, Ed2kUploadQueueSnapshotEntry, Ed2kUploadSessionStatus,
+        },
+    };
+
+    const HASH: [u8; 16] = [0x49; 16];
+
+    async fn waiter(runtime: &Ed2kTransferRuntime, at: Instant) -> Ed2kUploadQueueSnapshotEntry {
+        runtime
+            .upload_queue_snapshot_at(at)
+            .await
+            .into_iter()
+            .find(|row| row.user_hash == Some(HASH))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn duplex_signature_verdict_updates_the_established_waiters_score() {
+        use PeerSecureIdentVerificationOutcome::{
+            AlreadyAttempted, Ignored, KeyConflict, Unverified,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        runtime
+            .configure_upload_queue(Ed2kUploadQueueConfig {
+                base_slots: 1,
+                waiting_capacity: 8,
+                ..Default::default()
+            })
+            .await;
+        let file = Ed2kHash::from_bytes([0x71; 16]);
+        let owner = upload_peer_identity_from_socket(SocketAddr::from(([198, 51, 100, 2], 4662)));
+        let (_active, status) = runtime
+            .begin_upload_session_at(owner, &file, Instant::now())
+            .await;
+        assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let _other = listener.accept().await.unwrap();
+        let transport = Ed2kTransport::from_parts(
+            socket,
+            Default::default(),
+            None,
+            None,
+            Ed2kTransportMode::Plaintext,
+        );
+        let mut upload = PeerUploadFacet::new(addr);
+        upload.peer_upload_identity.user_hash = Some(HASH);
+        upload.peer_upload_identity.is_emule_client = true;
+        upload
+            .upload_queue
+            .start_upload_reply(&runtime, upload.peer_upload_identity.clone(), &file, None)
+            .await
+            .unwrap();
+
+        // Hold wait time constant so only the identity verdict can change the score.
+        let at = Instant::now() + Duration::from_secs(10);
+        let before = waiter(&runtime, at).await;
+        assert_eq!(before.queue_rank, Some(1));
+        assert!(before.score > 0);
+        let mut session = DownloadSessionState::new(true, true, false, Some(HASH), None, None);
+        let us = Ed2kSecureIdent::generate().unwrap();
+        let peer = Ed2kSecureIdent::generate().unwrap();
+        session.peer_secure_ident.peer_public_key = Some(peer.public_key_der().to_vec());
+        let mut payload = [0; 65];
+        payload[0] = 64;
+        for (challenge, expected, score) in [
+            (None, Ignored, before.score),
+            (Some(1), Unverified, before.score),
+            (Some(2), KeyConflict, 0),
+            (Some(2), AlreadyAttempted { verified: false }, 0),
+            (None, Ignored, 0),
+        ] {
+            if expected == KeyConflict {
+                // Another connection established the hash's key during our wait.
+                runtime
+                    .bind_verified_secure_ident(HASH, us.public_key_der())
+                    .unwrap();
+            }
+            session.peer_secure_ident.challenge_for = challenge;
+            let verdict =
+                handle_signature(&transport, addr, &us, &mut session, &runtime, &payload).await;
+            assert_eq!(verdict, expected);
+            upload
+                .apply_secure_ident_verdict(&runtime, None, &session.peer_secure_ident, verdict)
+                .await;
+            let after = waiter(&runtime, at).await;
+            assert_eq!(after.id, before.id);
+            assert_eq!(after.wait_time_ms, before.wait_time_ms);
+            assert_eq!(after.credit_score_permille, 1000);
+            assert_eq!(after.score, score, "{expected:?}");
+        }
+        assert_eq!(
+            runtime
+                .pinned_secure_ident_public_key(HASH)
+                .unwrap()
+                .as_deref(),
+            Some(us.public_key_der())
+        );
     }
 }

@@ -21,9 +21,9 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use emulebb_metadata::{JobId, JobToken};
+use emulebb_metadata::JobToken;
 
-use super::store::JobStorageSession;
+use super::store::JobStorageSessions;
 use super::{ED2K_EMBLOCK_SIZE, ED2K_PART_SIZE, Ed2kTransferRuntime, diag_bad_peer};
 
 /// Max corrupted-data share (percent) before a sender is banned
@@ -447,7 +447,7 @@ impl Ed2kTransferRuntime {
 
 /// In-memory state retained by the manifest worker for one committed salvage.
 pub(super) struct SalvageAttribution {
-    jobs: Arc<Mutex<HashMap<JobId, JobStorageSession>>>,
+    jobs: Arc<Mutex<JobStorageSessions>>,
     blackboxes: Arc<Mutex<HashMap<JobToken, CorruptionBlackBox>>>,
     bans: Arc<crate::ban_store::BanStore>,
 }

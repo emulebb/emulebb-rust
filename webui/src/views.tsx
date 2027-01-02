@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ReportedNameTooltip, SearchObservations } from "./searchObservations";
 import { SearchLocalLabels } from "./searchLocalEvidence";
 import {
@@ -7,10 +7,13 @@ import {
 } from "./searchDownloads";
 import { LibraryTags } from "./libraryTags";
 import { clearEd2kHandoff, isEd2kFileLink, readEd2kHandoff } from "./ed2kHandoff";
-import { useRefreshRead } from "./useRefreshRead";
+import { PageVisible, useRefreshRead } from "./useRefreshRead";
+import { DownloadNameEditor } from "./downloadNameEditor";
+import { createDownloadWithChoice, OperationCancelledError } from "./downloadChoice";
+import { type BrowseSelection, PEER_SELECTION_LIMIT, PeerDownloadFile, PeerDownloadQueue } from "./peerDownloads";
 import { readCategoryPage } from "./categoryPages";
 import { DiagnosticsStorage } from "./diagnosticsStorage";
-import { pathForDownload } from "./routes";
+import { pathForDownload, pathForRoute } from "./routes";
 import {
   Ban,
   Clipboard,
@@ -38,7 +41,9 @@ import {
 } from "lucide-preact";
 import {
   Category,
+  ClientBan,
   SettingsSnapshot,
+  DownloadBatchItem,
   DownloadDetail,
   DownloadSummary,
   Stats,
@@ -46,6 +51,7 @@ import {
   Friend,
   IpFilterStatus,
   KadNode,
+  KadPublishCoverage,
   KadStatus,
   LogRecord,
   NatStatus,
@@ -76,12 +82,12 @@ import {
   RestError,
   encodeSegment
 } from "./api";
-import { Action, CursorControls, EmptyRow, JsonPanel, Metric, PhoneRowActionButton, PhoneRowActions, phoneLayoutQuery, StatusPill, TableScroll, UpdateWarning } from "./components";
+import { Action, CursorControls, DownloadDestination, EmptyRow, missingDestination, JsonPanel, Metric, PhoneRowActionButton, PhoneRowActions, phoneLayoutQuery, StatusPill, TableScroll, UpdateWarning } from "./components";
 import {
   boolField,
   errorMessage,
   identityNameError,
-  firewallLabel,
+  kadConnectionLabel,
   formatBytes,
   formatExactSearchBytes,
   formatDurationMs,
@@ -95,57 +101,122 @@ import {
   stringField
 } from "./format";
 
-export type RunFunction = (
-  operation: () => Promise<unknown>,
-  success: string,
+export type ActionNotice = { text: string; tone?: "success" | "info" | "warning" };
+export type RunFunction = <T>(
+  operation: () => Promise<T>,
+  success: string | ((result: T) => ActionNotice),
   options?: { refresh?: boolean }
 ) => Promise<void>;
 
-export class OperationCancelledError extends Error {
-  constructor() {
-    super("Operation cancelled");
-    this.name = "OperationCancelledError";
-  }
-}
+export { OperationCancelledError };
 
-async function createDownloadWithChoice<T>(create: (redownload: boolean) => Promise<T>): Promise<T> {
-  try {
-    return await create(false);
-  } catch (caught) {
-    if (!(caught instanceof RestError) || caught.code !== "LOCAL_CONTENT_CHOICE_REQUIRED") throw caught;
-    if (!window.confirm("This content is already recorded locally. Download again? Existing library files will be preserved.")) {
-      throw new OperationCancelledError();
+export type LinkAttempt = {
+  controller: AbortController;
+  position: number;
+  total: number;
+};
+
+type LinkOutcome = {
+  name: string;
+  status: "Queued" | "Already present" | "Canceled" | "Failed" | "Not attempted" | "Saved" | "Check downloads";
+  message?: string;
+  review?: string;
+};
+
+/** Only confirmed per-link failures are independent. A lost reply, overloaded
+ * listener or expired session stops this submission before the next write. */
+async function submitLinks(
+  { client, onLinkAttempt }: Pick<DownloadsViewProps, "client" | "onLinkAttempt">,
+  links: string[], stopped: boolean, category: string, controller: AbortController,
+) {
+  const { signal } = controller;
+  const rows: LinkOutcome[] = [];
+  const retry: string[] = [];
+  let stop = false;
+  for (const link of links) {
+    if (signal.aborted) throw new OperationCancelledError();
+    const valid = isEd2kFileLink(link);
+    const name = valid ? link.split("|", 3)[2].slice(0, 120) : "Invalid link";
+    if (stop) {
+      rows.push({ name, status: "Not attempted" });
+    } else if (!valid) {
+      rows.push({ name, status: "Failed", message: TRANSFER_ADD_LINK_TEXT_ERROR });
+    } else {
+      try {
+        const reply = await createDownloadWithChoice(async (redownload) => {
+          if (signal.aborted) throw new OperationCancelledError();
+          const finish = onLinkAttempt?.({ controller, position: rows.length + 1, total: links.length });
+          try {
+            return await client.postWithStatus<DownloadSummary>("downloads", {
+              source: { type: "ed2k-link", link }, intent: stopped ? "stopped" : "started", category: category || null, redownload,
+            }, signal);
+          } catch (caught) {
+            if (signal.aborted) throw new OperationCancelledError();
+            throw caught;
+          } finally {
+            finish?.();
+          }
+        });
+        rows.push({ name, status: reply.status === 201 ? "Queued" : "Already present" });
+        continue;
+      } catch (caught) {
+        if (signal.aborted) throw new OperationCancelledError();
+        if (caught instanceof OperationCancelledError) {
+          rows.push({ name, status: "Canceled" });
+        } else {
+          const message = errorMessage(caught).slice(0, 400);
+          const rest = caught instanceof RestError ? caught : null;
+          stop = !rest || ![400, 409, 413, 422].includes(rest.status);
+          if (rest?.recovery === "committed") {
+            rows.push({ name, status: "Saved", message });
+            continue;
+          }
+          if (!rest || rest.recovery === "uncertain" || rest.status >= 500) {
+            // Keep uncertain inputs available to copy, outside the resubmit list.
+            rows.push({ name, status: "Check downloads", message, review: link });
+            continue;
+          }
+          rows.push({ name, status: "Failed", message });
+        }
+      }
     }
-    return create(true);
+    retry.push(link);
   }
+  return { rows, retry };
 }
 
 export function Overview(props: {
   snapshot: Snapshot | null;
   stats: Partial<Stats>;
-  transfers: DownloadSummary[];
+  transfers: DownloadSummary[] | null;
+  snapshotStale?: boolean;
+  previewFailed?: boolean;
   libraryScan: LibraryScan | null;
   kad: KadStatus;
 }) {
-  const connectedServers = props.snapshot?.status?.servers?.connected ? 1 : 0;
+  const server = props.snapshot?.status?.servers;
+  const serverState = server?.connected ? "connected" : server?.connecting ? "connecting"
+    : server?.connected === false ? "disconnected" : "unavailable";
+  const kadState = kadConnectionLabel(props.kad);
   const resources = props.stats.downloadResources;
   const reload = props.libraryScan?.reloadProgress ?? props.snapshot?.status?.runtimeDiagnostics?.sharedDirectoryReloadProgress ?? {};
-  const startupStages = startupStageRows(props.snapshot, props.libraryScan, props.kad, connectedServers);
+  const startupStages = startupStageRows(props.snapshot, reload, props.libraryScan?.hashingCount);
   return (
     <section class="view-grid">
       <Metric
         label="Download"
-        value={formatKiBRate(props.stats.downloadSpeedKiBps)}
+        value={props.stats.downloadSpeedKiBps == null ? "n/a" : formatKiBRate(props.stats.downloadSpeedKiBps)}
       />
       <Metric
-        label="Upload"
-        value={formatKiBRate(props.stats.uploadSpeedKiBps)}
+        label={props.snapshotStale ? "Upload (30 s, stale)" : "Upload (last 30 s)"}
+        value={props.stats.uploadSpeedKiBps == null ? "n/a" : formatKiBRate(props.stats.uploadSpeedKiBps)}
       />
       <Metric label="Downloads" value={props.snapshot?.downloads ? `${props.snapshot.downloads.unfinished} unfinished / ${props.snapshot.downloads.completed} completed` : "n/a"} />
       <Metric label="Download work" value={resources ? `${resources.active} active / ${resources.preparing} preparing / ${resources.waiting} waiting` : "n/a"} />
-      <Metric label="Uploads" value={`${props.stats.activeUploads ?? "unknown"}/${props.stats.waitingUploads ?? "unknown"}`} />
+      <Metric label={props.snapshotStale ? "Uploads (stale)" : "Uploads"}
+        value={`${props.stats.activeUploads ?? "unknown"} active / ${props.stats.waitingUploads ?? "unknown"} waiting`} />
       <Metric label="Shared" value={String(props.snapshot?.status?.runtimeDiagnostics?.sharedFileCount ?? "n/a")} />
-      <Metric label="Kad" value={props.kad.connected ? "Connected" : "Idle"} />
+      <Metric label="Kad" value={kadState} />
 
       {resources && <section class="panel card wide">
         <h2>Download resources</h2>
@@ -172,12 +243,16 @@ export function Overview(props: {
             </div>
           ))}
         </div>
-        <ProgressLine
-          label="Hash reads"
-          completed={reload.completedReadBytes}
-          total={reload.plannedReadBytes}
-          rate={reload.readRateBytesPerSec}
-        />
+        <p class="muted">eD2K servers do not acknowledge individual files. Kad shows publisher activity.
+          Independent discovery and successful downloads require separate peer checks.</p>
+        {reload.completedReadBytes != null && reload.plannedReadBytes != null && (
+          <ProgressLine
+            label="Hash reads"
+            completed={reload.completedReadBytes}
+            total={reload.plannedReadBytes}
+            rate={reload.readRateBytesPerSec}
+          />
+        )}
       </section>
 
       <section class="panel card wide">
@@ -186,9 +261,9 @@ export function Overview(props: {
           <span>Lifecycle</span>
           <strong>{lifecycleLabel(props.snapshot?.status?.lifecycle)}</strong>
           <span>Server</span>
-          <strong>{connectedServers > 0 ? "connected" : "disconnected"}</strong>
-          <span>Kad firewall</span>
-          <strong>{firewallLabel(props.kad.firewalled)}</strong>
+          <strong>{serverState}</strong>
+          <span>Kad UDP firewall</span>
+          <strong>{props.kad.firewallState ?? "unknown"}</strong>
           <span>Shared bytes</span>
           <strong>n/a</strong>
         </div>
@@ -196,7 +271,8 @@ export function Overview(props: {
 
       <section class="panel card wide">
         <h2>Recent Downloads</h2>
-        <CompactTransferList transfers={props.transfers.slice(0, 8)} />
+        {props.transfers ? <CompactTransferList transfers={props.transfers.slice(0, 8)} />
+          : <p class="empty">{props.previewFailed ? "Unavailable" : "Loading..."}</p>}
       </section>
     </section>
   );
@@ -204,31 +280,36 @@ export function Overview(props: {
 
 function startupStageRows(
   snapshot: Snapshot | null,
-  directories: LibraryScan | null,
-  kad: KadStatus,
-  connectedServers: number
+  reload: NonNullable<LibraryScan["reloadProgress"]>,
+  hashingCount?: number
 ) {
   const status = snapshot?.status;
   const lifecycle = lifecycleLabel(status?.lifecycle);
-  const reload = directories?.reloadProgress ?? status?.runtimeDiagnostics?.sharedDirectoryReloadProgress ?? {};
-  const ed2kPublish = status?.runtimeDiagnostics?.ed2kPublish;
-  const kadPublish = status?.runtimeDiagnostics?.kadPublish;
-  const ed2kPhase = stringField(ed2kPublish, "phase") || (connectedServers > 0 ? "connected" : "waiting");
-  const kadPhase = stringField(kadPublish, "phase") || (kad.connected ? "connected" : "waiting");
+  const activeHashes = reload.activeHashCount ?? hashingCount;
+  const publisher = status?.runtimeDiagnostics?.ed2kPublish;
+  const reported = stringField(publisher, "phase") || "unavailable";
+  const offers = publisher?.publishedEntries;
+  const noFiles = status?.runtimeDiagnostics?.sharedFileCount === 0;
+  // The last publisher cycle can outlive its connection or shared catalog.
+  const ed2kPhase = reported !== "published" ? reported
+    : noFiles ? "no files" : status?.servers?.connected === false ? "waiting"
+    : typeof offers === "number" && offers > 0 ? "offered" : "processed";
+  const kadPhase = stringField(status?.runtimeDiagnostics?.kadPublish, "phase") || "unavailable";
   return [
     { label: "Core", status: lifecycle === "running" ? "complete" : lifecycle, detail: lifecycle },
     {
       label: "Shared scan",
-      status: scanPhaseLabel(reload) ?? (reload.running ? (reload.phase ?? "active") : "complete"),
-      detail: `${reload.scannedCount ?? 0} scanned`
+      status: scanStateLabel(reload),
+      detail: reload.scannedCount == null ? "n/a" : `${reload.scannedCount} scanned`
     },
     {
       label: "Hashing",
-      status: (reload.activeHashCount ?? directories?.hashingCount ?? 0) > 0 ? "active" : "complete",
-      detail: `${reload.hashedCount ?? 0}/${reload.plannedHashCount ?? 0} files`
+      status: activeHashes == null ? "unavailable" : activeHashes > 0 ? "active" : "idle",
+      detail: reload.hashedCount == null || reload.plannedHashCount == null
+        ? "n/a" : `${reload.hashedCount}/${reload.plannedHashCount} files`
     },
-    { label: "eD2K publish", status: ed2kPhase, detail: ed2kPhase },
-    { label: "Kad publish", status: kad.connected ? "connected" : kadPhase, detail: kadPhase }
+    { label: "eD2K publish", status: ed2kPhase, detail: ed2kPhase === "offered" ? `${offers} offered` : ed2kPhase },
+    { label: "Kad publish", status: kadPhase, detail: kadPhase }
   ];
 }
 
@@ -252,7 +333,7 @@ function ProgressLine(props: { label: string; completed?: number; total?: number
 }
 
 /** One independently paged evidence resource; refresh replaces its current page. */
-export function DownloadEvidence<T>(props: {
+export function PagedEvidence<T>(props: {
   path: string;
   label: string;
   client: RestClient;
@@ -308,6 +389,7 @@ export type DownloadsViewProps = {
   downloadId?: string;
   onSelectDownload?: (id: string | null) => void;
   onDownloadRemoved?: (id: string) => void;
+  onLinkAttempt?: (attempt: LinkAttempt) => () => void;
 };
 
 const downloadColumnLabels = {
@@ -403,10 +485,17 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   const [handoff, setHandoff] = useState(() => readEd2kHandoff(window.location.hash));
   const [ed2kLinks, setEd2kLinks] = useState(handoff?.link ?? "");
   const [stoppedCreate, setStoppedCreate] = useState(false);
+  const [linkCategory, setLinkCategory] = useState("");
+  const linkCategoryMissing = missingDestination(props.categories, linkCategory);
+  const [linkResults, setLinkResults] = useState<LinkOutcome[]>([]);
+  const [submittingLinks, setSubmittingLinks] = useState(false);
+  const linkController = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => linkController.current?.abort(), []);
   const [localSelectedId, setLocalSelectedId] = useState("");
   const selectedId = props.onSelectDownload ? props.downloadId ?? "" : localSelectedId;
   const [details, setDetails] = useState<DownloadDetail | null>(null);
   const [detailError, setDetailError] = useState("");
+  const [nameRevision, setNameRevision] = useState(0);
   const selectDownload = (id: string) => {
     if (id !== selectedId) {
       if (props.onSelectDownload) props.onSelectDownload(id || null);
@@ -440,7 +529,13 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     const receive = () => {
       const next = readEd2kHandoff(window.location.hash);
       setHandoff(next);
-      if (next) setEd2kLinks(next.link);
+      if (next) {
+        linkController.current?.abort();
+        linkController.current = null;
+        setSubmittingLinks(false);
+        setLinkResults([]);
+        setEd2kLinks(next.link);
+      }
     };
     window.addEventListener("hashchange", receive);
     return () => window.removeEventListener("hashchange", receive);
@@ -456,7 +551,7 @@ export function useDownloads(props: DownloadsViewProps, options?: {
       if (!signal.aborted) setDetailError(errorMessage(caught));
     }
   }, [props.client, selectedId]);
-  useRefreshRead(selectedId ? readDownloadDetails : null, props.refreshGeneration);
+  useRefreshRead(selectedId ? readDownloadDetails : null, props.refreshGeneration + nameRevision);
   const changePage = (value: string | null) => {
     setPage(null);
     setListError("");
@@ -467,13 +562,23 @@ export function useDownloads(props: DownloadsViewProps, options?: {
     const links = transferLinksFromText(ed2kLinks);
     if (!links.length) throw new Error("At least one eD2K link is required");
     if (linksError) throw new Error(linksError);
+    if (linkController.current || linkCategoryMissing) throw new OperationCancelledError();
+    const controller = new AbortController();
+    linkController.current = controller;
+    setSubmittingLinks(true);
+    setLinkResults([]);
     consumeHandoff();
-    // Separate creations preserve admitted results if a later input fails.
-    // Retrying the form returns unchanged duplicates for already-created jobs.
-    for (const link of links) await createDownloadWithChoice((redownload) => props.client.post("downloads", {
-      source: { type: "ed2k-link", link }, intent: stoppedCreate ? "stopped" : "started", redownload,
-    }));
-    setEd2kLinks("");
+    try {
+      const { rows, retry } = await submitLinks(props, links, stoppedCreate, linkCategory, controller);
+      if (controller.signal.aborted) throw new OperationCancelledError();
+      setLinkResults(rows);
+      setEd2kLinks(retry.join("\n"));
+    } finally {
+      if (!controller.signal.aborted) {
+        linkController.current = null;
+        setSubmittingLinks(false);
+      }
+    }
   };
   const remove = (job: DownloadSummary, deleteData: boolean) => {
     if (!window.confirm(deleteData
@@ -488,8 +593,28 @@ export function useDownloads(props: DownloadsViewProps, options?: {
   return {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
-    details, detailError, selectDownload, linksError, consumeHandoff, changePage, createDownloads, remove
+    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove,
+    linkCategory, setLinkCategory, linkCategoryMissing,
+    refreshName: () => setNameRevision((value) => value + 1)
   };
+}
+
+function verificationNotice([item]: DownloadBatchItem[]): ActionNotice {
+  // Earlier daemons return the control status alone. A receipt cannot certify bytes.
+  switch (item?.verification) {
+    case "full":
+      if (item.status === "accepted" && item.httpStatus === 200) return { text: "Verified the entire download." };
+      break;
+    case "partial": return { tone: "info", text: "Verified the previously completed parts. The download is incomplete." };
+    case "partial-damaged": return { tone: "warning", text: "Some previously verified parts are damaged or missing." };
+    case "damaged": return { tone: "warning", text: "Verification found damaged or missing data." };
+    case "conflict": return { tone: "warning", text: "Verification found conflicting file hashes." };
+    case "no-verified-parts": return { tone: "info", text: "Verification skipped. No verified parts are available yet." };
+    case "no-storage": return { tone: "info", text: "Verification skipped. Download storage or size is unavailable." };
+    case "already-running": return { tone: "info", text: "Verification is already running." };
+    case "superseded": return { tone: "warning", text: "The download changed during verification. Check it again." };
+  }
+  return { tone: "info", text: "The daemon did not report what was verified." };
 }
 
 const downloadDetailSections = [
@@ -515,7 +640,8 @@ export function DownloadsView(props: DownloadsViewProps) {
   const {
     view, setView, category, setCategory, cursor, page, loading, listError,
     handoff, ed2kLinks, setEd2kLinks, stoppedCreate, setStoppedCreate, selectedId,
-    details, detailError, selectDownload, linksError, consumeHandoff, changePage, createDownloads, remove
+    details, detailError, selectDownload, linksError, submittingLinks, linkResults, consumeHandoff, changePage, createDownloads, remove,
+    linkCategory, setLinkCategory, linkCategoryMissing, refreshName
   } = useDownloads(props, { initialView: "all", onSelectionChange: () => setBrowse(null) });
   const detailSection = detailSelection?.id === selectedId ? detailSelection.section : "info";
   const showsDetailSection = (section: DownloadDetailSection) => !phoneLayout || detailSection === section;
@@ -539,8 +665,11 @@ export function DownloadsView(props: DownloadsViewProps) {
     }
   };
   const controlJob = (action: "start" | "stop" | "verify", id: string) => {
-    const messages = { start: "Download started", stop: "Download stopped", verify: "Download verified" };
-    void props.run(() => props.client.controlDownloads(action, [id]), messages[action]);
+    if (action === "verify") {
+      void props.run(() => props.client.controlDownloads(action, [id]), verificationNotice);
+      return;
+    }
+    void props.run(() => props.client.controlDownloads(action, [id]), action === "start" ? "Download started" : "Download stopped");
   };
   const changeColumn = (column: DownloadColumn, visible: boolean) => {
     const next = downloadColumns.filter((key) => key === column ? visible : columns.includes(key));
@@ -583,13 +712,23 @@ export function DownloadsView(props: DownloadsViewProps) {
       {!page && listError && <div class="notice alert alert-danger" role="alert">{listError}</div>}
       <div id="download-link-form" class="workflow-add-links" hidden={!linksOpen}>
         {handoff && <p class={handoff.error ? "field-error" : "text-secondary"}>{handoff.error ?? "Review the linked file and press Add links to queue it."}</p>}
-        <form class="form-row" onSubmit={(event) => { event.preventDefault(); void props.run(createDownloads, "Downloads queued"); }}>
-          <textarea class="form-control" aria-label="eD2K links" value={ed2kLinks} placeholder="One eD2K link per line" aria-invalid={linksError ? "true" : "false"} onInput={(event) => setEd2kLinks(event.currentTarget.value)} />
-          <label class="check"><input class="form-check-input" type="checkbox" checked={stoppedCreate} onInput={(event) => setStoppedCreate(event.currentTarget.checked)} />Stopped</label>
-          <button class="btn" type="submit" disabled={Boolean(linksError)}><Download size={16} />Add links</button>
+        <form class="form-row" onSubmit={(event) => { event.preventDefault(); void props.run(createDownloads, "Link results updated"); }}>
+          <textarea class="form-control" aria-label="eD2K links" value={ed2kLinks} disabled={submittingLinks}
+            placeholder="One eD2K link per line" aria-invalid={linksError ? "true" : "false"} onInput={(event) => setEd2kLinks(event.currentTarget.value)} />
+          <DownloadDestination label="Link destination" categories={props.categories} value={linkCategory}
+            onChange={setLinkCategory} disabled={submittingLinks} />
+          <label class="check"><input class="form-check-input" type="checkbox" disabled={submittingLinks} checked={stoppedCreate} onInput={(event) => setStoppedCreate(event.currentTarget.checked)} />Stopped</label>
+          <button class="btn" type="submit" disabled={submittingLinks || linkCategoryMissing || Boolean(linksError) || !ed2kLinks.trim()}><Download size={16} />Add links</button>
           {handoff && <button class="btn" type="button" onClick={() => { consumeHandoff(); setEd2kLinks(""); }}>Cancel links</button>}
         </form>
         {linksError && <p class="field-error">{linksError}</p>}
+        {linkResults.length > 0 && <details class="subtle-row" open>
+          <summary><span role="status">{linkResults.filter((row) => row.status === "Queued").length} of {linkResults.length} queued</span></summary>
+          <ol aria-label="Link results">{linkResults.map((row, index) => <li key={index} style={{ overflowWrap: "anywhere" }}>
+            {row.name} · <strong>{row.status}</strong>{row.message && <> · {row.message}</>}
+            {row.review && <details><summary>Check before resubmitting</summary><code>{row.review}</code></details>}
+          </li>)}</ol>
+        </details>}
       </div>
       <TableScroll label="Downloads"><table class="table table-vcenter card-table workflow-table transfers-table" aria-label="Downloads"><thead><tr><th>Name</th><th>State</th><th>Progress</th><th>Speed</th><th title="Distinct sources observed with complete or partial copies">Seeds / Peers</th><th>Category</th>
         {columns.map((column) => <th key={column}>{downloadColumnLabels[column]}</th>)}<th class="download-table-actions">Actions</th></tr></thead><tbody>
@@ -649,6 +788,8 @@ export function DownloadsView(props: DownloadsViewProps) {
         <span class="download-details-name">{details?.name ?? page?.data.find((job) => job.id === selectedId)?.name ?? selectedId}</span>
         {props.onSelectDownload && <button type="button" class="btn" onClick={() => selectDownload("")}>Back to downloads</button>}
       </div>
+      {details?.id === selectedId && <DownloadNameEditor key={selectedId} job={details}
+        client={props.client} run={props.run} reload={refreshName} />}
       {props.onSelectDownload && details && details.state !== "completed" &&
         <div class="download-detail-actions">
           {details.intent === "stopped" ? <button type="button" class="btn"
@@ -666,6 +807,7 @@ export function DownloadsView(props: DownloadsViewProps) {
       </div>}
       {showsDetailSection("info") && (details ? <dl class="workflow-facts">
         <div><dt>State</dt><dd><DownloadStateLabel download={details} /></dd></div>
+        {details.state === "queued" && details.waitingDetail && <DownloadWaitFacts wait={details.waitingDetail} />}
         <div><dt>Progress</dt><dd>{phoneLayout && details.progress !== null &&
           <progress class="download-detail-progress" aria-label="Download progress" value={details.progress} max={1} />}
           {formatProgress(details)}</dd></div>
@@ -682,11 +824,21 @@ export function DownloadsView(props: DownloadsViewProps) {
         </>}
         <div><dt>Delivery</dt><dd>{details.delivery.state === "delivered" ? "Delivered" : "Pending"}
           {details.delivery.displayPath && <span class="download-delivery-path">{details.delivery.displayPath}</span>}</dd></div>
+        {details.deliveryRetry?.mode === "automatic" && <div><dt>Delivery retry</dt><dd>The daemon will retry automatically.</dd></div>}
+        {details.deliveryRetry?.mode === "manual" && <div><dt>Delivery retry</dt><dd>
+          Check the destination, then retry the verified file.{" "}
+          <button class="btn" type="button" onClick={() => {
+            const retry = details.deliveryRetry;
+            if (retry?.mode === "manual") void props.run(
+              () => props.client.retryDelivery(details.id, retry.generation), "Delivery request processed"
+            );
+          }}>Retry delivery</button>
+        </dd></div>}
         {details.failure && <div><dt>Failure</dt><dd>{details.failure.message}</dd></div>}
       </dl> : detailError ? <div class="notice alert alert-danger" role="alert">{detailError}</div>
         : <p role="status">Loading download details…</p>)}
       <div class="workflow-sections">
-        {showsDetailSection("sources") && <DownloadEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources" pinFirstColumn><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Client software</th><th>Address</th><th>Client ID type</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
+        {showsDetailSection("sources") && <PagedEvidence<DownloadSource> path={`downloads/${selectedId}/sources`} label="Sources" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(sources) => <TableScroll label="Download sources" pinFirstColumn><table class="table table-vcenter card-table"><thead><tr><th>Source</th><th>Discovered via</th><th>Connection route</th><th>State</th><th>Rate</th><th>Client software</th><th>Address</th><th>Client ID type</th><th>Reported names</th><th>Actions</th></tr></thead><tbody>
           {sources.map((source) => {
             const peer = source.id;
             const path = `downloads/${selectedId}/sources/${encodeSegment(peer)}/operations`;
@@ -706,12 +858,13 @@ export function DownloadsView(props: DownloadsViewProps) {
             <td><div class="row-actions"><Action title={browseTitle} icon={<Search size={15} />} disabled={!canBrowse} onClick={browseSource} />
               <Action title="Add friend" icon={<UserPlus size={15} />} disabled={!source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/add-friend`), "Friend added")} />
               <Action title="Remove source" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${path}/remove`), "Source removed")} />
-              <Action title="Ban" icon={<Ban size={15} />} disabled={source.lowId && !source.userHash} onClick={() => void props.run(() => props.client.post(`${path}/ban`), "Source banned")} /></div></td>
+              <BanControls key={`${path}-${source.userHash}-${source.address}`} client={props.client} run={props.run} path={path}
+                userHash={source.userHash} address={source.lowId ? undefined : source.address} /></div></td>
           </tr>; })}{sources.length === 0 && <EmptyRow colSpan={10} text="No sources for this download." />}
         </tbody></table></TableScroll>}>
           {browse && <SourceBrowsePanel key={`${browse.path}:${browse.request}`} path={browse.path} peer={browse.peer} client={props.client} close={() => setBrowse(null)} />}
-        </DownloadEvidence>}
-        {showsDetailSection("parts") && <DownloadEvidence<DownloadPart> path={`downloads/${selectedId}/parts`} label="Parts" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(parts) => (
+        </PagedEvidence>}
+        {showsDetailSection("parts") && <PagedEvidence<DownloadPart> path={`downloads/${selectedId}/parts`} label="Parts" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(parts) => (
           <TableScroll label="Download parts"><table class="table table-vcenter card-table">
             <thead><tr><th>Part index</th><th>Start byte</th><th>End byte</th><th>Size</th><th>Present</th><th>State</th></tr></thead>
             <tbody>{parts.map((part) => <tr key={part.index}>
@@ -720,11 +873,12 @@ export function DownloadsView(props: DownloadsViewProps) {
             </tr>)}{parts.length === 0 && <EmptyRow colSpan={6} text="No parts for this download." />}</tbody>
           </table></TableScroll>
         )} />}
-        {showsDetailSection("comments") && <DownloadEvidence<DownloadComment> path={`downloads/${selectedId}/comments`} label="Comments" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(comments) => (
+        {showsDetailSection("comments") && <PagedEvidence<DownloadComment> path={`downloads/${selectedId}/comments`} label="Comments" inline={phoneLayout} client={props.client} refreshGeneration={props.refreshGeneration} render={(comments) => (
           <TableScroll label="Download comments"><table class="table table-vcenter card-table">
             <thead><tr><th>User</th><th>Source</th><th>File name</th><th>Rating</th><th>Comment</th></tr></thead>
             <tbody>{comments.map((entry, index) => <tr key={index}>
-              <td>{entry.userName || "—"}</td><td>{entry.source}</td><td>{entry.fileName}</td><td>{entry.rating}</td><td>{entry.comment}</td>
+              <td>{entry.userName || "—"}</td><td>{entry.source}</td><td>{entry.fileName}</td>
+              <td>{Number.isInteger(entry.rating) && entry.rating >= 1 && entry.rating <= 5 ? `${entry.rating}/5` : "Unrated"}</td><td>{entry.comment}</td>
             </tr>)}{comments.length === 0 && <EmptyRow colSpan={5} text="No comments for this download." />}</tbody>
           </table></TableScroll>
         )} />}
@@ -751,28 +905,65 @@ type SavedPeerPage = Pick<PeerBrowsePage, "total" | "offset" | "files"> & { save
 type PeerBrowseListing = Omit<PeerBrowsePage, "browseId">;
 type BrowsedFile = PeerBrowsePage["files"][number];
 
+function PeerFileName({ file }: { file: BrowsedFile }) {
+  const metadata = file.peerMetadata;
+  const details = [
+    metadata?.rating ? `Rated ${metadata.rating}/5` : "",
+    mediaSummaryText(metadata),
+  ].filter(Boolean).join(" · ");
+  return <>
+    <bdi>{file.displayName}</bdi>
+    {details && <div class="text-secondary text-wrap text-break small">
+      <strong>Reported by peer</strong> · <bdi>{details}</bdi>
+    </div>}
+  </>;
+}
+
 function SourceBrowsePanel(props: { path: string; peer: string; client: RestClient; close: () => void; snapshot?: string; canBrowse?: boolean }) {
   const [browseId, setBrowseId] = useState("");
   const [request, setRequest] = useState(props.snapshot ? 0 : 1);
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<PeerBrowseListing | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const filterHint = useId();
   const [filter, setFilter] = useState("");
   const [directory, setDirectory] = useState("");
-  const [selection, setSelection] = useState<Map<string, BrowsedFile>>(new Map());
-  const [queueStatus, setQueueStatus] = useState("");
-  const [queueing, setQueueing] = useState(false);
+  const [selection, setSelection] = useState<Map<string, BrowseSelection>>(new Map());
+  const downloads = useContext(PeerDownloadQueue);
+  const setBrowsing = downloads?.setBrowsing;
+  useLayoutEffect(() => {
+    setBrowsing?.(true);
+    return () => setBrowsing?.(false);
+  }, [setBrowsing]);
+  const [destination, setDestination] = useState("");
+  const categories = downloads?.categories ?? [];
+  const destinationMissing = missingDestination(categories, destination);
+  const [stopped, setStopped] = useState(false);
+  const [review, setReview] = useState(false);
+  const listing = useRef("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    if (!request) return;
-    let cancelled = false;
+  const switchListing = (nextRequest: number) => {
     setBrowseId("");
-    setError("");
-    setLoading(true);
+    setOffset(0);
+    setSelection(new Map());
+    listing.current = "";
+    setReview(false);
+    setRequest(nextRequest);
+  };
+
+  const beginRead = () => {
     setPage(null);
     setSavedAt(null);
+    setError("");
+    setLoading(true);
+  };
+
+  useLayoutEffect(() => {
+    if (!request) return;
+    let cancelled = false;
+    beginRead();
     void props.client.post<PeerBrowseStart>(props.path).then((value) => {
       if (!cancelled) setBrowseId(value.browseId);
     }).catch((caught) => {
@@ -784,9 +975,14 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
     return () => { cancelled = true; };
   }, [props.client, props.path, request]);
 
-  useEffect(() => {
-    if (!browseId && (!props.snapshot || request)) return;
-    let cancelled = false;
+  const visible = useContext(PageVisible);
+  useLayoutEffect(() => {
+    if (!visible || (!browseId && (!props.snapshot || request))) return;
+    // Invalidate the old rows before the new filter or page becomes actionable.
+    // Only the explicit selection survives navigation within this listing.
+    beginRead();
+    const controller = new AbortController();
+    const { signal } = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const loadPage = async () => {
       try {
@@ -794,79 +990,105 @@ function SourceBrowsePanel(props: { path: string; peer: string; client: RestClie
         if (filter) query.set("filter", filter);
         if (directory) query.set("directory", directory);
         let value: PeerBrowseListing;
+        let identity: string;
         if (browseId) {
-          value = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(browseId)}?${query}`);
+          const live = await props.client.get<PeerBrowsePage>(`${props.path}/${encodeSegment(browseId)}?${query}`, signal);
+          if (signal.aborted) return;
+          if (live.browseId !== browseId) {
+            setSelection(new Map());
+            throw new Error("The peer listing changed. Browse again.");
+          }
+          identity = JSON.stringify([props.path, "live", live.browseId]);
+          value = live;
         } else {
-          const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`);
-          if (!cancelled) setSavedAt(saved.savedAt);
+          const saved = await props.client.get<SavedPeerPage>(`${props.snapshot}?${query}`, signal);
+          if (signal.aborted) return;
+          identity = JSON.stringify([props.snapshot, "saved", saved.savedAt]);
+          setSavedAt(saved.savedAt);
           value = { ...saved, status: "complete" };
         }
-        if (cancelled) return;
+        if (listing.current !== identity) setSelection(new Map());
+        listing.current = identity;
         setPage(value);
         if (value.status === "pending") timer = setTimeout(() => void loadPage(), 1_000);
       } catch (caught) {
-        if (!cancelled) setError(errorMessage(caught));
+        if (!signal.aborted) {
+          setPage(null);
+          setError(errorMessage(caught));
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
-    setLoading(true);
-    setError("");
     void loadPage();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [props.client, props.path, props.snapshot, request, browseId, offset, filter, directory]);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [visible, props.client, props.path, props.snapshot, request, browseId, offset, filter, directory]);
 
-  const fileKey = (file: BrowsedFile) => `${file.fileHash}:${file.sizeBytes}`;
+  const fileKey = (file: BrowseSelection) => `${file.fileHash.toLowerCase()}:${file.sizeBytes}`;
   const toggle = (file: BrowsedFile) => setSelection((current) => {
     const next = new Map(current);
     if (next.has(fileKey(file))) next.delete(fileKey(file));
-    else next.set(fileKey(file), file);
+    else if (next.size < PEER_SELECTION_LIMIT) next.set(fileKey(file), {
+      fileHash: file.fileHash, displayName: file.displayName, sizeBytes: file.sizeBytes,
+    });
     return next;
   });
-  const queue = async () => {
-    setQueueing(true);
-    const results: string[] = [];
-    try {
-      for (const file of selection.values()) {
-        try {
-          await createDownloadWithChoice((redownload) => props.client.post("downloads", {
-            source: { type: "content", hash: file.fileHash, name: file.displayName, sizeBytes: file.sizeBytes },
-            intent: "started", redownload,
-          }));
-          results.push(`${file.displayName}: queued`);
-        } catch (caught) { results.push(`${file.displayName}: ${errorMessage(caught)}`); }
-      }
-      setQueueStatus(results.join("\n"));
-    } finally { setQueueing(false); }
+  const queue = () => {
+    if (destinationMissing || page?.status !== "complete") return;
+    const source = savedAt === null ? { peer: props.peer, browseId } : { peer: props.peer, savedAt };
+    if (downloads?.submit(source, { intent: stopped ? "stopped" : "started", category: destination }, [...selection.values()])) {
+      setSelection(new Map());
+    }
   };
-
+  const full = selection.size >= PEER_SELECTION_LIMIT;
   const status = page ? peerBrowseStatus[page.status] : "Requesting shared files…";
   return <section class="panel card">
     <div class="section-title"><h2>Shared files from {props.peer}</h2>
       <div class="row-actions">
-        {props.canBrowse !== false && <button type="button" class="btn" disabled={loading || page?.status === "pending"} onClick={() => { setOffset(0); setSelection(new Map()); setRequest(request + 1); }}>Browse now</button>}
+        {props.canBrowse !== false && <button type="button" class="btn" disabled={loading || page?.status === "pending"} onClick={() => switchListing(request + 1)}>Browse now</button>}
         <button type="button" class="btn" disabled={loading || offset === 0} onClick={() => setOffset(Math.max(0, offset - peerBrowsePageSize))}>Previous</button>
         <button type="button" class="btn" disabled={loading || !page || offset + page.files.length >= page.total} onClick={() => setOffset(offset + peerBrowsePageSize)}>Next</button>
         <button type="button" class="btn" onClick={props.close}>Close</button>
       </div>
     </div>
-    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => {setBrowseId(""); setOffset(0); setRequest(0);}}>View last saved list</button>}
+    {props.snapshot && request > 0 && <button type="button" class="btn" onClick={() => switchListing(0)}>View last saved list</button>}
     {savedAt !== null && <p>Saved {new Date(savedAt * 1000).toLocaleString()}</p>}
     <div class="form-row">
-      <input class="form-control" aria-label="Filter shared files" placeholder="Filter files" maxLength={64} value={filter} onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
+      <span id={filterHint} class="visually-hidden">Matches file names and folder names.</span>
+      <input class="form-control" aria-label="Filter shared files" aria-describedby={filterHint}
+        placeholder="Filter names and folders" maxLength={64} value={filter}
+        onInput={(event) => {setOffset(0); setFilter(event.currentTarget.value);}} />
       <button type="button" class="btn" disabled={!directory} onClick={() => {setOffset(0); setDirectory("");}}>All folders</button>
       {directory && <span>{directory}</span>}
-      <button type="button" class="btn" disabled={queueing || !selection.size || page?.status !== "complete"} onClick={() => void queue()}>Queue selected ({selection.size})</button>
+      <DownloadDestination label="Peer download destination" categories={categories} value={destination} onChange={setDestination} />
+      <label class="check"><input class="form-check-input" type="checkbox" checked={stopped}
+        onInput={event => setStopped(event.currentTarget.checked)} />Add stopped</label>
+      <button type="button" class="btn" disabled={!downloads?.ready || destinationMissing || !selection.size || page?.status !== "complete"} onClick={queue}>
+        Queue selected ({selection.size})
+      </button>
+      <button type="button" class="btn" disabled={!selection.size} onClick={() => setSelection(new Map())}>Clear selection</button>
     </div>
-    {queueStatus && <pre role="status">{queueStatus}</pre>}
+    <p class="text-secondary" role="status">
+      {full ? `Selection limit reached (${PEER_SELECTION_LIMIT}). Deselect a file to add another.`
+        : `Select up to ${PEER_SELECTION_LIMIT} files across pages of this list.`}
+      {!downloads?.ready && " Review peer download results before starting another batch."}
+    </p>
+    {selection.size > 0 && <button type="button" class="btn" aria-expanded={review} onClick={() => setReview(!review)}>
+      Review selected files
+    </button>}
+    {selection.size > 0 && review && <ol class="peer-download-files" aria-label="Selected peer files" tabIndex={0}>
+        {[...selection.values()].map(file => <li key={fileKey(file)}><PeerDownloadFile file={file} /></li>)}
+    </ol>}
     {error ? <div class="notice alert alert-danger" role="alert">{error}</div>
       : <p role="status">{status}{page && page.total > 0 ? ` · ${page.total} files` : ""}</p>}
-    {page && <TableScroll label="Peer shared files"><table class="table table-vcenter card-table">
+    {page && <TableScroll label="Peer shared files" pinFirstColumn><table class="table table-vcenter card-table">
       <thead><tr><th>Select</th><th>Name</th><th>Directory</th><th>Size</th><th>File hash</th></tr></thead>
       <tbody>
         {page.files.map((file, index) => <tr key={`${page.offset + index}:${file.fileHash}`}>
-          <td><input type="checkbox" aria-label={`Select ${file.displayName}`} disabled={page.status !== "complete"} checked={selection.has(fileKey(file))} onChange={() => toggle(file)} /></td>
-          <td>{file.displayName}</td><td>{file.directory ? <button type="button" class="btn" onClick={() => {setOffset(0); setDirectory(file.directory ?? "");}}>{file.directory}</button> : "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
+          <td><label class="check peer-select"><input class="form-check-input" type="checkbox" aria-label={`Select ${file.displayName}`}
+            disabled={page.status !== "complete" || (full && !selection.has(fileKey(file)))}
+            checked={selection.has(fileKey(file))} onChange={() => toggle(file)} /></label></td>
+          <td><PeerFileName file={file} /></td><td>{file.directory ? <button type="button" class="btn" onClick={() => {setOffset(0); setDirectory(file.directory ?? "");}}>{file.directory}</button> : "—"}</td><td>{formatBytes(file.sizeBytes)}</td><td>{file.fileHash}</td>
         </tr>)}
         {page.status === "complete" && page.files.length === 0 && <EmptyRow colSpan={5} text="No shared files." />}
       </tbody>
@@ -945,6 +1167,36 @@ function SearchType({ type }: { type?: string }) {
   return <span class="search-result-type"><Icon size={15} aria-hidden="true" />{type || "—"}</span>;
 }
 
+function incompleteServerResults(reason?: string | null) {
+  return reason?.split("+").map(serverResultNotice).filter(Boolean).join(" ") || null;
+}
+
+function serverResultNotice(reason: string) {
+  switch (reason) {
+    case "server-timeout": return "The connected server did not answer the search.";
+    case "server-continuation-timeout": return "Partial server results. The next page timed out.";
+    case "server-page-limit": return "Partial server results. The server offered more than six pages.";
+    case "global-udp-no-destinations": return "No other servers were eligible for the global search.";
+    case "global-udp-dispatch-failed": return "The global search could not send any UDP requests.";
+    case "global-udp-partial-dispatch": return "The global search could only send UDP requests to some eligible servers.";
+    case "global-udp-receive-interrupted": return "The global search stopped receiving UDP replies early.";
+    default: return null;
+  }
+}
+
+function emptySearchResults(search: SearchItem | undefined | null, pageTotal?: number): string {
+  if ((search?.resultCount ?? 0) > 0 || (pageTotal ?? 0) > 0) {
+    return "This page is empty. The search has results on other pages or outside this view.";
+  }
+  const observed = search?.progress?.observedCandidates;
+  const filtered = search?.progress?.locallyFilteredCandidates;
+  if (observed === 0) return "The daemon has observed no candidate results so far.";
+  if (observed != null && observed > 0 && filtered === observed) {
+    return `Local filters excluded all ${observed.toLocaleString()} candidate observations. Try relaxing a filter.`;
+  }
+  return "No results.";
+}
+
 export function SearchView(props: SearchViewProps) {
   const [query, setQuery] = useState("");
   const [parentSearchId, setParentSearchId] = useState<string | null>(null);
@@ -962,7 +1214,7 @@ export function SearchView(props: SearchViewProps) {
   const [album, setAlbum] = useState("");
   const [artist, setArtist] = useState("");
   const [category, setCategory] = useState("");
-  const categoryRemoved = category !== "" && !props.categories.includes(category);
+  const categoryRemoved = missingDestination(props.categories, category);
   const [paused, setPaused] = useState(false);
   const [observationSelection, setObservationSelection] = useState<{ session: string; claim: string } | null>(null);
   const queryInput = useRef<HTMLInputElement>(null);
@@ -1050,7 +1302,15 @@ export function SearchView(props: SearchViewProps) {
   const resultLoading = Boolean(props.selectedSearchId) && !props.resultPage && !props.readError;
   const searchQueryError = searchQueryValidationError(query);
   const searchSizeError = searchSizeValidationError(minSizeBytes, maxSizeBytes);
+  const needsCompleteSources = Number(minCompleteSources) > 0;
+  const completeSourcesError = method === "kad" && needsCompleteSources
+    ? "Kad does not report complete sources. Clear the minimum or choose another search method."
+    : null;
+  const searchError = searchQueryError ?? searchSizeError ?? completeSourcesError;
   const displayedStatus = displayedSearch?.status ?? "unknown";
+  const serverCoverage = displayedStatus === "completed"
+    ? incompleteServerResults(displayedSearch?.statusReason)
+    : null;
   const searchProgress = displayedSearch?.progress;
   const searchPhaseLabel = searchProgress?.phase
     ? searchProgress.phase.replace(/-/g, " ")
@@ -1081,9 +1341,8 @@ export function SearchView(props: SearchViewProps) {
 
   const startSearch = async () => {
     const normalizedQuery = normalizeSearchQuery(query);
-    const error = searchQueryError ?? searchSizeError;
-    if (error) {
-      throw new Error(error);
+    if (searchError) {
+      throw new Error(searchError);
     }
     const next = await props.client.post<SearchItem>("searches", {
       query: normalizedQuery,
@@ -1149,7 +1408,7 @@ export function SearchView(props: SearchViewProps) {
       </div>
       <form class="workflow-search-form" onSubmit={(event) => {
         event.preventDefault();
-        if (!searchQueryError && !searchSizeError) {
+        if (!searchError) {
           void props.run(startSearch, "Search started", { refresh: false });
         }
       }}>
@@ -1172,11 +1431,17 @@ export function SearchView(props: SearchViewProps) {
             <option value="pro">Program</option>
             <option value="emulecollection">eMule collection</option>
           </select>
-          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchQueryError || searchSizeError)}><Search size={16} />Start</button>
+          <button class="btn" type="submit" disabled={!normalizeSearchQuery(query) || Boolean(searchError)}><Search size={16} />Start</button>
         </div>
         {parentSearchId && <div class="form-row"><span>New search linked to #{parentSearchId}</span>
           <button class="btn" type="button" onClick={() => setParentSearchId(null)}>Clear link</button></div>}
         {searchQueryError && <p class="field-error">{searchQueryError}</p>}
+        {completeSourcesError && <div class="form-row">
+          <span class="field-error" role="alert">{completeSourcesError}</span>
+          <button type="button" class="btn" onClick={() => setMinCompleteSources("")}>Clear minimum</button>
+        </div>}
+        {method === "automatic" && needsCompleteSources &&
+          <p>Automatic search will use eD2K servers for the minimum complete source count.</p>}
         <fieldset class="search-filters">
           <legend>Advanced search filters</legend>
           <div class="form-row">
@@ -1184,7 +1449,7 @@ export function SearchView(props: SearchViewProps) {
             <input class="form-control" type="text" inputMode="numeric" value={minSizeBytes} placeholder="Minimum bytes" onInput={(event) => setMinSizeBytes(event.currentTarget.value)} />
             <input class="form-control" type="text" inputMode="numeric" value={maxSizeBytes} placeholder="Maximum bytes" onInput={(event) => setMaxSizeBytes(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="1000000" step="1" value={minAvailability} placeholder="Minimum sources" onInput={(event) => setMinAvailability(event.currentTarget.value)} />
-            <input class="form-control" type="number" min="0" max="1000000" step="1" value={minCompleteSources} placeholder="Minimum complete sources" onInput={(event) => setMinCompleteSources(event.currentTarget.value)} />
+            <input class="form-control" type="number" min="0" max="1000000" step="1" value={minCompleteSources} disabled={method === "kad"} placeholder="Minimum complete sources" onInput={(event) => setMinCompleteSources(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="4294967295" step="1" value={minBitrateKbps} placeholder="Minimum bitrate (kbps)" onInput={(event) => setMinBitrateKbps(event.currentTarget.value)} />
             <input class="form-control" type="number" min="0" max="4294967295" step="1" value={minLengthSeconds} placeholder="Minimum length (seconds)" onInput={(event) => setMinLengthSeconds(event.currentTarget.value)} />
             <input class="form-control" value={codec} maxlength={256} placeholder="Codec" onInput={(event) => setCodec(event.currentTarget.value)} />
@@ -1222,6 +1487,7 @@ export function SearchView(props: SearchViewProps) {
           )}
         </div>
       )}
+      {serverCoverage && <p class="subtle-row" role="status">{serverCoverage}</p>}
       {(orderedSearches.length > 0 || displayedSearch != null || props.sessionCursor) && <div class="workflow-sections">
         <details class="workflow-disclosure">
           <summary>Session actions</summary>
@@ -1319,14 +1585,7 @@ export function SearchView(props: SearchViewProps) {
             <option value="bitrateKbps:desc">Bitrate, highest first</option>
             <option value="codec:asc">Codec, A–Z</option>
           </select>
-              <select class="form-select" aria-label="Download destination" value={category} onInput={(event) => setCategory(event.currentTarget.value)}>
-                <option value="">Download uncategorized</option>
-                {categoryRemoved && <option value={category} disabled>{category} (unavailable)</option>}
-                {props.categories.map((name) => (
-                  <option key={name} value={name}>Download to {name}</option>
-                ))}
-              </select>
-              {categoryRemoved && <span role="alert">Choose a new download destination. The selected category is unavailable.</span>}
+          <DownloadDestination label="Download destination" categories={props.categories} value={category} onChange={setCategory} />
               <label class="check">
                 <input class="form-check-input" type="checkbox" checked={paused} onInput={(event) => setPaused(event.currentTarget.checked)} />
                 Queue paused
@@ -1361,7 +1620,7 @@ export function SearchView(props: SearchViewProps) {
           </thead>
           <tbody>
             {results.map((result) => {
-              const mediaSummary = searchResultMediaSummary(result.media);
+              const mediaSummary = mediaSummaryText(result.media);
               const pending = resultPending(result.id);
               const active = result.local.downloadId !== null;
               return (
@@ -1376,6 +1635,14 @@ export function SearchView(props: SearchViewProps) {
                   <ReportedNameTooltip client={props.client} session={props.selectedSearchId}
                     claim={result.id} name={result.displayName ?? result.hash} />
                   <SearchLocalLabels local={result.local} />
+                  {result.nameWarning?.reason === "conflicting-titles" && (
+                    <span class="search-result-media">
+                      Check the name. {result.nameWarning.distinctTitles} conflicting titles were reported by{" "}
+                      {result.nameWarning.reportingNetworks} networks for this file.{" "}
+                      {result.nameWarning.truncated && `Sampled ${result.nameWarning.observationsReviewed} observations. `}
+                      Review the reported names before downloading.
+                    </span>
+                  )}
                   {result.complete && <span class="search-result-complete">Complete file</span>}
                   {result.directory && <span class="search-result-directory">Folder: {result.directory}</span>}
                   {mediaSummary && <span class="search-result-media">{mediaSummary}</span>}
@@ -1411,7 +1678,7 @@ export function SearchView(props: SearchViewProps) {
               );
             })}
             {results.length === 0 && !props.readError && (
-              <EmptyRow colSpan={9} text={resultLoading ? "Loading results…" : "No results."} />
+              <EmptyRow colSpan={9} text={resultLoading ? "Loading results…" : emptySearchResults(displayedSearch, props.resultPage?.meta.total)} />
             )}
           </tbody>
         </table>
@@ -1438,20 +1705,20 @@ export function SearchView(props: SearchViewProps) {
   );
 }
 
-function searchResultMediaSummary(media?: SearchResultMedia): string {
+function mediaSummaryText(media?: Partial<SearchResultMedia>): string {
   if (!media) {
     return "";
   }
-  const title = media.title.trim();
-  const artist = media.artist.trim();
-  const album = media.album.trim();
-  const codec = media.codec.trim();
+  const title = media.title?.trim();
+  const artist = media.artist?.trim();
+  const album = media.album?.trim();
+  const codec = media.codec?.trim();
   const fields = [
     title ? `Title: ${title}` : "",
     artist ? `Artist: ${artist}` : "",
     album ? `Album: ${album}` : "",
-    media.lengthSeconds > 0 ? formatMediaDuration(media.lengthSeconds) : "",
-    media.bitrateKbps > 0 ? `${media.bitrateKbps.toLocaleString()} kbps` : "",
+    media.lengthSeconds && media.lengthSeconds > 0 ? formatMediaDuration(media.lengthSeconds) : "",
+    media.bitrateKbps && media.bitrateKbps > 0 ? `${media.bitrateKbps.toLocaleString()} kbps` : "",
     codec ? `Codec: ${codec}` : ""
   ];
   return fields.filter(Boolean).join(" · ");
@@ -1477,6 +1744,7 @@ const ROOT_WATCH_LABEL: Record<LibraryRootWatchState, string> = {
 };
 
 export function SharingView(props: {
+  onOpenRoot?: (id: string) => void;
   refreshGeneration: number;
   directories: LibraryScan | null;
   ignores: SharedFileIgnores | null;
@@ -1492,18 +1760,22 @@ export function SharingView(props: {
   const [rootPage, setRootPage] = useState<CursorPage<LibraryRoot> | null>(null);
   const [rootsLoading, setRootsLoading] = useState(false);
   const [rootsError, setRootsError] = useState("");
-  useEffect(() => {
-    let cancelled = false;
+  const readRoots = useCallback(async (signal: AbortSignal) => {
     setRootsLoading(true);
-    setRootsError("");
     const query = new URLSearchParams({ limit: "100" });
     if (rootCursor) query.set("cursor", rootCursor);
-    void props.client.getPage<LibraryRoot>(`library/roots?${query}`)
-      .then((value) => { if (!cancelled) setRootPage(value); })
-      .catch((error) => { if (!cancelled) setRootsError(errorMessage(error)); })
-      .finally(() => { if (!cancelled) setRootsLoading(false); });
-    return () => { cancelled = true; };
-  }, [props.client, props.refreshGeneration, rootCursor]);
+    try {
+      const page = await props.client.getPage<LibraryRoot>(`library/roots?${query}`, signal);
+      if (signal.aborted) return;
+      setRootPage(page);
+      setRootsError("");
+    } catch (caught) {
+      if (!signal.aborted) setRootsError(errorMessage(caught));
+    } finally {
+      if (!signal.aborted) setRootsLoading(false);
+    }
+  }, [props.client, rootCursor]);
+  useRefreshRead(readRoots, props.refreshGeneration);
   const roots = rootPage?.data ?? [];
   const customPatterns = props.ignores?.custom ?? [];
   const defaultIgnores = props.ignores?.defaults ?? [];
@@ -1536,21 +1808,22 @@ export function SharingView(props: {
 
   return (
     <section class="view-grid">
-      <Metric label="Roots on page" value={String(roots.length)} />
+      <Metric label="Roots on page" value={rootPage ? String(roots.length) : "n/a"} />
       <Metric label="Shared Files" value={String(sharedFileCount ?? "n/a")} />
       <Metric label="Shared Bytes" value="n/a" />
       <Metric label="Active Uploads" value={String(props.stats.activeUploads ?? "unknown")} />
       <Metric label="Waiting Uploads" value={String(props.stats.waitingUploads ?? "unknown")} />
-      <Metric label="Hashing" value={String(props.directories?.hashingCount ?? 0)} />
-      <Metric label="Reload" value={reload.phase ?? "idle"} />
-      <Metric label="Hashed" value={`${reload.hashedCount ?? 0}/${reload.plannedHashCount ?? 0}`} />
-      <Metric label="Read Rate" value={formatRate(reload.readRateBytesPerSec)} />
+      <Metric label="Hashing" value={String(props.directories?.hashingCount ?? reload.activeHashCount ?? "n/a")} />
+      <Metric label="Reload" value={scanStateLabel(reload)} />
+      <Metric label="Hashed" value={reload.hashedCount == null || reload.plannedHashCount == null
+        ? "n/a" : `${reload.hashedCount}/${reload.plannedHashCount}`} />
+      <Metric label="Read Rate" value={reload.readRateBytesPerSec == null ? "n/a" : formatRate(reload.readRateBytesPerSec)} />
 
       <section class="panel card wide sharing-panel">
         <div class="section-title">
           <h2>Shared Folders</h2>
           <div class="row-actions">
-            <StatusPill value={sharingRunState(reload, props.directories?.hashingCount ?? 0)} />
+            <StatusPill value={props.directories ? sharingRunState(reload, props.directories.hashingCount ?? 0) : "unavailable"} />
             <button class="btn" type="button" onClick={() => void props.run(() => props.client.post("library/scan"), "Reload queued")}>
               <RefreshCw size={15} />
               Reload
@@ -1571,9 +1844,11 @@ export function SharingView(props: {
         {pathError && <p class="field-error">{pathError}</p>}
         <div class="section-title"><h3 class="panel-subhead">Configured Roots</h3>
           <CursorControls cursor={rootCursor} nextCursor={rootPage?.meta.nextCursor ?? null} loading={rootsLoading}
-            change={(cursor) => { setRootPage(null); setRootCursor(cursor); }} />
+            change={(cursor) => { setRootsError(""); setRootPage(null); setRootCursor(cursor); }} />
         </div>
-        {rootsError && <div class="notice alert alert-danger">{rootsError}</div>}
+        {rootsError && <div class="notice alert alert-danger">
+          {rootPage ? "Shared folders are stale." : "Shared folders unavailable."} {rootsError}
+        </div>}
         <TableScroll label="Shared folders">
           <table class="table table-vcenter card-table root-table">
             <thead>
@@ -1605,10 +1880,16 @@ export function SharingView(props: {
                         void props.run(() => removeRoot(root.id), "Folder removed");
                       }
                     }} />}
+                    <div><a class="table-item-link" tabIndex={0} aria-label={`Files for ${displayPath(root.path)}`}
+                      href={pathForRoute({ tab: "library", rootId: root.id })} onClick={(event) => {
+                        if (!props.onOpenRoot || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                        event.preventDefault();
+                        props.onOpenRoot(root.id);
+                      }}>Files</a></div>
                   </td>
                 </tr>
               ))}
-              {roots.length === 0 && <EmptyRow colSpan={5} text="No shared folders." />}
+              {rootPage && roots.length === 0 && <EmptyRow colSpan={5} text="No shared folders." />}
             </tbody>
           </table>
         </TableScroll>
@@ -1617,7 +1898,7 @@ export function SharingView(props: {
       <section class="panel card wide sharing-panel">
         <div class="section-title">
           <h2>Share Ignores</h2>
-          <StatusPill value={`${customPatterns.length} custom`} />
+          <StatusPill value={props.ignores ? `${customPatterns.length} custom` : "unavailable"} />
         </div>
         <p class="hint">File name glob patterns apply across all shared trees. Matching files are removed from scans, live monitoring, and publication.</p>
         <form class="form-row" onSubmit={(event) => {
@@ -1640,7 +1921,7 @@ export function SharingView(props: {
                   <td><Action title="Remove pattern" icon={<Trash2 size={15} />} onClick={() => void props.run(() => removeIgnorePattern(item.pattern), "Ignore pattern removed")} /></td>
                 </tr>
               ))}
-              {customPatterns.length === 0 && <EmptyRow colSpan={2} text="No custom ignore patterns." />}
+              {props.ignores && customPatterns.length === 0 && <EmptyRow colSpan={2} text="No custom ignore patterns." />}
             </tbody>
           </table>
         </TableScroll>
@@ -1664,10 +1945,18 @@ export function SharingView(props: {
 
       <LibraryTags client={props.client} />
 
+      {props.directories?.reloadProgress && <SharingProgress reload={props.directories.reloadProgress} />}
+    </section>
+  );
+}
+
+function SharingProgress({ reload }: { reload: NonNullable<LibraryScan["reloadProgress"]> }) {
+  return (
+    <>
       <section class="panel card wide progress-panel">
         <div class="section-title">
           <h2>Reload Progress</h2>
-          <StatusPill value={reload.running ? (reload.phase ?? "running") : "idle"} />
+          <StatusPill value={scanStateLabel(reload)} />
         </div>
         <ProgressLine
           label="Total hashing reads"
@@ -1722,8 +2011,17 @@ export function SharingView(props: {
         <h2>Up Next</h2>
         <QueuedHashTable files={reload.upcoming ?? []} />
       </section>
-    </section>
+    </>
   );
+}
+
+function scanStateLabel(reload: NonNullable<LibraryScan["reloadProgress"]>): string {
+  const label = scanPhaseLabel(reload);
+  if (label) return label;
+  if (reload.pending && !reload.running) return "queued";
+  if (reload.phase) return reload.phase;
+  if (reload.running == null) return "unavailable";
+  return reload.running ? "active" : "idle";
 }
 
 function scanPhaseLabel(reload: NonNullable<LibraryScan["reloadProgress"]>): string | undefined {
@@ -1865,6 +2163,103 @@ function QueuedHashTable(props: { files: NonNullable<LibraryScan["reloadProgress
   );
 }
 
+type BanProps = { client: RestClient; run: RunFunction };
+
+type BanTarget = BanProps & {
+  path: string;
+  userHash?: string | null;
+  address?: string;
+};
+
+function BanControls(props: BanTarget) {
+  const [open, setOpen] = useState(false);
+  // The two marker bytes alone are not a usable eD2K identity.
+  const raw = props.userHash ?? "";
+  const userHash = /^[0-9a-f]{32}$/i.test(raw)
+    && /[^0]/.test(raw.slice(0, 10) + raw.slice(12, 28) + raw.slice(30)) ? raw : undefined;
+  const address = props.address && props.address !== "0.0.0.0" && !props.address.includes(":")
+    ? props.address : undefined;
+  return <>
+    <button type="button" class="btn btn-icon btn-outline-secondary icon-button"
+      aria-haspopup="dialog" aria-label="Manage bans" title="Manage bans"
+      disabled={!userHash && !address} onClick={() => setOpen(true)}>
+      <Ban size={15} aria-hidden="true" />
+    </button>
+    {open && <BanDialog {...props} userHash={userHash} address={address} dismiss={() => setOpen(false)} />}
+  </>;
+}
+
+function BanDialog(props: BanTarget & { dismiss: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  const apply = (scope: ClientBan["scope"], ban: boolean) => {
+    const label = scope === "peer" ? "Peer" : "IPv4";
+    props.dismiss();
+    void props.run(
+      () => props.client.post(`${props.path}/${ban ? "ban" : "unban"}`, { scope }),
+      `${label} ban ${ban ? "applied" : "removed"}`
+    );
+  };
+  return <dialog ref={ref} class="ban-dialog" aria-label="Manage bans" onClose={props.dismiss}>
+    <h3>Manage bans</h3>
+    <p>Bans last four hours. Removing one leaves any other ban in effect.</p>
+    <section>
+      <h4>Peer identity</h4>
+      <code>{props.userHash ?? "No usable identity"}</code>
+      <div class="row-actions">
+        <button type="button" class="btn btn-danger" disabled={!props.userHash} onClick={() => apply("peer", true)}>Ban peer</button>
+        <button type="button" class="btn" disabled={!props.userHash} onClick={() => apply("peer", false)}>Unban peer</button>
+      </div>
+    </section>
+    <section>
+      <h4>IPv4 address</h4>
+      <code>{props.address ?? "No direct address"}</code>
+      {props.address && <p>Affects every peer on this address.</p>}
+      <div class="row-actions">
+        <button type="button" class="btn btn-danger" disabled={!props.address} onClick={() => apply("ipv4", true)}>Ban IPv4</button>
+        <button type="button" class="btn" disabled={!props.address} onClick={() => apply("ipv4", false)}>Unban IPv4</button>
+      </div>
+    </section>
+    <button type="button" class="btn" onClick={props.dismiss}>Close</button>
+  </dialog>;
+}
+
+const banOrigin = {
+  automatic: "Automatic", upload: "Upload", uploadQueue: "Upload queue", downloadSource: "Download source"
+} satisfies Record<ClientBan["origin"], string>;
+
+function ClientBans(props: BanProps & { refreshGeneration: number }) {
+  const revoke = (entry: ClientBan) => {
+    const label = entry.scope === "peer" ? "peer" : "IPv4";
+    if (window.confirm(`Revoke the ${label} ban for ${entry.target}? Other bans stay in effect.`)) {
+      void props.run(() => props.client.post(`bans/${encodeSegment(entry.id)}/operations/revoke`), "Ban revoked");
+    }
+  };
+  return <PagedEvidence<ClientBan> path="bans" label="Active bans" client={props.client}
+    refreshGeneration={props.refreshGeneration} render={(entries) =>
+      <TableScroll label="Active bans">
+        <table class="table table-vcenter card-table" aria-label="Active bans">
+          <thead><tr><th>Scope</th><th>Target</th><th>Origin</th><th>Time left</th><th>Actions</th></tr></thead>
+          <tbody>
+            {entries.map((entry) => <tr key={entry.id}>
+              <td>{entry.scope === "peer" ? "Peer" : "IPv4"}</td>
+              <td><code>{entry.target}</code></td>
+              <td>{banOrigin[entry.origin]}</td>
+              <td>{formatDurationMs(entry.expiresInSeconds * 1000)}</td>
+              <td><button type="button" class="btn btn-sm" onClick={() => revoke(entry)}>
+                <Shield size={15} aria-hidden="true" />Revoke
+              </button></td>
+            </tr>)}
+            {!entries.length && <EmptyRow colSpan={5} text="No active bans on this page." />}
+          </tbody>
+        </table>
+      </TableScroll>} />;
+}
+
 type UploadLane = "active" | "queue";
 
 type UploadRow = {
@@ -1878,6 +2273,11 @@ function useUploadPage(client: RestClient, refreshGeneration: number, resource: 
   const [page, setPage] = useState<CursorPage<Upload> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const change = (value: string | null) => {
+    setPage(null);
+    setError("");
+    setCursor(value);
+  };
   const read = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
     const query = new URLSearchParams({ limit: "100" });
@@ -1892,8 +2292,7 @@ function useUploadPage(client: RestClient, refreshGeneration: number, resource: 
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof RestError && error.code === CURSOR_EXPIRED && cursor) {
-        setPage(null);
-        setCursor(null);
+        change(null);
       } else {
         setError(errorMessage(error));
       }
@@ -1902,7 +2301,7 @@ function useUploadPage(client: RestClient, refreshGeneration: number, resource: 
     }
   }, [client, countTotal, cursor, resource]);
   useRefreshRead(read, refreshGeneration);
-  return { cursor, page, loading, error, change: (value: string | null) => { setPage(null); setCursor(value); } };
+  return { cursor, page, loading, error, change };
 }
 
 export function UploadsView(props: { refreshGeneration: number; client: RestClient; run: RunFunction }) {
@@ -1929,23 +2328,12 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
   }, [filter, rows, sort]);
   const activeRows = visibleRows.filter((row) => row.lane === "active");
   const queueRows = visibleRows.filter((row) => row.lane === "queue");
-  const selected = rows.find((row) => row.key === selectedKey) ?? visibleRows[0];
-  const [detail, setDetail] = useState<{ key: string; item: Upload } | null>(null);
-  const [detailError, setDetailError] = useState("");
-  useEffect(() => {
-    let current = true;
-    setDetailError("");
-    const clientId = selected?.item.id;
-    if (!selected || !clientId) return;
-    const key = selected.key;
-    const path = selected.lane === "active" ? "uploads" : "upload-queue";
-    void props.client.get<Upload>(`${path}/${encodeSegment(clientId)}`).then((item) => {
-      if (current) setDetail({ key, item });
-    }).catch((error) => {
-      if (current) setDetailError(errorMessage(error));
-    });
-    return () => { current = false; };
-  }, [selected?.key, props.client, props.refreshGeneration]);
+  const selected = visibleRows.find((row) => row.key === selectedKey) ?? visibleRows[0];
+  // WHY: a missing lane makes combined counts incomplete, even if the other page is empty.
+  const complete = active.page !== null && queue.page !== null;
+  const metric = (value: number | string | undefined, error: string) =>
+    value == null ? "unknown" : error ? `${value} (stale)` : String(value);
+  const pageMetric = (value: number | string) => metric(complete ? value : undefined, active.error || queue.error);
   const lowIdCount = rows.filter((row) => row.item.lowId).length;
   const friendSlotCount = rows.filter((row) => row.item.friendSlot).length;
   const topFile = topRequestedFile(rows);
@@ -1953,17 +2341,17 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
   return (
     <section class="view-stack">
       <section class="view-grid">
-        <Metric label="Active Slots" value={active.page?.meta.total == null ? "unknown" : String(active.page.meta.total)} />
-        <Metric label="Waiting" value={queue.page?.meta.total == null ? "unknown" : String(queue.page.meta.total)} />
-        <Metric label="Friend Slots (page)" value={String(friendSlotCount)} />
-        <Metric label="LowID Peers (page)" value={String(lowIdCount)} />
-        <Metric label="Top File (page)" value={topFile.name} />
-        <Metric label="Top Requests (page)" value={String(topFile.count)} />
+        <Metric label="Active Slots" value={metric(active.page?.meta.total, active.error)} />
+        <Metric label="Waiting" value={metric(queue.page?.meta.total, queue.error)} />
+        <Metric label="Friend Slots (page)" value={pageMetric(friendSlotCount)} />
+        <Metric label="LowID Peers (page)" value={pageMetric(lowIdCount)} />
+        <Metric label="Top File (page)" value={pageMetric(topFile.name)} />
+        <Metric label="Top Requests (page)" value={pageMetric(topFile.count)} />
       </section>
       <section class="panel card">
         <div class="section-title">
           <h2>Upload Queue Inspector</h2>
-          <span>{visibleRows.length} clients</span>
+          {complete && <span>{pageMetric(`${visibleRows.length} clients`)}</span>}
         </div>
         <div class="form-row">
           <input class="form-control" value={filter} placeholder="Filter visible clients, files, hashes, software or state" onInput={(event) => setFilter(event.currentTarget.value)} />
@@ -1975,45 +2363,43 @@ export function UploadsView(props: { refreshGeneration: number; client: RestClie
             <option value="file">File</option>
           </select>
         </div>
+        <ClientBans {...props} />
       </section>
-      <UploadTable title="Active Uploads" rows={activeRows} basePath="uploads" client={props.client} run={props.run} selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
-      {active.error && <p class="notice alert alert-danger">Active uploads: {active.error}</p>}
-      <div aria-label="Active upload pages">
-        <CursorControls cursor={active.cursor} nextCursor={active.page?.meta.nextCursor ?? null}
-          loading={active.loading} change={active.change} />
-      </div>
-      <p class="hint">{active.loading ? "Loading active uploads…" : `${uploads.length} active clients on this page`}</p>
-      <UploadTable title="Upload Queue" rows={queueRows} basePath="upload-queue" client={props.client} run={props.run} selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
-      {queue.error && <p class="notice alert alert-danger">Upload queue: {queue.error}</p>}
-      <div aria-label="Waiting upload pages">
-        <CursorControls cursor={queue.cursor} nextCursor={queue.page?.meta.nextCursor ?? null}
-          loading={queue.loading} change={queue.change} />
-      </div>
-      <p class="hint">{queue.loading ? "Loading queue…" : `${uploadQueue.length} waiting clients on this page`}</p>
-      {detailError && <p class="notice alert alert-danger">Upload details: {detailError}</p>}
-      <UploadPeerInspector row={selected && detail?.key === selected.key
-        ? { ...selected, item: { ...selected.item, scoreBreakdown: detail.item.scoreBreakdown } } : selected} />
+      <UploadTable state={active} rows={activeRows} basePath="uploads" client={props.client} run={props.run}
+        selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
+      <UploadTable state={queue} rows={queueRows} basePath="upload-queue" client={props.client} run={props.run}
+        selectedKey={selected?.key ?? ""} onSelect={setSelectedKey} />
+      {selected
+        ? <UploadPeerInspector key={selected.key} row={selected} client={props.client} refreshGeneration={props.refreshGeneration} />
+        : <section class="panel card"><p class="empty">No upload peer selected.</p></section>}
     </section>
   );
 }
 
 function UploadTable(props: {
-  title: string;
+  state: ReturnType<typeof useUploadPage>;
   rows: UploadRow[];
-  basePath: string;
+  basePath: "uploads" | "upload-queue";
   client: RestClient;
   run: RunFunction;
   selectedKey: string;
   onSelect: (key: string) => void;
 }) {
-  return (
+  const { page, cursor, loading, error, change } = props.state;
+  const active = props.basePath === "uploads";
+  const title = active ? "Active Uploads" : "Upload Queue";
+  const failure = active
+    ? (page ? "Active uploads are stale." : "Active uploads unavailable.")
+    : (page ? "Upload queue is stale." : "Upload queue unavailable.");
+  return <>
     <section class="panel card">
       <div class="section-title">
-        <h2>{props.title}</h2>
-        <span>{props.rows.length} clients</span>
+        <h2>{title}</h2>
+        {page && <span>{props.rows.length} clients</span>}
       </div>
-      <TableScroll label={props.title} pinFirstColumn>
-        <table class="table table-vcenter card-table" aria-label={props.title}>
+      {error && <p class="notice alert alert-danger" role="status">{failure} {error}</p>}
+      <TableScroll label={title} pinFirstColumn>
+        <table class="table table-vcenter card-table" aria-label={title}>
           <thead>
             <tr>
               <th>Client</th>
@@ -2055,39 +2441,61 @@ function UploadTable(props: {
                       <Action title="Release slot" icon={<Play size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/release-slot`), "Upload slot released")} />
                       <Action title="Add friend" icon={<UserPlus size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/add-friend`), "Friend added")} />
                       <Action title="Remove friend" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/remove-friend`), "Friend removed")} />
-                      <Action title="Ban" icon={<Ban size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/ban`), "Client banned")} />
-                      <Action title="Unban" icon={<Shield size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/unban`), "Client unbanned")} />
+                      <BanControls key={`${encoded}-${upload.userHash}-${upload.address}`} client={props.client} run={props.run}
+                        path={`${props.basePath}/${encoded}/operations`} userHash={upload.userHash} address={upload.address} />
                       <Action title="Remove" icon={<Trash2 size={15} />} onClick={() => void props.run(() => props.client.post(`${props.basePath}/${encoded}/operations/remove`), "Upload client removed")} />
                     </div>
                   </td>
                 </tr>
               );
             })}
-            {props.rows.length === 0 && <EmptyRow colSpan={11} text="No clients." />}
+            {page && props.rows.length === 0 && <EmptyRow colSpan={11} text="No clients." />}
           </tbody>
         </table>
       </TableScroll>
     </section>
-  );
+    <div aria-label={active ? "Active upload pages" : "Waiting upload pages"}>
+      <CursorControls cursor={cursor} nextCursor={page?.meta.nextCursor ?? null} loading={loading} change={change} />
+    </div>
+    {page
+      ? <p class="hint">{page.data.length} {active ? "active" : "waiting"} clients on this page</p>
+      : !error && <p class="hint">{active ? "Loading active uploads…" : "Loading queue…"}</p>}
+  </>;
 }
 
-function UploadPeerInspector(props: { row?: UploadRow }) {
-  const upload = props.row?.item;
-  if (!props.row || !upload) {
-    return <section class="panel card"><p class="empty">No upload peer selected.</p></section>;
-  }
+function UploadPeerInspector(props: { row: UploadRow; client: RestClient; refreshGeneration: number }) {
+  const upload = props.row.item;
+  const resource = props.row.lane === "active" ? "uploads" : "upload-queue";
+  const [detail, setDetail] = useState<Upload | null>(null);
+  const [error, setError] = useState("");
+  // WHY: page refreshes replace row objects. Keep a slow read alive for the same lane and peer.
+  const read = useCallback(async (signal: AbortSignal) => {
+    try {
+      const result = await props.client.get<Upload>(`${resource}/${encodeSegment(upload.id)}`, signal);
+      if (signal.aborted) return;
+      setDetail(result);
+      setError("");
+    } catch (caught) {
+      if (!signal.aborted) setError(errorMessage(caught));
+    }
+  }, [props.client, resource, upload.id]);
+  useRefreshRead(upload.id ? read : null, props.refreshGeneration);
+  const score = detail ? detail.scoreBreakdown : upload.scoreBreakdown;
   return (
     <section class="panel card">
       <div class="section-title">
         <h2>Peer Slot Inspector</h2>
         <span>{uploadEndpoint(upload)}</span>
       </div>
+      {error && <p class="notice alert alert-danger" role="status">
+        {detail ? "Upload details are stale." : "Upload details unavailable."} {error}
+      </p>}
       <div class="upload-inspector">
         <div class="kv compact">
           <span>Lane</span><strong>{props.row.lane === "active" ? "active upload" : "waiting queue"}</strong>
           <span>State</span><strong>{uploadState(upload)}</strong>
           <span>Queue rank</span><strong>{upload.queueRank ?? ""}</strong>
-          <span>Score</span><strong>{upload.scoreBreakdown?.score ?? ""}</strong>
+          <span>Score</span><strong>{score?.score ?? ""}</strong>
           <span>Wait time</span><strong>{formatDurationMs(upload.waitTimeSeconds * 1000)}</strong>
           <span>Speed</span><strong>{formatRate(upload.uploadRateBytesPerSec)}</strong>
           <span>Uploaded</span><strong>{formatBytes(upload.sessionUploadedBytes)}</strong>
@@ -2106,7 +2514,8 @@ function UploadPeerInspector(props: { row?: UploadRow }) {
           <span>File size</span><strong>{formatBytes(upload.requestedFileSizeBytes)}</strong>
           <span>Requested parts</span><strong>{uploadParts(upload)}</strong>
         </div>
-        <ScoreBreakdown value={upload.scoreBreakdown} />
+        {detail || score ? <ScoreBreakdown value={score} />
+          : !error && upload.id && <p class="hint">Loading upload details…</p>}
       </div>
     </section>
   );
@@ -2245,6 +2654,7 @@ export function NetworkHealthView(props: {
   const uploads = activeUploads.page?.data;
   const uploadQueue = waitingUploads.page?.data;
   const [nodes, setNodes] = useState<KadNode[]>([]);
+  const [nodeCount, setNodeCount] = useState<number>();
   const [sources, setSources] = useState<NetworkDownloadSource[]>([]);
   const [filter, setFilter] = useState("");
   const [selectedKey, setSelectedKey] = useState("");
@@ -2297,7 +2707,8 @@ export function NetworkHealthView(props: {
           )
         ]);
         if (!cancelled) {
-          setNodes(nodePage.items ?? []);
+          setNodes(nodePage.items);
+          setNodeCount(nodePage.total);
           setSources(sourcePages.flat());
         }
       } catch (caught) {
@@ -2333,7 +2744,7 @@ export function NetworkHealthView(props: {
       row.bindPolicy
     ].some((value) => value.toLowerCase().includes(needle)));
   }, [filter, rows]);
-  const selected = rows.find((row) => row.key === selectedKey) ?? filteredRows[0];
+  const selected = filteredRows.find((row) => row.key === selectedKey) ?? filteredRows[0];
   const dnsBlocked = rows.filter((row) => row.dnsStatus === "blockedByBindPolicy").length;
   const dnsFailed = rows.filter((row) => row.dnsStatus === "failed").length;
   const unresolved = rows.filter((row) => !row.host && row.dnsStatus && !["resolved", "not-requested"].includes(row.dnsStatus)).length;
@@ -2341,7 +2752,7 @@ export function NetworkHealthView(props: {
   return (
     <section class="view-stack">
       <section class="view-grid">
-        <Metric label="Kad Nodes" value={String(nodes.length)} />
+        <Metric label="Kad Nodes" value={String(nodeCount ?? props.kad.contactCount ?? "n/a")} />
         <Metric label="Servers" value={`${props.serverStatus?.connected ? 1 : 0}/${props.serverStatus?.serverCount ?? "unknown"}`} />
         <Metric label="Peer Endpoints (page)" value={String(sources.length + (uploads?.length ?? 0) + (uploadQueue?.length ?? 0))} />
         <Metric label="DNS Pending" value={String(unresolved)} />
@@ -2352,7 +2763,7 @@ export function NetworkHealthView(props: {
       <section class="panel card">
         <div class="section-title">
           <h2>Kad Graph</h2>
-          <span>{props.kad.connected ? "connected" : props.kad.running ? "running" : "stopped"}</span>
+          <span>{kadConnectionLabel(props.kad)}</span>
         </div>
         <KadGraph nodes={nodes} selectedNodeId={selected?.kind === "Kad" ? selected.key.replace(/^kad:/, "") : ""} onSelect={(nodeId) => setSelectedKey(`kad:${nodeId}`)} />
       </section>
@@ -2421,6 +2832,45 @@ export function NetworkHealthView(props: {
         )}
       </section>
     </section>
+  );
+}
+
+function DiscoveryFileImport(props: { name: "server.met" | "nodes.dat"; client: RestClient; run: RunFunction }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [sending, setSending] = useState(false);
+  const help = useId();
+  const invalid = file !== null && (file.size === 0 || file.size > 8192);
+  return (
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      if (!file || sending || invalid) return;
+      const form = event.currentTarget;
+      setSending(true);
+      void props.run(async () => {
+        const result = await props.client.importDiscovery(props.name, file);
+        form.reset();
+        setFile(null);
+        return result;
+      }, (result) => {
+        const counts = `${props.name} read ${result.recordsRead} records and accepted ${result.recordsAccepted}.`;
+        if (!result.recordsRead) return { text: counts + " Empty list confirmed. Existing records are unchanged.", tone: "info" };
+        if (!result.recordsAccepted) return { text: counts + " Choose another list with eligible addresses.", tone: "warning" };
+        return { text: counts + (result.bootstrapOnly ? " Kad will use these hints until restart." : "") };
+      }).finally(() => setSending(false));
+    }}>
+      <div class="form-row">
+        <label>Local {props.name}
+          <input class="form-control" type="file" aria-describedby={help} aria-invalid={invalid}
+            disabled={sending} onChange={(event) => setFile(event.currentTarget.files?.[0] ?? null)} />
+        </label>
+        <button class="btn" type="submit" disabled={!file || sending || invalid}>
+          {sending ? "Importing…" : "Import local file"}
+        </button>
+      </div>
+      <small id={help} class={invalid ? "field-error" : ""}>
+        {invalid ? "Choose a file between 1 and 8192 bytes." : "Up to 8 KiB. Importing a local file leaves network settings unchanged."}
+      </small>
+    </form>
   );
 }
 
@@ -2521,8 +2971,8 @@ export function ServersView(props: { status: Status; client: RestClient; run: Ru
       </div>
       <div class="notice alert alert-info" role="status">
         Server network: {connectionLabel}.
-        {connected && ed2kIdState === "low" && " Connected, but inbound TCP is not reachable; downloads and searches still work, while callbacks may be slower. Enable UPnP in Settings or forward the shown TCP/UDP ports to try for HighID."}
-        {connected && ed2kIdState === "high" && " Inbound TCP reachability is confirmed."}
+        {connected && ed2kIdState === "low" && " Downloads and searches can continue. Check the advertised TCP port in Settings → Network status and allow inbound TCP on that port through your router or VPN."}
+        {connected && ed2kIdState === "high" && " The server assigned HighID at login. Check Kad TCP and UDP separately in Settings → Network status."}
         {connected && ed2kIdState === "unknown" && " The server has not supplied a usable eD2K ID state."}
         {!connected && servers.length === 0 && " Import server.met or add a server before connecting."}
       </div>
@@ -2549,6 +2999,7 @@ export function ServersView(props: { status: Status; client: RestClient; run: Ru
         <button class="btn" type="submit" disabled={!importUrl.trim() || Boolean(serverImportUrlError)}><Download size={16} />Import</button>
       </form>
       {serverImportUrlError && <p class="field-error">{serverImportUrlError}</p>}
+      <DiscoveryFileImport name="server.met" client={props.client} run={props.run} />
       <div class="form-row">
         <input class="form-control" value={filter} placeholder="Filter endpoint, host, IP, name" onInput={(event) => setFilter(event.currentTarget.value)} />
       </div>
@@ -2642,14 +3093,21 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
   const bootstrapPortError = endpointPortError(bootstrapPort, "Bootstrap port");
   const kadImportUrlError = urlImportError(importUrl, "nodes.dat URL");
 
-  const loadNodes = async () => {
-    const page = await props.client.get<Page<KadNode>>("kad/nodes?limit=100");
-    setNodes(page.items ?? []);
-  };
-
+  const [refresh, setRefresh] = useState(0);
+  const [nodeError, setNodeError] = useState("");
   useEffect(() => {
-    void loadNodes();
-  }, [props.kad.contactCount, props.kad.connected]);
+    const controller = new AbortController();
+    void props.client.get<Page<KadNode>>("kad/nodes?limit=100", controller.signal)
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setNodes(page.items);
+        setNodeError("");
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setNodeError(errorMessage(error));
+      });
+    return () => controller.abort();
+  }, [props.client, props.kad.contactCount, props.kad.connected, refresh]);
 
   const filteredNodes = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -2665,57 +3123,59 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
       node.tcpPort
     ].some((value) => String(value ?? "").toLowerCase().includes(needle)));
   }, [filter, nodes]);
-  const selected = useMemo(() => {
-    if (!nodes.length) {
-      return undefined;
-    }
-    return nodes.find((node) => node.nodeId === selectedNodeId) ?? nodes[0];
-  }, [nodes, selectedNodeId]);
+  const selected = filteredNodes.find((node) => node.nodeId === selectedNodeId) ?? filteredNodes[0];
 
   return (
     <section class="panel card">
       <div class="section-title">
         <h2>Kad</h2>
         <div class="row-actions">
-          <button class="btn" type="button" onClick={() => void loadNodes()}><RefreshCw size={15} />Refresh</button>
-          <button class="btn" type="button" disabled={Boolean(props.kad.running)} onClick={() => void props.run(() => props.client.post("kad/operations/start"), "Kad started")}><Play size={15} />Start</button>
+          <button class="btn" type="button" onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={15} />Refresh</button>
+          <button class="btn" type="button" disabled={Boolean(props.kad.running || props.kad.operationQueued)}
+            onClick={() => void props.run(() => props.client.post<KadStatus>("kad/operations/start"), (result) => {
+              if (result.blockedByVpnGuard) return { text: "Kad is waiting for VPN Guard.", tone: "warning" };
+              if (result.operationQueued) return { text: "Kad start queued.", tone: "info" };
+              if (!result.running) return { text: "Kad is still stopped. Check network settings.", tone: "warning" };
+              return { text: result.alreadyRunning ? "Kad is already running." : "Kad started." };
+            })}><Play size={15} />Start</button>
           <button class="btn" type="button" disabled={!props.kad.running} onClick={() => void props.run(() => props.client.post("kad/operations/stop"), "Kad stopped; the server connection remains available")}><Pause size={15} />Stop</button>
           <button class="btn" type="button" disabled={!props.kad.running} onClick={() => void props.run(() => props.client.post("kad/operations/recheck-firewall"), "Kad firewall recheck started")}><Shield size={15} />Recheck</button>
         </div>
       </div>
       <div class="notice alert alert-info" role="status">
-        Kad network: {props.kad.connected ? "Connected" : props.kad.running ? props.kad.bootstrapping ? "Bootstrapping" : "Starting" : "Stopped"}.
-        {!props.kad.running && " You can import nodes.dat now; validated contacts are saved in your profile database for the next Start."}
+        Kad network: {kadConnectionLabel(props.kad)}.
+        {!props.kad.running && " You can import nodes.dat before starting Kad. Bootstrap-only hints last until the daemon restarts."}
       </div>
       <div class="kv compact">
         <span>Running</span>
         <strong>{props.kad.running ? "yes" : "no"}</strong>
         <span>Connected</span>
         <strong>{props.kad.connected ? "yes" : "no"}</strong>
-        <span>Firewall</span>
-        <strong>{firewallLabel(props.kad.firewalled)}</strong>
+        <span>UDP firewall</span>
+        <strong>{props.kad.firewallState ?? "unknown"}</strong>
         <span>Bootstrapping</span>
         <strong>{yesNo(props.kad.bootstrapping)}</strong>
         <span>Contacts</span>
-        <strong>{props.kad.contactCount ?? props.kad.nodes ?? 0}</strong>
+        <strong>{props.kad.contactCount ?? props.kad.nodes ?? "n/a"}</strong>
         <span>Users/files</span>
-        <strong>{props.kad.users ?? 0} / {props.kad.files ?? 0}</strong>
+        <strong>{props.kad.users ?? "n/a"} / {props.kad.files ?? "n/a"}</strong>
         <span>Keywords</span>
-        <strong>{props.kad.indexedKeywordCount ?? 0}</strong>
+        <strong>{props.kad.indexedKeywords ?? "n/a"}</strong>
         <span>Sources</span>
-        <strong>{props.kad.indexedSourceCount ?? 0}</strong>
+        <strong>{props.kad.indexedSources ?? "n/a"}</strong>
       </div>
       <form class="form-row" onSubmit={(event) => {
         event.preventDefault();
         const url = parseUrlImportText(importUrl);
         if (url) {
-          void props.run(() => props.client.post("kad/operations/import-nodes-url", { url }), "Kad contacts saved in your profile database");
+          void props.run(() => props.client.post("kad/operations/import-nodes-url", { url }), "Kad list imported. Bootstrap-only hints last until the daemon restarts.");
         }
       }}>
         <input class="form-control" value={importUrl} placeholder="nodes.dat URL" aria-invalid={kadImportUrlError ? "true" : "false"} onInput={(event) => setImportUrl(event.currentTarget.value)} />
         <button class="btn" type="submit" disabled={!importUrl.trim() || Boolean(kadImportUrlError)}><Download size={16} />Import</button>
       </form>
       {kadImportUrlError && <p class="field-error">{kadImportUrlError}</p>}
+      <DiscoveryFileImport name="nodes.dat" client={props.client} run={props.run} />
       <form class="form-row" onSubmit={(event) => {
         event.preventDefault();
         const parsedPort = parseEndpointPort(bootstrapPort);
@@ -2732,6 +3192,9 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
       <div class="form-row">
         <input class="form-control" value={filter} placeholder="Filter Kad node, IP, host, state" onInput={(event) => setFilter(event.currentTarget.value)} />
       </div>
+      {nodeError && <div class="notice alert alert-warning" role="alert">
+        Could not refresh Kad nodes. {nodes.length > 0 && "Showing the last list. "}{nodeError}
+      </div>}
       <TableScroll label="Kad nodes" pinFirstColumn>
         <table class="table table-vcenter card-table">
           <thead>
@@ -2759,7 +3222,7 @@ export function KadView(props: { kad: KadStatus; client: RestClient; run: RunFun
                 <td>{shortTime(node.lastSeen)}</td>
               </tr>
             ))}
-            {filteredNodes.length === 0 && <EmptyRow colSpan={8} text="No Kad nodes." />}
+            {filteredNodes.length === 0 && <EmptyRow colSpan={8} text={nodes.length ? "No matching Kad nodes." : nodeError ? "Kad nodes unavailable." : "No Kad nodes."} />}
           </tbody>
         </table>
       </TableScroll>
@@ -3087,7 +3550,9 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
   const cursor = cursors[cursors.length - 1];
   const [page, setPage] = useState<CursorPage<KnownPeer> | null>(null);
   const [error, setError] = useState("");
+  const visible = useContext(PageVisible);
   useEffect(() => {
+    if (!visible) return;
     const controller = new AbortController();
     const signal = controller.signal;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3109,7 +3574,7 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
     };
     void read();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [props.client, props.hash, cursor]);
+  }, [visible, props.client, props.hash, cursor]);
   const navigate = (history: (string | null)[]) => {
     setPage(null);
     setError("");
@@ -3142,8 +3607,21 @@ function WelcomePeers(props: { client: RestClient; hash?: string; onBrowse: (pee
   </section>;
 }
 
-export function FriendsView(props: { friends: Friend[]; client: RestClient; run: RunFunction }) {
+export function FriendsView(props: { refreshGeneration: number; client: RestClient; run: RunFunction }) {
   const [view, setView] = useState<"known" | "friends">("known");
+  const [friends, setFriends] = useState<Friend[]>([]);
+  const [friendsError, setFriendsError] = useState("");
+  const readFriends = useCallback(async (signal: AbortSignal) => {
+    try {
+      const page = await props.client.get<Page<Friend>>("friends", signal);
+      if (signal.aborted) return;
+      setFriends(page.items ?? []);
+      setFriendsError("");
+    } catch (caught) {
+      if (!signal.aborted) setFriendsError(errorMessage(caught));
+    }
+  }, [props.client]);
+  useRefreshRead(view === "friends" ? readFriends : null, props.refreshGeneration);
   const [friendHash, setFriendHash] = useState("");
   const [browsePeer, setBrowsePeer] = useState<KnownPeer | null>(null);
   const [userHash, setUserHash] = useState("");
@@ -3171,7 +3649,7 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
       <button type="button" class="btn" aria-pressed={view === "known"} onClick={() => setView("known")}>Known Clients</button>
       <button type="button" class="btn" aria-pressed={view === "friends"} onClick={() => setView("friends")}>Friends</button>
     </nav>
-    {browsePeer && <SourceBrowsePanel key={browsePeer.id} client={props.client}
+    {browsePeer && <SourceBrowsePanel key={`${browsePeer.id}:${browsePeer.lastSuccessfulAt}`} client={props.client}
       path={`peers/${encodeSegment(browsePeer.id)}/operations/browse`}
       peer={browsePeer.friendName || browsePeer.endpoint}
       snapshot={browsePeer.lastSuccessfulAt === null ? undefined : `peers/${encodeSegment(browsePeer.id)}/browse-snapshot`}
@@ -3181,8 +3659,9 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
     <section class="panel card">
       <div class="section-title">
         <h2>Friends</h2>
-        <span>{props.friends.length} peers</span>
+        <span>{friends.length} peers</span>
       </div>
+      {friendsError && <p class="notice" role="alert">{friendsError}</p>}
       <form class="form-row" onSubmit={(event) => {
         event.preventDefault();
         void props.run(create, "Friend added");
@@ -3207,7 +3686,7 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
             </tr>
           </thead>
           <tbody>
-            {props.friends.map((friend) => {
+            {friends.map((friend) => {
               const hash = friend.userHash ?? "";
               return (
                 <tr key={hash}>
@@ -3220,7 +3699,7 @@ export function FriendsView(props: { friends: Friend[]; client: RestClient; run:
                 </tr>
               );
             })}
-            {props.friends.length === 0 && <EmptyRow colSpan={5} text="No friends." />}
+            {!friendsError && friends.length === 0 && <EmptyRow colSpan={5} text="No friends." />}
           </tbody>
         </table>
       </TableScroll>
@@ -3256,7 +3735,7 @@ function transferLinksValidationError(value: string): string | undefined {
   if (links.length > 100) {
     return "Add links accepts at most 100 eD2K links.";
   }
-  if (links.some((link) => !isEd2kFileLink(link))) {
+  if (!links.some(isEd2kFileLink)) {
     return TRANSFER_ADD_LINK_TEXT_ERROR;
   }
   return undefined;
@@ -3381,6 +3860,97 @@ export type EventStreamStatus = {
   retryIntervalMs: number;
 };
 
+const publicationLimits: Record<KadPublishCoverage["limitingFactor"], string> = {
+  none: "available capacity",
+  host: "host resources",
+  operator: "the configured packet limit",
+  upload: "the upload budget",
+  contacts: "available contacts",
+  destinationWindow: "the destination pacing window",
+  slots: "concurrent lookup slots",
+  pressure: "recent network pressure"
+};
+
+function KadPublication({ coverage }: { coverage: KadPublishCoverage }) {
+  const count = (value: number) => `${coverage.countsTruncated ? "≥" : ""}${value}`;
+  const limit = publicationLimits[coverage.limitingFactor] ?? "available capacity";
+  return (
+    <section class="panel card" aria-labelledby="publication-heading">
+      <div class="section-title"><h2 id="publication-heading">Kad publication</h2></div>
+      <p>
+        {coverage.eligibleFiles} eligible files{coverage.indexComplete ? "." : " so far. Indexing is in progress."}
+        {" "}Packet budget {coverage.publishPacketsPerSecond}/s, effective ceiling {coverage.effectiveMaxPacketsPerSecond}/s,
+        configured ceiling {coverage.operatorMaxPacketsPerSecond}/s.
+      </p>
+      {coverage.capacityLimited && <p class="update-warning">Refresh may fall behind due to {limit}.</p>}
+      <div class="view-grid">
+        <Metric label="Sources awaiting first publication" value={String(coverage.firstSourceDue)} />
+        <Metric label="Overdue sources" value={String(coverage.overdueSources)} />
+        <Metric label="Longest source delay" value={formatDurationMs(coverage.maxSourceOverdueMillis)} />
+        <Metric label="Files awaiting first keyword" value={String(coverage.firstKeywordDue)} />
+        <Metric label="Overdue keyword files" value={String(coverage.overdueKeywords)} />
+        <Metric label="Longest keyword delay" value={formatDurationMs(coverage.maxKeywordOverdueMillis)} />
+      </div>
+      <p class="hint">
+        Distinct files in the current five-hour window ({formatDurationMs(coverage.windowSeconds * 1000)} elapsed).
+        {coverage.countsTruncated && " Counts marked ≥ are lower bounds."}
+        {" "}A store acknowledgement alone cannot verify that another client can find a file.
+      </p>
+      <div class="view-grid">
+        <Metric label="Source attempts" value={count(coverage.attemptedFiles)} />
+        <Metric label="Source acknowledgements" value={count(coverage.acknowledgedFiles)} />
+        <Metric label="Source slots" value={String(coverage.sourceSlots)} />
+        <Metric label="Keyword attempts" value={count(coverage.attemptedKeywordFiles)} />
+        <Metric label="Keyword acknowledgements" value={count(coverage.acknowledgedKeywordFiles)} />
+        <Metric label="Keyword slots" value={String(coverage.keywordSlots)} />
+      </div>
+      <p class="hint">
+        Since network start, {coverage.lookupDatagrams} lookup packets, {coverage.storeDatagrams} store packets
+        and {coverage.destinationDeferrals} destination deferrals.
+      </p>
+    </section>
+  );
+}
+
+function SubsystemHealth({ diagnostics }: { diagnostics: RuntimeDiagnostics }) {
+  const owner = diagnostics.persistence;
+  if (!owner) return null;
+  const blocked = (value?: boolean) => value == null ? "Unavailable" : value ? "Blocked" : "Allowed";
+  const waiting = diagnostics.downloadsWaitingForStorage;
+  return (
+    <section class="panel card" aria-labelledby="subsystem-heading">
+      <div class="section-title"><h2 id="subsystem-heading">Subsystem health</h2></div>
+      <div class="view-grid">
+        <Metric label="Outbound peer traffic" value={blocked(diagnostics.p2pEgressBlocked)} />
+        <Metric label="Diagnostic output" value={blocked(diagnostics.diagnosticOutputBlocked)} />
+        <Metric label="Waiting for storage" value={waiting == null ? "Unavailable" : String(waiting)} />
+        <Metric label="Database worker" value={owner.faulted ? "Faulted" : owner.available ? "Running" : "Not started"} />
+        <Metric label="Busy rejections" value={String(owner.busy)} />
+      </div>
+      <p class="hint">The storage count covers up to 256 downloads observed in the last 30 seconds.</p>
+      {owner.faulted && <p class="update-warning">The database worker failed. Check the daemon log before retrying changes.</p>}
+      {owner.available && <details>
+        <summary>Database work by class</summary>
+        <p class="hint">
+          Stages taking at least {owner.slowThresholdMs} ms count as slow. One request can increment several counters.
+          Counts reset when the database worker starts.
+        </p>
+        {(["operator", "bulk", "background"] as const).map((category) => {
+          const counters = owner[category];
+          return (
+            <p key={category}>
+              <strong>{{ operator: "Operator", bulk: "Bulk", background: "Background" }[category]}</strong>
+              {" "}· Admitted {counters.admitted} · Slow admissions {counters.slowAdmission}
+              {" "}· Slow queue waits {counters.slowQueue} · Slow operations {counters.slowService}
+              {" "}· Slow result deliveries {counters.slowPublication}
+            </p>
+          );
+        })}
+      </details>}
+    </section>
+  );
+}
+
 export function DiagnosticsView(props: {
   app: unknown;
   capabilities: unknown;
@@ -3390,7 +3960,7 @@ export function DiagnosticsView(props: {
   client: RestClient;
   run: RunFunction;
 }) {
-  const [bundleFileName, setBundleFileName] = useState("");
+  const [downloadName, setDownloadName] = useState("");
   const diagnostics = props.runtimeDiagnostics ?? {};
   const resources = diagnostics.processResources;
   const eventStream = props.eventStreamStatus;
@@ -3406,18 +3976,28 @@ export function DiagnosticsView(props: {
         ? "Connecting"
         : "Polling";
 
+  const downloadJson = (value: unknown, fileName: string) => {
+    const blob = new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = fileName;
+      anchor.click();
+      setDownloadName(fileName);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const downloadSupport = async () => {
+    const report = await props.client.supportReport();
+    downloadJson(report, `emulebb-rust-support-report-${report.capturedAt}.json`);
+  };
+
   const captureBundle = async () => {
     const bundle = await props.client.captureDiagnosticBundle(16 * 1024 * 1024);
-    const stamp = String(bundle.capturedAt);
-    const fileName = `emulebb-rust-diagnostic-bundle-${stamp}.json`;
-    const blob = new Blob([`${JSON.stringify(bundle, null, 2)}\n`], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = fileName;
-    anchor.click();
-    URL.revokeObjectURL(url);
-    setBundleFileName(fileName);
+    downloadJson(bundle, `emulebb-rust-diagnostic-bundle-${bundle.capturedAt}.json`);
   };
 
   return (
@@ -3426,6 +4006,22 @@ export function DiagnosticsView(props: {
         <div class="section-title">
           <h2>Diagnostics</h2>
         </div>
+        <p class="hint">
+          The limited support report includes build details, log counts, event times, severity,
+          components, categories and OS error summaries. It can include slow delivery timings and
+          deferred cleanup counts. It excludes credentials, settings, paths, content and peer
+          identifiers, and raw log messages. Review the file before sharing. Nothing is sent automatically.
+        </p>
+        <div class="row-actions">
+          <button class="btn" type="button" onClick={() => void props.run(downloadSupport, "Support report downloaded")}>
+            <FileText size={15} />
+            Download support report
+          </button>
+        </div>
+        <p class="hint">
+          For private troubleshooting only. The full bundle includes the API key, local paths,
+          content and peer identifiers and raw logs. Keep it private.
+        </p>
         <div class="row-actions">
           <button class="btn" type="button" onClick={() => {
             if (window.confirm(
@@ -3438,7 +4034,7 @@ export function DiagnosticsView(props: {
             Capture private bundle
           </button>
         </div>
-        {bundleFileName && <p class="hint">Downloaded: {bundleFileName}</p>}
+        {downloadName && <p class="hint">Downloaded: {downloadName}</p>}
         <div class="form-row danger-row">
           <button class="btn"
             type="button"
@@ -3471,6 +4067,8 @@ export function DiagnosticsView(props: {
               : `CPU average over ${(resources.cpuSampleIntervalMs / 1000).toFixed(1)} s.`}`}
         </p>
       </section>
+      {diagnostics.kadPublish?.coverage && <KadPublication coverage={diagnostics.kadPublish.coverage} />}
+      <SubsystemHealth diagnostics={diagnostics} />
       <DiagnosticsStorage client={props.client} focused={props.focusStorage} />
       <section class="view-grid">
         <Metric label="Process" value={String(diagnostics.processId ?? "n/a")} />
@@ -3545,6 +4143,19 @@ export function SourceCountPair({ counts }: { counts?: SourceCounts | null }) {
   return <>
     <span aria-hidden="true">{counts.completeSources} / {counts.partialSources}</span>
     <span class="visually-hidden">{counts.completeSources} seeds, {counts.partialSources} peers</span>
+  </>;
+}
+
+function DownloadWaitFacts({ wait }: { wait: NonNullable<DownloadDetail["waitingDetail"]> }) {
+  const causes = {
+    "network-unavailable": "Peer networking is unavailable.",
+    "awaiting-sources": "No available peer has confirmed a needed part.",
+    "storage-unavailable": "Download storage or free space is unavailable.",
+    "scheduler-capacity": "Ready to run when a download slot is free.",
+  };
+  return <>
+    <div><dt>Wait reason</dt><dd>{causes[wait.code]}</dd></div>
+    {wait.nextEligibleAt !== null && <div><dt>Earliest retry</dt><dd>{transferDate(wait.nextEligibleAt)}</dd></div>}
   </>;
 }
 

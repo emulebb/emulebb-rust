@@ -43,6 +43,7 @@ pub(in crate::ed2k_tcp) fn encode_kad_callback_relay(
     file_hash: &Ed2kHash,
     requester_ip: Ipv4Addr,
     requester_tcp_port: u16,
+    crypt: Option<&emulebb_kad_proto::CallbackCrypt>,
 ) -> Vec<u8> {
     let mut payload = Vec::with_capacity(16 + 16 + 4 + 2);
     payload.extend_from_slice(&check);
@@ -51,6 +52,9 @@ pub(in crate::ed2k_tcp) fn encode_kad_callback_relay(
     let host_order_ip = u32::from_be_bytes(requester_ip.octets());
     payload.extend_from_slice(&host_order_ip.to_le_bytes());
     payload.extend_from_slice(&requester_tcp_port.to_le_bytes());
+    if let Some(fields) = crypt {
+        fields.append_to(&mut payload);
+    }
     encode_packet(OP_EMULEPROT, OP_CALLBACK, &payload)
 }
 
@@ -92,13 +96,47 @@ mod tests {
     }
 
     #[test]
+    fn callback_relay_preserves_complete_requester_identity_and_ignores_the_address_slot() {
+        use emulebb_kad_proto::{CallbackCrypt, KadPacket};
+
+        let mut udp = vec![0xe4, 0x52];
+        udp.extend_from_slice(&[0x7a; 16]);
+        let file = Ed2kHash::from_bytes(std::array::from_fn(|i| 0x20 + i as u8));
+        udp.extend_from_slice(&file.to_kad_uint128_wire_bytes());
+        udp.extend_from_slice(&[0x36, 0x12, 9, 8, 7, 6, 0x07]);
+        let hash: [u8; 16] = std::array::from_fn(|i| 0x80 + i as u8);
+        udp.extend_from_slice(&hash);
+        udp.extend_from_slice(&[0xea, 2, 0x32, 0x91]);
+        let relay_ip = Ipv4Addr::new(198, 51, 100, 27);
+        for length in [36, 37, 40, 56, 57, 61] {
+            let KadPacket::CallbackReq(request) = KadPacket::decode(&udp[..length]).unwrap() else {
+                panic!("expected callback")
+            };
+            let frame =
+                crate::ed2k_tcp::encode_kad_callback_relay_frame([0x44; 16], &request, relay_ip);
+            let (_, _, payload) = parse_frame(&frame);
+            assert_eq!(&payload[..16], &[0x44; 16]);
+            assert_eq!(&payload[16..32], &file.to_kad_uint128_wire_bytes());
+            assert_eq!(&payload[32..38], &[27, 100, 51, 198, 0x36, 0x12]);
+            if length < 57 {
+                assert_eq!(payload.len(), 38);
+                continue;
+            }
+            assert_eq!(&payload[38..], &udp[40..length]);
+            let fields = CallbackCrypt::from_suffix(&payload[38..]).unwrap();
+            assert_eq!(fields.user_hash, hash);
+            assert_eq!(fields.connect_options, 7);
+        }
+    }
+
+    #[test]
     fn callback_relay_round_trips_through_decoder() {
         let check = [0x5Au8; 16];
         let file_hash = Ed2kHash::from_bytes([0xC3; 16]);
         let ip = Ipv4Addr::new(203, 0, 113, 7);
         let port = 4662u16;
 
-        let frame = encode_kad_callback_relay(check, &file_hash, ip, port);
+        let frame = encode_kad_callback_relay(check, &file_hash, ip, port, None);
         let (protocol, opcode, payload) = parse_frame(&frame);
         assert_eq!(protocol, OP_EMULEPROT);
         assert_eq!(opcode, OP_CALLBACK);
@@ -129,7 +167,7 @@ mod tests {
         let ip = Ipv4Addr::new(1, 2, 3, 4);
         let port = 0x1234u16;
 
-        let frame = encode_kad_callback_relay(check, &file_hash, ip, port);
+        let frame = encode_kad_callback_relay(check, &file_hash, ip, port, None);
         let payload = &frame[TCP_PACKET_HEADER_LEN..];
 
         let mut expected = Vec::new();

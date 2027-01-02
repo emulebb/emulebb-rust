@@ -9,10 +9,10 @@ on:
       lane:
         description: Optional platforms to check
         type: choice
-        options: [full, android, macos-shutdown]
+        options: [full, android, macos, macos-shutdown]
         default: full
       expected_source_sha:
-        description: Exact pushed Rust SHA, required for Android-only and macOS shutdown
+        description: Exact pushed Rust SHA, required for all scoped diagnostics
         type: string
 
 concurrency:
@@ -25,13 +25,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  EMULEBB_BUILD_REF: 5db8b85a6f397bbb5c0ceeb0eeef5e8fc01972ce
-  EMULEBB_ANDROID_BUILD_REF: d6b50535f82aaff0e85f868755da8ab603a79a14
-  EMULEBB_BUILD_TESTS_REF: a1dac15f2d347b36c486e4a6905d709eb8740fb0
-  EMULEBB_TOOLING_REF: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
+  EMULEBB_BUILD_REF: 1ea83ad71da93abc4dc1d30c9afb2b6c49548983
+  EMULEBB_ANDROID_BUILD_REF: 1ea83ad71da93abc4dc1d30c9afb2b6c49548983
+  EMULEBB_BUILD_TESTS_REF: d0b564a8d4d2d9625fa8712533db4c7796fc838d
+  EMULEBB_TOOLING_REF: 0230c298ad8f0be7b878d54441f34d7424ee6287
   # Pin the native NAT sources linked by the sys crates.
   MINIUPNP_REF: 4e7a10948004ca2085ac8103e14fc77edb898b4c
-  PCPNATPMP_REF: fc441bde5ecb3eb960be93e1cc6a880aff704cfc
+  PCPNATPMP_REF: 6dc6ed2b8458015483fcc48b5828752447aa7245
 
 jobs:
   change-scope:
@@ -47,11 +47,13 @@ jobs:
       classifier_blob: ${{ steps.classify.outputs.classifier_blob }}
     steps:
       - name: Verify optional platform dispatch source
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.lane == 'android' || inputs.expected_source_sha != '') }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.lane != 'full' || inputs.expected_source_sha != '') }}
         shell: bash
         env:
+          LANE: ${{ inputs.lane }}
           EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
         run: |
+          case "$LANE" in full|android|macos) ;; *) exit 1 ;; esac
           [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$EXPECTED_SOURCE_SHA" = "$GITHUB_SHA"
       - name: Checkout immutable tested source
@@ -246,7 +248,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-15]
+        runner: [macos-15-intel, macos-26]
     steps:
       - name: Checkout emulebb-rust
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -270,7 +272,7 @@ jobs:
           path: .ci/emulebb-libpcpnatpmp
 
       - name: Install pinned Rust
-        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt, clippy
 
@@ -288,16 +290,36 @@ jobs:
       - name: Install pinned npm
         run: npm install --global npm@12.2.3
 
-      - name: Cache cargo build
+      - name: Resolve the CI dependency cache target
+        id: rust-cache-target
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-rust-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
+        run: python -B tools/ci_environment.py --rust-cache-workspaces
+
+      - name: Cache cargo dependencies
+        if: steps.rust-cache-target.outputs.workspaces != ''
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: ${{ steps.rust-cache-target.outputs.workspaces }}
+          prefix-key: native-deps-v2
+          env-vars: MINIUPNP_REF PCPNATPMP_REF
+          cache-bin: false
           cache-workspace-crates: false
+          save-if: >-
+            ${{ github.repository == 'emulebb/emulebb-rust' &&
+              ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+               (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+                inputs.expected_source_sha == github.sha)) }}
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-rust-out/builds/rust/target
 
-      - name: Configure the second loopback peer for Kad callback tests
-        # macOS requires an assigned address for both peers' real socket binds.
-        run: sudo /sbin/ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
+      - name: Prepare and verify distinct Kad peers before compiling
+        # macOS needs each local address assigned for UDP firewall and store tests.
+        run: |
+          sudo /sbin/ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
+          sudo /sbin/ifconfig lo0 inet 127.0.0.3 netmask 255.255.255.255 alias
+          python -B tools/ci_environment.py --check-kad-peers
 
       - name: Check Rust with Clippy
         env: &macos-build-environment
@@ -349,7 +371,7 @@ jobs:
   macos-shutdown:
     name: Standalone shutdown (macOS ARM64)
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown' }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       EXPECTED_SOURCE_SHA: ${{ inputs.expected_source_sha }}
@@ -357,9 +379,6 @@ jobs:
       EMULEBB_SOURCE_REVISION: ${{ github.sha }}
       MINIUPNP_ROOT: ${{ github.workspace }}/.ci/emulebb-miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/.ci/emulebb-libpcpnatpmp
-      SHUTDOWN_HARNESS_REF: fd3532c3aa559e6c45aa2cdbd20dc6fd40aa795d
-      SHUTDOWN_TOOLING_REF: 0c7105e07fb2c84a38ebf720761d377b2c848c20
-      SHUTDOWN_CONTRACT_SHA256: 30e5a7df9639d2d9749ff4b9ed67fd47485d873b89ead32cb9d59cd5b1b01d5d
     steps:
       - name: Verify the requested immutable ARM64 candidate
         shell: bash
@@ -385,21 +404,31 @@ jobs:
           ref: ${{ env.PCPNATPMP_REF }}
           path: .ci/emulebb-libpcpnatpmp
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Read the pinned REST inputs from the selected source
+        id: shutdown-inputs
+        run: python -I -B tools/rest_ci_replay.py source-inputs
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.SHUTDOWN_HARNESS_REF }}
+          ref: ${{ steps.shutdown-inputs.outputs.harnessSha }}
           path: .ci/shutdown-harness
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: ${{ env.SHUTDOWN_TOOLING_REF }}
+          ref: ${{ steps.shutdown-inputs.outputs.toolingSha }}
           path: .ci/shutdown-tooling
           persist-credentials: false
 
       - name: Verify exact checked-out inputs
         shell: bash
+        env:
+          SHUTDOWN_HARNESS_REF: ${{ steps.shutdown-inputs.outputs.harnessSha }}
+          SHUTDOWN_TOOLING_REF: ${{ steps.shutdown-inputs.outputs.toolingSha }}
+          SHUTDOWN_CONTRACT_SHA256: ${{ steps.shutdown-inputs.outputs.openapiSha256 }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
@@ -410,21 +439,31 @@ jobs:
           contract=".ci/shutdown-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
           printf '%s  %s\n' "$SHUTDOWN_CONTRACT_SHA256" "$contract" | shasum -a 256 -c
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.3"
       - run: python -m pip install -r tools/requirements-ci.txt
-      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
+      - name: Resolve the standalone dependency cache target
+        id: rust-cache-target
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-shutdown
+          CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-shutdown/builds/rust/target
+        run: python -B tools/ci_environment.py --rust-cache-workspaces
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.rust-cache-target.outputs.workspaces != ''
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-shutdown/builds/rust/target
         with:
+          workspaces: ${{ steps.rust-cache-target.outputs.workspaces }}
+          prefix-key: native-deps-v2
+          env-vars: MINIUPNP_REF PCPNATPMP_REF
+          cache-bin: false
           cache-workspace-crates: false
           shared-key: macos-arm64-standalone-shutdown
+          save-if: ${{ github.repository == 'emulebb/emulebb-rust' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
 
       - name: Build and stop the exact standalone daemon
         shell: bash
         env:
+          SHUTDOWN_CONTRACT_SHA256: ${{ steps.shutdown-inputs.outputs.openapiSha256 }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/emulebb-shutdown
           CARGO_TARGET_DIR: ${{ runner.temp }}/emulebb-shutdown/builds/rust/target
         run: |
@@ -462,7 +501,7 @@ jobs:
   build-android:
     name: Android compile+ELF (${{ matrix.abi }})
     needs: [single-active-pr, workflow-lint, change-scope, preflight]
-    if: ${{ !cancelled() && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos') && needs.single-active-pr.result == 'success' && needs.workflow-lint.result == 'success' && needs.change-scope.result == 'success' && needs.change-scope.outputs.scope == 'full' && (needs.preflight.result == 'success' || (github.event_name == 'pull_request' && needs.preflight.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
@@ -513,7 +552,7 @@ jobs:
         with:
           python-version-file: .ci/emulebb-build/.python-version
       - name: Install pinned workspace CLI dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3
+        run: python -m pip install click==8.5.1 pydantic==2.14.4 psutil==7.2.2
       - name: Set up pinned Docker
         uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
@@ -545,7 +584,7 @@ jobs:
           retention-days: 14
 
   optional-platform-ci:
-    name: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' && 'Ad-hoc Android CI' || 'Optional Platform CI' }}
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' && 'Ad-hoc Android CI' || github.event_name == 'workflow_dispatch' && inputs.lane == 'macos' && 'Ad-hoc macOS CI' || 'Optional Platform CI' }}
     if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.lane == 'macos-shutdown') }}
     needs: [change-scope, single-active-pr, workflow-lint, preflight, build-macos, build-android]
     runs-on: ubuntu-24.04
@@ -565,7 +604,7 @@ jobs:
           ANDROID_RESULT: ${{ needs.build-android.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           PR_EVENT: ${{ github.event_name == 'pull_request' }}
-          ANDROID_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.lane == 'android' }}
+          MANUAL_LANE: ${{ github.event_name == 'workflow_dispatch' && inputs.lane || '' }}
         run: |
           set -euo pipefail
           test "$SCOPE_RESULT" = success
@@ -588,9 +627,16 @@ jobs:
             false) test "$PREFLIGHT_RESULT" = "$expected" ;;
             *) exit 1 ;;
           esac
-          test "$ANDROID_RESULT" = "$expected"
-          case "$ANDROID_ONLY" in
-            true) test "$MACOS_RESULT" = skipped ;;
-            false) test "$MACOS_RESULT" = "$expected" ;;
+          macos="$expected" android="$expected"
+          if [[ -n "$MANUAL_LANE" ]]; then
+            test "$PR_EVENT" = false
+            test "$expected" = success
+          fi
+          case "$MANUAL_LANE" in
+            ""|full) ;;
+            android) macos=skipped ;;
+            macos) android=skipped ;;
             *) exit 1 ;;
           esac
+          test "$MACOS_RESULT" = "$macos"
+          test "$ANDROID_RESULT" = "$android"

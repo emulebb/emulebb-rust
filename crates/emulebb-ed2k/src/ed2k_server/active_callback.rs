@@ -21,8 +21,7 @@ use super::packet_handler::{
 use super::session::OneShotLoginOutcome;
 use super::{
     Ed2kServerState, OP_CALLBACK_FAIL, OP_CALLBACKREQUEST, OP_REJECT, ServerSession,
-    ServerSessionPhase, ServerSessionRole, encode_login_request,
-    login_identity_for_server_transport, resolve_callback_server_entry,
+    ServerSessionPhase, ServerSessionRole, encode_login_request, resolve_callback_server_entry,
     send_connected_server_startup, should_use_server_obfuscation, wait_for_offer_files_settle,
 };
 
@@ -56,8 +55,6 @@ pub async fn request_callback_on_server(options: Ed2kCallbackRequestOptions<'_>)
     let resolved_server = resolve_callback_server_entry(config, bind_ip, server_endpoint).await?;
     let use_server_obfuscation =
         should_use_server_obfuscation(hello_identity.connect_options, &resolved_server);
-    let login_identity =
-        login_identity_for_server_transport(&hello_identity, use_server_obfuscation);
     let transport_endpoint = resolved_server.transport_endpoint(use_server_obfuscation);
     let mut session = ServerSession::connect(
         crate::networking::EgressBinding::new(bind_ip, config.egress_route.clone()),
@@ -69,7 +66,7 @@ pub async fn request_callback_on_server(options: Ed2kCallbackRequestOptions<'_>)
     .await?;
     let nickname = config.server_nickname();
     let login_payload =
-        encode_login_request(&login_identity, &nickname, ServerSessionRole::Callback);
+        encode_login_request(&hello_identity, &nickname, ServerSessionRole::Callback);
     match session
         .finish_one_shot_login(&login_payload, use_server_obfuscation, cancel)
         .await?

@@ -405,9 +405,12 @@ mod tests {
             inode_number: 12,
         };
         let changed_timestamp = fingerprint(123_456_788, Some(234_567_890));
+        // A same-size rewrite can restore mtime while advancing change time.
+        let changed_only = fingerprint(123_456_789, Some(234_567_891));
 
         assert!(!baseline.safely_matches(&changed_identity));
         assert!(!baseline.safely_matches(&changed_timestamp));
+        assert!(!baseline.safely_matches(&changed_only));
     }
 
     #[test]

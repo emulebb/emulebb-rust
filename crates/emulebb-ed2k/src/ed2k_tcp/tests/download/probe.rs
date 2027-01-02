@@ -3,6 +3,8 @@ use crate::ed2k_tcp::{
     Ed2kPeerProbeOptions, Ed2kPeerProbeOutcome, Ed2kPreparedDownloadOptions, probe_file_from_peer,
 };
 
+mod expected_identity;
+
 fn assert_worker_owned<T: Send + 'static>(_: &T) {}
 
 #[tokio::test]
@@ -128,7 +130,7 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
                 Ed2kTransportMode::Plaintext,
             ),
             peer_addr,
-            Ed2kPeerConnectionOrigin::InboundAccepted,
+            Ed2kPeerConnectionOrigin::InboundAccepted(tokio::time::Instant::now()),
         );
         let profile = decode_hello_answer_profile(&test_peer_hello(addr)[6..]).unwrap();
         let connection_state = DownloadConnectionState::from_inbound_hello(
@@ -154,6 +156,7 @@ async fn accepted_probe_preserves_listener_ownership_without_hydration_or_payloa
             secure_ident: secure.as_ref(),
             runtime: runtime.as_ref(),
             dht: &dht,
+            upload: None,
             job_token: job.token,
             file_hash: if mode == 2 {
                 Ed2kHash([0x62; 16])
@@ -545,7 +548,11 @@ async fn probe_observes_peer_status_without_job_storage_or_payload_requests() {
     assert_eq!(status.available_parts.as_slice(), [true, false]);
     assert_eq!(status.file_name.as_deref(), Some("Sample Probe.bin"));
     assert_eq!(runtime.download_resource_snapshot().connections, 1);
+    assert!(runtime.try_reserve_kad_tcp_helper(addr).is_none());
+    assert!(runtime.try_reserve_inbound_buddy(addr).is_none());
     drop(prepared);
+    assert!(runtime.try_reserve_kad_tcp_helper(addr).is_some());
+    assert!(runtime.try_reserve_inbound_buddy(addr).is_some());
     server.await.unwrap();
     assert_eq!(runtime.download_resource_snapshot().resident_bytes, before);
     assert_eq!(runtime.download_resource_snapshot().connections, 0);
@@ -596,7 +603,12 @@ async fn dropped_probe_releases_connection_and_preparation_ownership() {
         result = &mut probe => panic!("probe ended before connection: {result:?}"),
     };
     assert_eq!(runtime.download_resource_snapshot().connections, 1);
+    let addr = listener.local_addr().unwrap();
+    assert!(runtime.try_reserve_kad_tcp_helper(addr).is_none());
+    assert!(runtime.try_reserve_inbound_buddy(addr).is_none());
     drop(probe);
+    assert!(runtime.try_reserve_kad_tcp_helper(addr).is_some());
+    assert!(runtime.try_reserve_inbound_buddy(addr).is_some());
     assert_eq!(runtime.download_resource_snapshot().connections, 0);
     let first = runtime.try_admit_source_probe().unwrap();
     let second = runtime.try_admit_source_probe().unwrap();

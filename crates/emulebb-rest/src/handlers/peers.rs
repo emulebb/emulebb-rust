@@ -156,14 +156,7 @@ pub(crate) fn browse_page_response(page: emulebb_core::PeerBrowsePage) -> Respon
     let files: Vec<_> = page
         .files
         .into_iter()
-        .map(|row| {
-            json!({
-                "directory":row.directory.as_deref(),
-                "fileHash":row.file.file_hash.to_string(),
-                "displayName":row.file.display_name,
-                "sizeBytes":row.file.file_size,
-            })
-        })
+        .map(emulebb_core::PeerBrowseFileView::from)
         .collect();
     api_ok(json!({
         "browseId":page.search_id.to_string(),"status":page.status.as_str(),

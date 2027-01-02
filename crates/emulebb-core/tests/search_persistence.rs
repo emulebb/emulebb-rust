@@ -1,10 +1,13 @@
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
+use test_dir::unique_test_dir;
 
 use emulebb_core::{
     Ed2kNetworkConfig, EmulebbCore, LocalShareCreate, SearchCreate, VpnGuardConfig,
@@ -192,26 +195,4 @@ fn test_network_config(runtime_dir: &Path) -> Ed2kNetworkConfig {
         ip_filter_path: None,
         ip_filter_level: emulebb_ed2k::ipfilter::DEFAULT_FILTER_LEVEL,
     }
-}
-
-fn unique_test_dir(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let root = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-                .map(PathBuf::from)
-                .map(|path| path.join("tmp"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let path = root.join(format!(
-        "emulebb-core-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("create test dir");
-    path
 }

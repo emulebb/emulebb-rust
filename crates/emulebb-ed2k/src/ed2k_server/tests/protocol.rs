@@ -1,5 +1,7 @@
 use super::*;
 
+mod login_preferences;
+
 #[test]
 fn server_udp_endpoint_uses_obfuscation_port_when_keyed() {
     let server = test_udp_obfuscated_server();
@@ -528,53 +530,63 @@ fn metadata_poor_server_tries_obfuscation_when_client_supports_crypt() {
 }
 
 #[test]
-fn metadata_known_plain_server_uses_plaintext() {
-    assert!(!should_use_server_obfuscation(
-        emule_connect_options(true),
-        &test_server(0, SERVER_UDP_FLAG_EXT_GETSOURCES2)
-    ));
-}
-
-#[test]
-fn obfuscated_server_transport_suppresses_request_and_require_flags() {
-    let identity = Ed2kHelloIdentity {
-        advertisement: Default::default(),
-        user_hash: [0x33; 16],
-        client_id: 0,
-        tcp_port: 41001,
-        udp_port: 41000,
-        server_ip: 0,
-        server_port: 0,
-        connect_options: 0x07,
-        direct_udp_callback: false,
-    };
-
-    let login_identity = login_identity_for_server_transport(&identity, true);
-
-    assert_eq!(login_identity.connect_options, 0x01);
+fn udp_metadata_neither_consumes_nor_rearms_a_preferred_tcp_probe() {
+    let history = super::super::obfuscation::ServerTcpHistory::default();
+    let mut server = test_server(0, SERVER_UDP_FLAG_EXT_GETSOURCES2);
+    server.entry.udp_key = 23;
+    server.entry.udp_key_ip = 42;
+    server.entry.obfuscation_port_udp = 4711;
+    server.entry.host = "Ed2k.Example".to_string();
+    let initial = server.entry.clone();
     assert_eq!(
-        server_capabilities(login_identity.connect_options) & 0x0E00,
-        0x0200
+        server_transport_attempts(0x03, &server),
+        vec![
+            ServerTransportMode::Obfuscated,
+            ServerTransportMode::Plaintext
+        ]
     );
-}
+    history.record_dial(&initial.base_endpoint_text());
+    // A change of UDP key, DNS alias or case leaves the directory row intact.
+    server.entry.udp_key = 24;
+    server.entry.host.make_ascii_lowercase();
+    server.entry.dynamic_host = Some("pool.example".to_string());
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert_eq!(
+        server_transport_attempts(0x03, &server),
+        vec![ServerTransportMode::Plaintext]
+    );
+    assert_eq!(
+        server_transport_attempts(0x07, &server),
+        vec![ServerTransportMode::Obfuscated]
+    );
+    assert_eq!(server.entry.udp_key, 24);
 
-#[test]
-fn plaintext_server_transport_preserves_request_flags() {
-    let identity = Ed2kHelloIdentity {
-        advertisement: Default::default(),
-        user_hash: [0x44; 16],
-        client_id: 0,
-        tcp_port: 41001,
-        udp_port: 41000,
-        server_ip: 0,
-        server_port: 0,
-        connect_options: emule_connect_options(true),
-        direct_udp_callback: false,
-    };
+    // A successful ordinary-port login clears speculative failure, even
+    // before the directory event has reached the stored profile.
+    history.record_accepted(&initial.base_endpoint_text(), initial.port);
+    server.entry = initial.clone();
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert_eq!(server.entry.obfuscation_port_tcp, initial.port);
+    assert!(should_use_server_obfuscation(0x03, &server));
+    assert_eq!(server.transport_endpoint(true), server.base_endpoint());
 
-    let login_identity = login_identity_for_server_transport(&identity, false);
+    server.entry = initial.clone();
+    server.entry.obfuscation_port_tcp = 4777;
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert_eq!(server.transport_endpoint(true).port(), 4777);
+    assert_eq!(
+        server_transport_attempts(0, &server),
+        vec![ServerTransportMode::Plaintext]
+    );
 
-    assert_eq!(login_identity.connect_options, emule_connect_options(true));
+    history.record_dial(&initial.base_endpoint_text());
+    server.entry = initial.clone();
+    server.entry.port += 1;
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert!(should_use_server_obfuscation(0x03, &server));
+    server.entry = initial;
+    history.apply(std::slice::from_mut(&mut server.entry));
+    assert!(should_use_server_obfuscation(0x03, &server));
 }
 
 #[test]
@@ -884,23 +896,12 @@ fn search_probe_encoding_preserves_boolean_query_tree_shape() {
 }
 
 #[test]
-fn plaintext_server_sessions_preserve_crypt_capability_bits() {
-    let identity = login_identity_for_server_transport(
-        &Ed2kHelloIdentity {
-            advertisement: Default::default(),
-            user_hash: [0x33; 16],
-            client_id: 0,
-            tcp_port: 41001,
-            udp_port: 41000,
-            server_ip: 0,
-            server_port: 0,
-            connect_options: emule_connect_options(true),
-            direct_udp_callback: false,
-        },
-        false,
-    );
-
-    assert_eq!(identity.connect_options, emule_connect_options(true));
+fn login_flags_expose_only_peer_crypt_preferences() {
+    // Unrelated connection options must not change CT_SERVER_FLAGS.
+    for (options, expected) in [(0, 0x0119), (1, 0x0319), (3, 0x0719), (7, 0x0f19)] {
+        assert_eq!(server_capabilities(options), expected);
+        assert_eq!(server_capabilities(options | 0xf8), expected);
+    }
 }
 
 #[test]
@@ -982,7 +983,7 @@ fn offer_files_payload_uses_integer_file_type_for_typetaginteger_servers() {
                 0x01,
                 0x00,
                 FT_FILETYPE,
-                ED2K_FILETYPE_PROGRAM,
+                4, // Stock integer search ID for Pro.
                 0,
                 0,
                 0

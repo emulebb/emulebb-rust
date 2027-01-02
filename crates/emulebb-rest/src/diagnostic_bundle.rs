@@ -813,7 +813,7 @@ fn stabilize_encoded_size(payload: &mut Value) -> Result<usize> {
 }
 
 /// Measure serde's exact UTF-8 and escaping output without constructing backing.
-fn json_encoded_len(value: &Value) -> Result<usize> {
+pub(crate) fn json_encoded_len(value: &Value) -> Result<usize> {
     struct Length(usize);
     impl std::io::Write for Length {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

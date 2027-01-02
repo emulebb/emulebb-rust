@@ -86,21 +86,15 @@ pub(in crate::persistence_owner) async fn search_fixture() -> (
         .searches
         .insert(search_id.clone(), search);
     let raw = crate::search_observations::tests::raw_file();
-    let projected = crate::search_query::search_result_from_ed2k(
-        &search_id,
-        &request,
-        "server",
-        Some("192.0.2.4:4661".parse().unwrap()),
-        raw.clone(),
-    );
     let crate::search_queue_runtime::SearchLiveUpdate::Result {
         result,
         observations,
     } = crate::search_observations::ed2k(
-        projected,
+        &search_id,
+        &request,
         MetadataObservationOrigin::Server,
         Some("192.0.2.4:4661".parse().unwrap()),
-        &raw,
+        raw,
     )
     else {
         panic!("expected result");

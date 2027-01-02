@@ -1,3 +1,4 @@
+use emulebb_ed2k::buddy_socket::ExpectedInboundBuddy;
 use emulebb_ed2k::{Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, NatConfig, ipfilter::IpFilter};
 use emulebb_index::IndexedFile;
 use emulebb_kad_proto::{NodeId, Tag, TagValue};
@@ -9,6 +10,54 @@ use crate::download_attempts::DownloadAttemptGuard;
 #[path = "../tests/support/discovery_fixture.rs"]
 pub(crate) mod discovery_fixture;
 use crate::source_publish::emule_high_id_source_type;
+
+/// A published result can become visible before its native worker retires.
+/// Only retry a typed refusal before effects. A failed or ambiguous mutation
+/// must reach the assertion unchanged, including in negative tests.
+async fn after_mutation_capacity<T>(
+    mut operation: impl AsyncFnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use emulebb_ed2k::ed2k_transfer::LocalMutationError;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match operation().await {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<LocalMutationError>(),
+                        Some(LocalMutationError::Busy)
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .expect("local mutation capacity did not recover")
+}
+
+#[tokio::test(start_paused = true)]
+async fn mutation_capacity_wait_retries_only_a_refusal_before_effects() {
+    use emulebb_ed2k::ed2k_transfer::LocalMutationError;
+
+    let mut calls = 0;
+    let outcome: anyhow::Result<()> = after_mutation_capacity(async || {
+        calls += 1;
+        match calls {
+            1 => Err(LocalMutationError::Busy.into()),
+            2 => Err(LocalMutationError::Unknown.into()),
+            _ => panic!("replayed a mutation with an unknown outcome"),
+        }
+    })
+    .await;
+    assert!(matches!(
+        outcome.unwrap_err().downcast_ref::<LocalMutationError>(),
+        Some(LocalMutationError::Unknown)
+    ));
+    assert_eq!(calls, 2);
+}
 
 /// Seed current product values before constructing the runtime under test.
 fn test_index_with_settings(index: FileIndex, values: serde_json::Value) -> FileIndex {
@@ -199,6 +248,19 @@ fn ed2k_link_parser_enriches_duplicate_source_metadata() {
 }
 
 #[test]
+fn ed2k_link_parser_keeps_one_complete_offer_at_a_shared_tcp_endpoint() {
+    let prefix = "ed2k://|file|Reuse.bin|123|00112233445566778899aabbccddeeff|/|sources";
+    let first = "192.0.2.10:4662:128:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let second = "192.0.2.10:4662:135:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    for (a, b, hash, flags) in [(first, second, 0xaa, 128), (second, first, 0xbb, 135)] {
+        let parsed = parse_ed2k_link(&format!("{prefix},{a},{b}|/")).unwrap();
+        assert_eq!(parsed.sources.len(), 1);
+        assert_eq!(parsed.sources[0].user_hash, Some([hash; 16]));
+        assert_eq!(parsed.sources[0].connect_options, Some(flags));
+    }
+}
+
+#[test]
 fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arrives() {
     let prefix = "ed2k://|file|Identity.bin|123|00112233445566778899aabbccddeeff|/|sources";
     for placeholder in [
@@ -230,6 +292,7 @@ fn ed2k_link_parser_keeps_placeholder_sources_anonymous_until_a_usable_hash_arri
 
 mod category_persistence;
 mod core_config;
+pub(crate) use core_config::install_checkpoint_fixture;
 mod download_endgame;
 pub(crate) mod download_preparation;
 mod download_scheduler;
@@ -243,6 +306,48 @@ mod search_servers;
 mod server_reads;
 mod transfer_lifecycle;
 mod upload_pages;
+
+/// Answer the real UDP bootstrap request and the following self lookup.
+pub(super) async fn answer_bootstrap_and_self_lookup(
+    socket: &tokio::net::UdpSocket,
+    node: &DhtNode,
+    peer_id: NodeId,
+) {
+    use emulebb_kad_proto::{BootstrapRes, KadPacket, Res};
+
+    let mut buf = [0; 512];
+    let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+    assert_eq!(from, node.bind_addr().unwrap());
+    assert!(matches!(
+        KadPacket::decode(&buf[..n]).unwrap(),
+        KadPacket::BootstrapReq
+    ));
+    let message = KadPacket::BootstrapRes(BootstrapRes {
+        sender_id: peer_id,
+        sender_tcp_port: 4662,
+        sender_version: 5,
+        contacts: vec![],
+    });
+    socket
+        .send_to(&message.encode().unwrap(), from)
+        .await
+        .unwrap();
+    let (n, lookup_from) = socket.recv_from(&mut buf).await.unwrap();
+    assert_eq!(lookup_from, from);
+    let KadPacket::Req(req) = KadPacket::decode(&buf[..n]).unwrap() else {
+        panic!("expected a fresh self lookup");
+    };
+    assert_eq!(req.recipient_id, peer_id);
+    assert_eq!(req.target, node.own_id());
+    let answer = KadPacket::Res(Res {
+        target: req.target,
+        contacts: vec![],
+    });
+    socket
+        .send_to(&answer.encode().unwrap(), from)
+        .await
+        .unwrap();
+}
 
 fn test_server_connect_plan_sender() -> tokio::sync::watch::Sender<Ed2kServerConnectPlan> {
     tokio::sync::watch::channel(Ed2kServerConnectPlan::new(
@@ -261,8 +366,9 @@ fn test_server_control_handle() -> Ed2kServerControlHandle {
 }
 
 #[test]
-fn tcp_reachability_keeps_ed2k_and_kad_authority_distinct() {
-    assert!(resolve_ed2k_tcp_firewalled(Some(true), Some(false), false));
+fn kad_tcp_verdict_remains_independent_of_the_source_publish_route() {
+    assert!(source_tcp_open(Some(false), Some(true)));
+    assert!(resolve_kad_tcp_firewalled(Some(true), Some(false), false));
     assert!(!resolve_kad_tcp_firewalled(Some(false), Some(true), true));
     assert!(resolve_kad_tcp_firewalled(None, Some(true), false));
     assert!(!resolve_kad_tcp_firewalled(None, None, false));
@@ -442,7 +548,6 @@ pub(crate) fn test_network_config_with_store(
 #[tokio::test]
 async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
     use emulebb_ed2k::buddy_socket::BuddySocketRegistry;
-    use tokio::sync::mpsc;
 
     let buddy_id = NodeId::from_bytes([0x77; 16]);
     let file_hash = Ed2kHash::from_bytes([0xC4; 16]);
@@ -450,25 +555,28 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
     let requester_tcp = 4662u16;
     let firewalled_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30)), 4662);
 
-    let mut state = KadBuddyState::new();
-    state
-        .accept_incoming_buddy(
-            false,
-            IncomingBuddy {
-                client_hash: Ed2kHash::from_bytes([0x11; 16]),
-                buddy_id,
-                tcp_addr: firewalled_addr,
-                udp_addr: firewalled_addr,
-                registered_at: time::OffsetDateTime::now_utc(),
-            },
-        )
-        .unwrap();
-    let kad_buddy = Arc::new(Mutex::new(state));
-
     // Simulate the held inbound buddy session: attach a relay writer.
     let registry = BuddySocketRegistry::new();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    assert!(registry.attach_inbound(buddy_id, tx));
+    let transfers =
+        Ed2kTransferRuntime::load_or_create(&unique_runtime_dir("buddy-relay")).unwrap();
+    let expected = ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(192, 0, 2, 30),
+        user_hash: [0x11; 16],
+        buddy_id,
+    };
+    assert!(
+        registry
+            .reserve_checked(expected, 4662, &transfers, || BuddyEligibility::Current)
+            .unwrap()
+            .commit()
+    );
+    let mut attachment = registry
+        .attach_expected(
+            &transfers.track_peer_endpoint(firewalled_addr),
+            expected.user_hash,
+            tokio::time::Instant::now(),
+        )
+        .unwrap();
 
     // The callback requester (UDP source) wants the firewalled client; its
     // CALLBACK_REQ echoes the buddy check id (== registered buddy_id).
@@ -476,17 +584,19 @@ async fn kad_callback_req_relays_op_callback_down_held_buddy_socket() {
         buddy_id,
         file_hash,
         tcp_port: requester_tcp,
+        crypt: None,
     };
     let from = SocketAddr::new(IpAddr::V4(requester_ip), 5000);
 
-    handle_kad_callback_req(&kad_buddy, &registry, from, &req).await;
+    handle_kad_callback_req(&registry, from, &req);
 
     // The exact OP_CALLBACK relay frame must be pushed down the held socket.
-    let relayed = rx
-        .try_recv()
+    let relayed = attachment
+        .next_relay()
+        .await
         .expect("relay frame delivered to held buddy socket");
     let expected =
-        encode_kad_callback_relay_frame(buddy_id.0, &file_hash, requester_ip, requester_tcp);
+        emulebb_ed2k::ed2k_tcp::encode_kad_callback_relay_frame(buddy_id.0, &req, requester_ip);
     assert_eq!(relayed, expected);
 }
 
@@ -495,31 +605,31 @@ async fn kad_callback_req_without_held_socket_does_not_relay() {
     use emulebb_ed2k::buddy_socket::BuddySocketRegistry;
 
     let buddy_id = NodeId::from_bytes([0x88; 16]);
-    let firewalled_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 31)), 4662);
-    let mut state = KadBuddyState::new();
-    state
-        .accept_incoming_buddy(
-            false,
-            IncomingBuddy {
-                client_hash: Ed2kHash::from_bytes([0x22; 16]),
-                buddy_id,
-                tcp_addr: firewalled_addr,
-                udp_addr: firewalled_addr,
-                registered_at: time::OffsetDateTime::now_utc(),
-            },
-        )
-        .unwrap();
-    let kad_buddy = Arc::new(Mutex::new(state));
-    // No inbound socket attached -> the matched callback cannot be relayed.
     let registry = BuddySocketRegistry::new();
+    let transfers =
+        Ed2kTransferRuntime::load_or_create(&unique_runtime_dir("buddy-no-link")).unwrap();
+    let offer = ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(192, 0, 2, 31),
+        user_hash: [0x22; 16],
+        buddy_id,
+    };
+    assert!(
+        registry
+            .reserve_checked(offer, 4662, &transfers, || BuddyEligibility::Current)
+            .unwrap()
+            .commit()
+    );
     let req = CallbackReq {
         buddy_id,
         file_hash: Ed2kHash::from_bytes([0xC5; 16]),
         tcp_port: 4662,
+        crypt: None,
     };
     let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 5000);
     // Must not panic and must not relay (no attached socket).
-    handle_kad_callback_req(&kad_buddy, &registry, from, &req).await;
+    handle_kad_callback_req(&registry, from, &req);
+    assert!(registry.knows_inbound(buddy_id));
+    assert_eq!(registry.serving_status(&transfers, true).callbacks, 0);
     assert!(!registry.has_inbound());
 }
 
@@ -548,6 +658,7 @@ async fn ed2k_shared_catalog_publish_waits_for_connected_server() {
     let dht_task = dht.start();
 
     *core.ed2k_runtime.lock().await = Some(Ed2kRuntime {
+        buddy_registry: crate::BuddySocketRegistry::new(),
         local_endpoints: None,
         search_handle,
         server_state: Arc::new(RwLock::new(Ed2kServerState::default())),

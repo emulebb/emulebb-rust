@@ -1,5 +1,9 @@
 //! One-shot, paced UDP metadata refresh for non-connected servers.
 
+mod discovery;
+
+use discovery::{PendingLists, PollCompletion};
+
 use std::{
     net::Ipv4Addr,
     sync::{
@@ -9,18 +13,14 @@ use std::{
     time::Duration,
 };
 
-use tokio::{
-    net::UdpSocket,
-    sync::{RwLock, watch},
-    time::Instant,
-};
+use tokio::{net::UdpSocket, sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::reachability::ExternalReachability;
+use crate::reachability::{ExternalReachability, PublicIpCursor};
 
 use super::{
-    Ed2kServerConnectPlan, Ed2kServerListEvent, Ed2kServerListEventSender, Ed2kServerState,
+    Ed2kServerConnectPlan, Ed2kServerListEvent, Ed2kServerListEventSender,
     Ed2kServerUdpDescriptionEvidence, Ed2kServerUdpEvidence, Ed2kServerUdpStatusEvidence,
     OP_GLOBSERVSTATRES, OP_SERVER_DESC_RES, OP_SERVER_LIST_RES, ResolvedServerEntry,
     configured_server_entries, decode_server_list, ed2k_server_list_event_channel,
@@ -32,21 +32,66 @@ use super::{
     },
     udp::matches_detached_server_udp_peer,
     udp_runtime::{
-        bind_server_udp_socket, read_server_udp_packet_with_key,
-        send_server_udp_crypt_status_request, send_server_udp_description_request,
-        send_server_udp_list_request, send_server_udp_status_request,
+        StatusSocket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
+        send_server_udp_description_request, send_server_udp_list_request,
+        send_server_udp_status_request,
     },
 };
 
 const SERVER_METADATA_RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
 const SERVER_CRYPT_PING_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
 const SERVER_METADATA_PACING: Duration = Duration::from_secs(1);
-const SERVER_CONNECTION_WAIT_POLL: Duration = Duration::from_millis(100);
+
+/// The selected login authorizes metadata probes even without a public IP.
+/// Pending logins and unselected parallel attempts never publish a session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PollSession {
+    generation: u64,
+    endpoint: std::net::SocketAddr,
+    configured: String,
+}
+
+pub(super) struct PollSessionLease<'a> {
+    sender: &'a watch::Sender<Option<PollSession>>,
+    generation: u64,
+}
+
+impl<'a> PollSessionLease<'a> {
+    pub(super) fn admit(
+        sender: &'a watch::Sender<Option<PollSession>>,
+        generation: u64,
+        endpoint: std::net::SocketAddr,
+        configured: String,
+    ) -> Self {
+        let _ = sender.send_replace(Some(PollSession {
+            generation,
+            endpoint,
+            configured,
+        }));
+        Self { sender, generation }
+    }
+}
+
+impl Drop for PollSessionLease<'_> {
+    fn drop(&mut self) {
+        self.sender.send_if_modified(|active| {
+            if active
+                .as_ref()
+                .is_some_and(|session| session.generation == self.generation)
+            {
+                *active = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServerDescriptionPollKey {
     session_generation: u64,
-    public_ip: Option<Ipv4Addr>,
+    public_ip: PublicIpCursor,
     server_endpoints: Vec<String>,
     obfuscation_enabled: bool,
     add_servers_from_server: bool,
@@ -56,7 +101,7 @@ impl ServerDescriptionPollKey {
     fn new(
         plan: &Ed2kServerConnectPlan,
         session_generation: u64,
-        public_ip: Option<Ipv4Addr>,
+        public_ip: PublicIpCursor,
         configured_servers: &[super::server_entry::ConfiguredServerEntry],
     ) -> Self {
         Self {
@@ -64,7 +109,7 @@ impl ServerDescriptionPollKey {
             public_ip,
             server_endpoints: configured_servers
                 .iter()
-                .map(|server| server.base_endpoint_text().to_ascii_lowercase())
+                .map(super::server_entry::ConfiguredServerEntry::endpoint_key)
                 .collect(),
             obfuscation_enabled: plan.config().obfuscation_enabled,
             add_servers_from_server: plan.config().add_servers_from_server,
@@ -79,7 +124,7 @@ impl ServerDescriptionPollKey {
 pub(super) async fn poll_server_descriptions(
     bind_ip: std::net::Ipv4Addr,
     mut server_connect_plan: watch::Receiver<Ed2kServerConnectPlan>,
-    state: Arc<RwLock<Ed2kServerState>>,
+    mut sessions: watch::Receiver<Option<PollSession>>,
     public_ip: ExternalReachability,
     poll_schedule: Arc<ServerUdpPollSchedule>,
     shutdown: Arc<AtomicBool>,
@@ -91,135 +136,169 @@ pub(super) async fn poll_server_descriptions(
         return;
     };
     let route = server_connect_plan.borrow().config().egress_route.clone();
-    let socket =
-        match bind_server_udp_socket(crate::networking::EgressBinding::new(bind_ip, route)).await {
-            Ok(socket) => socket,
-            Err(error) => {
-                warn!("server description poll disabled: {error}");
-                return;
-            }
-        };
+    let binding = crate::networking::EgressBinding::new(bind_ip, route);
+    let mut transport = StatusSocket::new(binding.clone());
+    let mut lists = PendingLists::default();
     let mut last_polled = None;
+    let mut resume_at = 0;
     let mut next_poll_at = Instant::now();
+    let mut next_request_at = Instant::now();
     'runtime: loop {
-        if task_cancel.is_cancelled() || shutdown.load(Ordering::Relaxed) {
+        if task_cancel.is_cancelled()
+            || shutdown.load(Ordering::Acquire)
+            || server_connect_plan.has_changed().is_err()
+            || sessions.has_changed().is_err()
+        {
             return;
         }
-        let plan = server_connect_plan.borrow_and_update().clone();
-        let state_snapshot = state.read().await.clone();
-        if !server_enabled.load(Ordering::SeqCst) || !state_snapshot.connected {
-            if !wait_for_poll_trigger(&mut server_connect_plan, &task_cancel).await {
-                return;
+        let selected = sessions.borrow_and_update().clone();
+        let Some(session) = selected.filter(|_| server_enabled.load(Ordering::SeqCst)) else {
+            transport.disconnect();
+            lists.clear();
+            tokio::select! {
+                _ = sessions.changed() => continue,
+                _ = server_connect_plan.changed() => continue,
+                () = task_cancel.cancelled() => return,
             }
-            continue;
-        }
+        };
+        let plan = server_connect_plan.borrow_and_update().clone();
+        let cursor = public_ip.public_ip_cursor();
+        // Watch clones keep the observed versions. The originals fence a
+        // result even when network I/O and a replacement are ready together.
+        let mut next_plan = server_connect_plan.clone();
+        let mut next_session = sessions.clone();
+        let changed = async {
+            tokio::select! {
+                _ = next_plan.changed() => {}
+                _ = next_session.changed() => {}
+                _ = public_ip.wait_for_public_ip_update(cursor) => {}
+                () = task_cancel.cancelled() => {}
+            }
+        };
+        tokio::pin!(changed);
+        let current = || {
+            !task_cancel.is_cancelled()
+                && !shutdown.load(Ordering::Acquire)
+                && server_enabled.load(Ordering::SeqCst)
+                && matches!(server_connect_plan.has_changed(), Ok(false))
+                && matches!(sessions.has_changed(), Ok(false))
+                && public_ip.public_ip_cursor() == cursor
+        };
         let configured_servers = match configured_server_entries(plan.config()) {
             Ok(servers) => servers,
             Err(error) => {
+                lists.clear();
                 warn!("server description poll skipped invalid live plan: {error}");
-                if !wait_for_poll_trigger(&mut server_connect_plan, &task_cancel).await {
-                    return;
-                }
+                changed.await;
                 continue;
             }
         };
-        let poll_key = ServerDescriptionPollKey::new(
-            &plan,
-            state_snapshot.session_generation,
-            public_ip.get(),
-            &configured_servers,
-        );
-        if last_polled.as_ref() == Some(&poll_key) && Instant::now() < next_poll_at {
-            if !wait_for_poll_trigger(&mut server_connect_plan, &task_cancel).await {
-                return;
-            }
+        // The new server can become visible before the old login retires.
+        // Never spend its first status interval under the previous selection.
+        if binding.route != plan.config().egress_route
+            || !super::loop_runtime::plan_allows_endpoint(
+                &plan,
+                &configured_servers,
+                &session.configured,
+            )
+        {
+            transport.disconnect();
+            lists.clear();
+            changed.await;
             continue;
         }
-        let probe_ip = poll_key.public_ip;
-        last_polled = Some(poll_key);
-        next_poll_at = Instant::now() + UDP_SERV_STAT_REASK_TIME;
-
-        for configured in configured_servers {
-            match observe_plan(&server_connect_plan) {
-                PlanObservation::Current => {}
-                PlanObservation::Changed => continue 'runtime,
-                PlanObservation::Closed => return,
-            }
-            let mut server = tokio::select! {
-                result = resolve_server_entry(&configured, bind_ip, plan.config()) => match result {
-                    Ok(server) => server,
-                    Err(error) => {
-                        debug!(
-                            "skipping server description poll for {}: {error}",
-                            configured.base_endpoint_text()
-                        );
-                        continue;
-                    }
-                },
-                changed = server_connect_plan.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    continue 'runtime;
-                }
-                () = wait_for_session_invalidation(
-                    &state,
-                    &server_enabled,
-                    &shutdown,
-                    state_snapshot.session_generation,
-                ) => continue 'runtime,
-                () = task_cancel.cancelled() => return,
-            };
-            if state_snapshot.endpoint == Some(server.base_endpoint()) {
+        let key =
+            ServerDescriptionPollKey::new(&plan, session.generation, cursor, &configured_servers);
+        if last_polled.as_ref() != Some(&key) || Instant::now() >= next_poll_at {
+            // Retire the old source port with its session or public address.
+            transport.disconnect();
+            lists.clear();
+            last_polled = Some(key);
+            resume_at = 0;
+            next_poll_at = Instant::now() + UDP_SERV_STAT_REASK_TIME;
+        }
+        // Core can publish a new plan for every reply. Keep the next
+        // unvisited row and pacing across metadata-only changes.
+        for (index, configured) in configured_servers.into_iter().enumerate().skip(resume_at) {
+            if configured
+                .base_endpoint_text()
+                .eq_ignore_ascii_case(&session.configured)
+            {
+                resume_at = index + 1;
                 continue;
             }
-            if public_ip.get() != probe_ip {
+            if Instant::now() < next_request_at || !lists.is_empty() {
+                tokio::select! {
+                    biased;
+                    () = &mut changed => continue 'runtime,
+                    open = lists.wait_until(next_request_at, &current, &events) => {
+                        if !open {
+                            return;
+                        }
+                    }
+                }
+            }
+            let resolution = tokio::select! {
+                biased;
+                () = &mut changed => continue 'runtime,
+                result = resolve_server_entry(&configured, bind_ip, plan.config()) => result,
+            };
+            if !current() {
+                continue 'runtime;
+            }
+            resume_at = index + 1;
+            let mut server = match resolution {
+                Ok(server) => server,
+                Err(error) => {
+                    debug!(
+                        "skipping server description poll for {}: {error}",
+                        configured.base_endpoint_text()
+                    );
+                    continue;
+                }
+            };
+            if session.endpoint == server.base_endpoint() {
+                continue;
+            }
+            let socket = match transport.get_or_bind().await {
+                Ok(socket) => socket,
+                Err(retry_at) => {
+                    resume_at = index;
+                    next_request_at = retry_at;
+                    continue 'runtime;
+                }
+            };
+            if !current() {
                 continue 'runtime;
             }
             if let Err(next) = poll_schedule.claim(
                 server.base_endpoint(),
                 Instant::now(),
-                probe_ip,
+                cursor.address,
                 server.udp_obfuscation_enabled,
             ) {
                 next_poll_at = next_poll_at.min(next);
                 continue;
             }
-
             let (transaction_events, mut transaction_inbox) = ed2k_server_list_event_channel();
+            let started = Instant::now();
             let result = tokio::select! {
-                result = poll_one_server(
-                    &socket,
-                    &mut server,
-                    || public_ip.get(),
-                    plan.config().add_servers_from_server,
-                    &transaction_events,
-                ) => result,
-                changed = server_connect_plan.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
+                biased;
+                () = &mut changed => {
+                    // List replies have no challenge. Retire this source port
+                    // even if the next plan happens to select the same server.
+                    transport.disconnect();
+                    next_request_at = started + SERVER_METADATA_PACING;
                     continue 'runtime;
-                }
-                () = wait_for_session_invalidation(
-                    &state,
-                    &server_enabled,
-                    &shutdown,
-                    state_snapshot.session_generation,
-                ) => continue 'runtime,
-                () = task_cancel.cancelled() => return,
+                },
+                result = poll_one_server(
+                    socket, &mut server, || public_ip.get(),
+                    plan.config().add_servers_from_server && lists.has_capacity(), &transaction_events,
+                ) => result,
             };
-            let current_state = state.read().await.clone();
-            match observe_plan(&server_connect_plan) {
-                PlanObservation::Current => {}
-                PlanObservation::Changed => continue 'runtime,
-                PlanObservation::Closed => return,
-            }
-            if !server_enabled.load(Ordering::SeqCst)
-                || !current_state.connected
-                || current_state.session_generation != state_snapshot.session_generation
-                || public_ip.get() != probe_ip
-            {
+            next_request_at = Instant::now() + SERVER_METADATA_PACING;
+            if !current() {
+                transport.disconnect();
                 continue 'runtime;
             }
             drop(transaction_events);
@@ -228,75 +307,33 @@ pub(super) async fn poll_server_descriptions(
                     return;
                 }
             }
-            if let Err(error) = result {
-                debug!(
-                    "server description poll failed for {}: {error}",
-                    server.base_endpoint()
-                );
-            }
-            tokio::select! {
-                () = tokio::time::sleep(SERVER_METADATA_PACING) => {}
-                changed = server_connect_plan.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    continue 'runtime;
+            match result {
+                Ok(PollCompletion::Complete) => {}
+                Ok(PollCompletion::AwaitingList(deadline)) => {
+                    // Only the unanswered list owns this port now. A later server
+                    // must not consume its reply or inherit its decryption key.
+                    let previous =
+                        std::mem::replace(&mut transport, StatusSocket::new(binding.clone()));
+                    lists.defer(previous, server, deadline);
                 }
-                () = wait_for_session_invalidation(
-                    &state,
-                    &server_enabled,
-                    &shutdown,
-                    state_snapshot.session_generation,
-                ) => continue 'runtime,
-                () = task_cancel.cancelled() => return,
+                Err(error) => {
+                    transport.disconnect();
+                    debug!(
+                        "server description poll failed for {}: {error}",
+                        server.base_endpoint()
+                    );
+                }
             }
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlanObservation {
-    Current,
-    Changed,
-    Closed,
-}
-
-fn observe_plan(server_connect_plan: &watch::Receiver<Ed2kServerConnectPlan>) -> PlanObservation {
-    match server_connect_plan.has_changed() {
-        Ok(false) => PlanObservation::Current,
-        Ok(true) => PlanObservation::Changed,
-        Err(_) => PlanObservation::Closed,
-    }
-}
-
-async fn wait_for_session_invalidation(
-    state: &Arc<RwLock<Ed2kServerState>>,
-    server_enabled: &AtomicBool,
-    shutdown: &AtomicBool,
-    expected_generation: u64,
-) {
-    loop {
-        let current_state = state.read().await;
-        if shutdown.load(Ordering::Relaxed)
-            || !server_enabled.load(Ordering::SeqCst)
-            || !current_state.connected
-            || current_state.session_generation != expected_generation
-        {
-            return;
+        tokio::select! {
+            biased;
+            () = &mut changed => {}
+            open = lists.wait_until(next_poll_at, &current, &events) => {
+                if !open {
+                    return;
+                }
+            }
         }
-        drop(current_state);
-        tokio::time::sleep(SERVER_CONNECTION_WAIT_POLL).await;
-    }
-}
-
-async fn wait_for_poll_trigger(
-    server_connect_plan: &mut watch::Receiver<Ed2kServerConnectPlan>,
-    task_cancel: &CancellationToken,
-) -> bool {
-    tokio::select! {
-        changed = server_connect_plan.changed() => changed.is_ok(),
-        () = task_cancel.cancelled() => false,
-        () = tokio::time::sleep(SERVER_CONNECTION_WAIT_POLL) => true,
     }
 }
 
@@ -306,7 +343,7 @@ async fn poll_one_server(
     current_public_ip: impl Fn() -> Option<Ipv4Addr>,
     add_servers_from_server: bool,
     events: &Ed2kServerListEventSender,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PollCompletion> {
     poll_one_server_with_timeouts(
         socket,
         server,
@@ -327,7 +364,7 @@ async fn poll_one_server_with_timeouts(
     events: &Ed2kServerListEventSender,
     crypt_timeout: Duration,
     response_timeout: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PollCompletion> {
     let public_ip = current_public_ip();
     if !server.entry.udp_key_is_valid_for(public_ip) {
         server.entry.udp_key = 0;
@@ -408,45 +445,33 @@ async fn poll_one_server_with_timeouts(
         obfuscation_port_udp: status.obfuscation_port_udp,
     });
 
-    if add_servers_from_server {
-        let list_result = async {
-            send_server_udp_list_request(socket, server).await?;
-            receive_response(
-                socket,
-                server,
-                OP_SERVER_LIST_RES,
-                None,
-                response_timeout,
-                |payload| Ok(Some(decode_server_list(payload))),
-            )
-            .await
-        }
-        .await;
-        match list_result {
-            Ok((discovered, _)) => {
-                if !discovered.is_empty() {
-                    let _ = events.send(Ed2kServerListEvent::DiscoveredServers(discovered));
-                }
+    let list_deadline = if add_servers_from_server {
+        match send_server_udp_list_request(socket, server).await {
+            Ok(()) => Some(Instant::now() + response_timeout),
+            Err(error) => {
+                debug!(
+                    "UDP server-list request failed for {}: {error}",
+                    server.base_endpoint()
+                );
+                None
             }
-            Err(error) => debug!(
-                "UDP server-list request failed for {}: {error}",
-                server.base_endpoint()
-            ),
         }
-    }
+    } else {
+        None
+    };
 
     anyhow::ensure!(
         current_public_ip() == public_ip,
         "server description address changed"
     );
     let description_challenge = send_server_udp_description_request(socket, server).await?;
-    let (metadata, description_evidence) = receive_response(
+    let (metadata, description_evidence, completion) = discovery::receive_description(
         socket,
         server,
-        OP_SERVER_DESC_RES,
-        None,
+        description_challenge,
         response_timeout,
-        |payload| decode_server_description_response(payload, description_challenge),
+        list_deadline,
+        events,
     )
     .await?;
     let _ = events.send(Ed2kServerListEvent::MetadataUpdated {
@@ -462,7 +487,7 @@ async fn poll_one_server_with_timeouts(
         version: metadata.version,
         auxiliary_ports: metadata.auxiliary_ports,
     });
-    Ok(())
+    Ok(completion)
 }
 
 async fn poll_ordinary_status(
@@ -499,15 +524,39 @@ async fn receive_response<T>(
     timeout: Duration,
     decode: impl Fn(&[u8]) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<(T, Ed2kServerUdpEvidence)> {
-    // WHY: a late reply can have the right opcode and server address. Keep
-    // waiting for the current challenge within the original response window.
-    tokio::time::timeout(timeout, async {
+    receive_until(
+        socket,
+        server,
+        decryption_key,
+        Instant::now() + timeout,
+        |opcode, payload| {
+            if opcode == expected_opcode {
+                decode(payload)
+            } else {
+                Ok(None)
+            }
+        },
+    )
+    .await
+}
+
+async fn receive_until<T>(
+    socket: &UdpSocket,
+    server: &ResolvedServerEntry,
+    decryption_key: Option<u32>,
+    deadline: Instant,
+    mut decode: impl FnMut(u8, &[u8]) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<(T, Ed2kServerUdpEvidence)> {
+    // A stale challenge or unrelated reply must not restart the window.
+    // Check the deadline even when datagrams are continuously ready.
+    tokio::time::timeout_at(deadline, async {
         loop {
+            anyhow::ensure!(Instant::now() < deadline, "response timed out");
             if let Some(packet) =
                 read_server_udp_packet_with_key(socket, server, decryption_key).await?
-                && packet.opcode == expected_opcode
+                && Instant::now() < deadline
                 && matches_detached_server_udp_peer(server, packet.evidence.peer())
-                && let Some(response) = decode(&packet.payload)?
+                && let Some(response) = decode(packet.opcode, &packet.payload)?
             {
                 return Ok((response, packet.evidence));
             }
@@ -519,6 +568,8 @@ async fn receive_response<T>(
 
 #[cfg(test)]
 mod tests {
+    mod discovery;
+
     use std::{
         net::{Ipv4Addr, SocketAddr},
         sync::{Arc, atomic::AtomicBool},
@@ -563,10 +614,14 @@ mod tests {
         packet
     }
 
+    const SELECTED_ENDPOINT: &str = "127.0.0.1:1";
+
     fn automatic_plan(endpoint: Option<String>) -> Ed2kServerConnectPlan {
         let config = Ed2kRuntimeConfig {
             obfuscation_enabled: false,
-            server_endpoints: endpoint.into_iter().collect(),
+            server_endpoints: std::iter::once(SELECTED_ENDPOINT.to_owned())
+                .chain(endpoint)
+                .collect(),
             ..Ed2kRuntimeConfig::default()
         };
         Ed2kServerConnectPlan::new(config, Ed2kServerConnectMode::Automatic)
@@ -599,6 +654,63 @@ mod tests {
             Ed2kStringEncoding::Utf8,
         );
         framed(OP_SERVER_DESC_RES, &payload)
+    }
+
+    #[tokio::test]
+    async fn detached_status_cannot_replace_a_confirmed_tcp_port_without_support() {
+        let (base_port, plain, _crypt) = bind_plain_and_crypt_ports().await;
+        let mut server = plain_server(base_port);
+        server.entry.obfuscation_port_tcp = 4777;
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (events, mut inbox) = ed2k_server_list_event_channel();
+        let responder = async {
+            let mut buffer = [0u8; 256];
+            let (len, addr) = plain.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(len, 6);
+            assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
+            let challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            let mut reply = status_reply(challenge, 123);
+            reply.resize(42, 0);
+            reply[36..38].copy_from_slice(&5565u16.to_le_bytes());
+            plain.send_to(&reply, addr).await.unwrap();
+            let (_, addr) = plain.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_SERVER_DESC_REQ]);
+            let challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
+            plain
+                .send_to(&tagged_description_reply(challenge, "Server"), addr)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                poll_one_server_with_timeouts(
+                    &client,
+                    &mut server,
+                    || None,
+                    false,
+                    &events,
+                    Duration::from_secs(1),
+                    Duration::from_secs(1)
+                ),
+                responder
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(server.entry.obfuscation_port_tcp, 4777);
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Ed2kServerListEvent::StatusUpdated {
+                users: 123,
+                obfuscation_port_tcp: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Ed2kServerListEvent::MetadataUpdated { .. }
+        ));
     }
 
     #[tokio::test]
@@ -805,12 +917,7 @@ mod tests {
         let added_udp_peer = added.local_addr().unwrap();
         let (plan_sender, plan_receiver) =
             watch::channel(automatic_plan(Some(format!("127.0.0.1:{removed_port}"))));
-        let state = Arc::new(RwLock::new(Ed2kServerState {
-            endpoint: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
-            connected: true,
-            session_generation: 7,
-            ..Ed2kServerState::default()
-        }));
+        let (_owner, selected) = selected_poll_session();
         let shutdown = Arc::new(AtomicBool::new(false));
         let server_enabled = Arc::new(AtomicBool::new(true));
         let (events, mut inbox) = ed2k_server_list_event_channel();
@@ -818,7 +925,7 @@ mod tests {
         let poller = tokio::spawn(poll_server_descriptions(
             Ipv4Addr::LOCALHOST,
             plan_receiver,
-            Arc::clone(&state),
+            selected,
             crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
             Arc::default(),
             Arc::clone(&shutdown),
@@ -827,6 +934,7 @@ mod tests {
             task_cancel.clone(),
         ));
 
+        let started = Instant::now();
         let mut buffer = [0u8; 256];
         let (removed_len, _) =
             tokio::time::timeout(Duration::from_secs(1), removed.recv_from(&mut buffer))
@@ -838,7 +946,7 @@ mod tests {
 
         plan_sender.send_replace(automatic_plan(None));
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), inbox.recv())
+            tokio::time::timeout(Duration::from_millis(350), inbox.recv())
                 .await
                 .is_err()
         );
@@ -846,6 +954,10 @@ mod tests {
         let added_responder = tokio::spawn(async move {
             let mut buffer = [0u8; 256];
             let (status_len, client) = added.recv_from(&mut buffer).await.unwrap();
+            assert!(
+                started.elapsed() >= SERVER_METADATA_PACING,
+                "replacing the plan must not bypass request pacing"
+            );
             assert_eq!(status_len, 6);
             assert_eq!(buffer[..2], [OP_EDONKEYPROT, OP_GLOBSERVSTATREQ]);
             let challenge = u32::from_le_bytes(buffer[2..6].try_into().unwrap());
@@ -942,12 +1054,7 @@ mod tests {
         let (base_port, server, _crypt) = bind_plain_and_crypt_ports().await;
         let endpoint = format!("127.0.0.1:{base_port}");
         let (plan_sender, plan_receiver) = watch::channel(automatic_plan(Some(endpoint.clone())));
-        let state = Arc::new(RwLock::new(Ed2kServerState {
-            endpoint: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 1))),
-            connected: true,
-            session_generation: 7,
-            ..Ed2kServerState::default()
-        }));
+        let (owner, selected) = selected_poll_session();
         let shutdown = Arc::new(AtomicBool::new(false));
         let server_enabled = Arc::new(AtomicBool::new(true));
         let (events, mut inbox) = ed2k_server_list_event_channel();
@@ -955,7 +1062,7 @@ mod tests {
         let poller = tokio::spawn(poll_server_descriptions(
             Ipv4Addr::LOCALHOST,
             plan_receiver,
-            Arc::clone(&state),
+            selected,
             crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
             Arc::default(),
             Arc::clone(&shutdown),
@@ -1009,7 +1116,7 @@ mod tests {
 
         let updated_config = Ed2kRuntimeConfig {
             obfuscation_enabled: false,
-            server_endpoints: vec![endpoint],
+            server_endpoints: vec![SELECTED_ENDPOINT.to_owned(), endpoint],
             server_entries: vec![Ed2kServerEntry {
                 host: Ipv4Addr::LOCALHOST.to_string(),
                 port: base_port,
@@ -1032,7 +1139,7 @@ mod tests {
                 .is_err(),
             "learned metadata must not schedule an immediate duplicate poll"
         );
-        state.write().await.session_generation += 1;
+        owner.send_modify(|active| active.as_mut().unwrap().generation += 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(250), server.recv_from(&mut buffer))
                 .await
@@ -1262,5 +1369,321 @@ mod tests {
             inbox.try_recv().unwrap(),
             Ed2kServerListEvent::MetadataUpdated { .. }
         ));
+    }
+
+    fn selected_poll_session() -> (
+        watch::Sender<Option<PollSession>>,
+        watch::Receiver<Option<PollSession>>,
+    ) {
+        watch::channel(Some(PollSession {
+            generation: 7,
+            endpoint: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            configured: SELECTED_ENDPOINT.to_owned(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_session_retires_only_its_own_generation() {
+        let (sessions, mut selected) = watch::channel(None);
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let old = PollSessionLease::admit(&sessions, 7, endpoint, SELECTED_ENDPOINT.to_owned());
+        let current = PollSessionLease::admit(&sessions, 8, endpoint, SELECTED_ENDPOINT.to_owned());
+        assert_eq!(selected.borrow_and_update().as_ref().unwrap().generation, 8);
+        drop(old);
+        assert!(!selected.has_changed().unwrap());
+        drop(current);
+        selected.changed().await.unwrap();
+        assert!(selected.borrow().is_none());
+    }
+
+    async fn receive_probe(server: &UdpSocket, opcode: u8) -> (u32, SocketAddr) {
+        let mut packet = [0; 64];
+        let (len, client) =
+            tokio::time::timeout(Duration::from_secs(3), server.recv_from(&mut packet))
+                .await
+                .expect("expected a server metadata probe")
+                .unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(packet[..2], [OP_EDONKEYPROT, opcode]);
+        (u32::from_le_bytes(packet[2..6].try_into().unwrap()), client)
+    }
+
+    async fn answer_metadata_poll(server: &UdpSocket, name: &str) {
+        let (status, client) = receive_probe(server, OP_GLOBSERVSTATREQ).await;
+        server
+            .send_to(&status_reply(status, 123), client)
+            .await
+            .unwrap();
+        let (description, target) = receive_probe(server, OP_SERVER_DESC_REQ).await;
+        assert_eq!(target, client);
+        server
+            .send_to(&tagged_description_reply(description, name), target)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_idle_waits_for_real_deadlines() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (_plan, receiver) = watch::channel(automatic_plan(None));
+        let (_owner, selected) = selected_poll_session();
+        let (events, _inbox) = ed2k_server_list_event_channel();
+        let cancel = CancellationToken::new();
+        let poll = poll_server_descriptions(
+            Ipv4Addr::LOCALHOST,
+            receiver,
+            selected,
+            crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
+            Arc::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Some(events),
+            cancel.clone(),
+        );
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&polls);
+        let task = tokio::spawn(async move {
+            tokio::pin!(poll);
+            std::future::poll_fn(move |cx| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                poll.as_mut().poll(cx)
+            })
+            .await;
+        });
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        let start = polls.load(Ordering::Relaxed);
+        assert!(start > 0 && !task.is_finished());
+        for _ in 0..600 {
+            tokio::time::advance(Duration::from_millis(101)).await;
+            tokio::task::yield_now().await;
+        }
+        let idle = polls.load(Ordering::Relaxed) - start;
+        assert_eq!(idle, 0, "additional task polls during 60.6 s of idle time");
+        tokio::time::advance(UDP_SERV_STAT_REASK_TIME).await;
+        tokio::task::yield_now().await;
+        assert!(
+            polls.load(Ordering::Relaxed) > start,
+            "the regular recheck is still due"
+        );
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_relearns_first_server_without_skipping_second() {
+        let (first, one, _one_crypt) = bind_plain_and_crypt_ports().await;
+        let (second, two, _two_crypt) = bind_plain_and_crypt_ports().await;
+        let mut config = Ed2kRuntimeConfig {
+            obfuscation_enabled: false,
+            server_endpoints: vec![
+                SELECTED_ENDPOINT.to_owned(),
+                format!("127.0.0.1:{first}"),
+                format!("127.0.0.1:{second}"),
+            ],
+            ..Ed2kRuntimeConfig::default()
+        };
+        let (plan, receiver) = watch::channel(Ed2kServerConnectPlan::new(
+            config.clone(),
+            Ed2kServerConnectMode::Automatic,
+        ));
+        let (_owner, selected) = selected_poll_session();
+        let (events, mut inbox) = ed2k_server_list_event_channel();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(poll_server_descriptions(
+            Ipv4Addr::LOCALHOST,
+            receiver,
+            selected,
+            crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
+            Arc::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Some(events),
+            cancel.clone(),
+        ));
+        answer_metadata_poll(&one, "First").await;
+        for expected in ["First", "Second"] {
+            let status = tokio::time::timeout(Duration::from_secs(1), inbox.recv())
+                .await
+                .unwrap();
+            assert!(matches!(
+                status,
+                Some(Ed2kServerListEvent::StatusUpdated { users: 123, .. })
+            ));
+            let metadata = tokio::time::timeout(Duration::from_secs(1), inbox.recv())
+                .await
+                .unwrap();
+            assert!(
+                matches!(metadata, Some(Ed2kServerListEvent::MetadataUpdated {
+                name: Some(name), description: Some(description), ..
+            }) if name == expected && description == "Public été")
+            );
+            if expected == "First" {
+                // Core republishes the plan after learning metadata from this same pass.
+                config.server_entries.push(Ed2kServerEntry {
+                    host: "127.0.0.1".into(),
+                    port: first,
+                    name: Some(expected.into()),
+                    ..Ed2kServerEntry::default()
+                });
+                plan.send_replace(Ed2kServerConnectPlan::new(
+                    config.clone(),
+                    Ed2kServerConnectMode::Automatic,
+                ));
+                answer_metadata_poll(&two, "Second").await;
+            }
+        }
+        let mut packet = [0; 64];
+        assert!(
+            matches!(one.try_recv_from(&mut packet), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_rejects_reply_after_public_address_round_trip() {
+        let (port, server, _crypt) = bind_plain_and_crypt_ports().await;
+        let (_plan, receiver) = watch::channel(automatic_plan(Some(format!("127.0.0.1:{port}"))));
+        let (_owner, selected) = selected_poll_session();
+        let authority = crate::reachability::ReachabilityRuntimeAuthority::new();
+        let runtime = authority.begin_runtime();
+        let writer = runtime.writer();
+        let first = Ipv4Addr::new(198, 51, 100, 10);
+        writer.set_fallback_public_ip(first);
+        let (events, mut inbox) = ed2k_server_list_event_channel();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(poll_server_descriptions(
+            Ipv4Addr::LOCALHOST,
+            receiver,
+            selected,
+            authority.reader(),
+            Arc::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Some(events),
+            cancel.clone(),
+        ));
+        let (challenge, client) = receive_probe(&server, OP_GLOBSERVSTATREQ).await;
+        server
+            .send_to(&status_reply(challenge, 123), client)
+            .await
+            .unwrap();
+        let (description, target) = receive_probe(&server, OP_SERVER_DESC_REQ).await;
+        // No yield between the two changes. Comparing just the final address loses the replacement.
+        writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 11));
+        writer.set_fallback_public_ip(first);
+        server
+            .send_to(&tagged_description_reply(description, "Retired"), target)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), inbox.recv())
+                .await
+                .is_err(),
+            "neither the buffered status nor the description belongs to the new route"
+        );
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_waits_out_an_unavailable_route_without_claiming_a_probe() {
+        let (port, server, _crypt) = bind_plain_and_crypt_ports().await;
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let config = Ed2kRuntimeConfig {
+            server_endpoints: vec![SELECTED_ENDPOINT.to_owned(), endpoint.to_string()],
+            egress_route: crate::networking::EgressRoute::UnavailableInterface,
+            obfuscation_enabled: false,
+            ..Ed2kRuntimeConfig::default()
+        };
+        let (_plan, receiver) = watch::channel(Ed2kServerConnectPlan::new(
+            config,
+            Ed2kServerConnectMode::Automatic,
+        ));
+        let (_owner, selected) = selected_poll_session();
+        let (events, _inbox) = ed2k_server_list_event_channel();
+        let schedule = Arc::new(ServerUdpPollSchedule::default());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(poll_server_descriptions(
+            Ipv4Addr::LOCALHOST,
+            receiver,
+            selected,
+            crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
+            Arc::clone(&schedule),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Some(events),
+            cancel.clone(),
+        ));
+        let mut packet = [0; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), server.recv_from(&mut packet))
+                .await
+                .is_err()
+        );
+        assert!(
+            !task.is_finished(),
+            "a local bind failure cannot disable the poller"
+        );
+        cancel.cancel();
+        task.await.unwrap();
+        assert!(
+            schedule
+                .claim(endpoint, Instant::now(), None, false)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_poll_waits_for_a_login_eligible_under_the_replacement_plan() {
+        let (port, server, _crypt) = bind_plain_and_crypt_ports().await;
+        let other = format!("127.0.0.1:{port}");
+        let active = "127.0.0.1:1".to_owned();
+        let config = |server_endpoints| Ed2kRuntimeConfig {
+            obfuscation_enabled: false,
+            server_endpoints,
+            ..Ed2kRuntimeConfig::default()
+        };
+        // The poller may observe the new directory before the TCP supervisor
+        // retires the previous login. It cannot use that login for this plan.
+        let (plan, receiver) = watch::channel(Ed2kServerConnectPlan::new(
+            config(vec![other.clone()]),
+            Ed2kServerConnectMode::Manual,
+        ));
+        let (_owner, selected) = selected_poll_session();
+        let (events, _inbox) = ed2k_server_list_event_channel();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(poll_server_descriptions(
+            Ipv4Addr::LOCALHOST,
+            receiver,
+            selected,
+            crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
+            Arc::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            Some(events),
+            cancel.clone(),
+        ));
+        let mut buffer = [0; 64];
+        tokio::time::timeout(Duration::from_millis(150), server.recv_from(&mut buffer))
+            .await
+            .expect_err("a removed login cannot issue a detached probe");
+        let both = config(vec![active.clone(), other.clone()]);
+        plan.send_replace(Ed2kServerConnectPlan::new(
+            both.clone(),
+            Ed2kServerConnectMode::Directed(other),
+        ));
+        tokio::time::timeout(Duration::from_millis(150), server.recv_from(&mut buffer))
+            .await
+            .expect_err("the login is still listed but no longer selected");
+        plan.send_replace(Ed2kServerConnectPlan::new(
+            both,
+            Ed2kServerConnectMode::Directed(active),
+        ));
+        answer_metadata_poll(&server, "Available").await;
+        cancel.cancel();
+        task.await.unwrap();
     }
 }

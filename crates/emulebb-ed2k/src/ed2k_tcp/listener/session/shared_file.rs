@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -18,7 +18,7 @@ use crate::{
     },
     ed2k_transfer::{
         ED2K_LEGACY_FILE_SIZE_MAX, ED2K_PART_SIZE, Ed2kSharedEntry, Ed2kTransferRuntime,
-        Ed2kUploadPeerIdentity,
+        Ed2kUploadPeerIdentity, ShareMembershipRevision,
     },
 };
 
@@ -31,6 +31,9 @@ use super::super::super::codec::{
     encode_hashset_answer, encode_hashset_answer2, encode_multipacket_answer,
     encode_multipacket_ext2_answer, encode_request_filename_answer,
 };
+
+mod partial_sources;
+use partial_sources::source_exchange_peers_excluding;
 
 const SOURCE_EXCHANGE_RARE_FILE_MAX_SOURCES: usize = 50;
 const SOURCE_EXCHANGE_RARE_REASK_INTERVAL: Duration = Duration::from_secs(40 * 60);
@@ -109,12 +112,32 @@ impl SourceExchangeRequester {
 /// Stock keeps this on the upload-client object and consults it when choosing
 /// useful SX peers. The complete-source count is retained alongside the bitmap
 /// because both fields belong to the same extended-request state update.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(in crate::ed2k_tcp) struct RequesterFileState {
     pub(super) file_hash: Ed2kHash,
     pub(super) part_status: Option<Vec<bool>>,
     pub(super) complete_source_count: u16,
     pub(super) pending_observation: bool,
+    pub(super) observation: Option<(Instant, ShareMembershipRevision)>,
+}
+
+/// Stamp the received request before file lookup or an upload-queue wait.
+/// A later attachment cannot extend the age of these bits or move them
+/// across a withdrawal. Skip this optional estimate on catalog contention.
+fn requester_observation(
+    runtime: &Ed2kTransferRuntime,
+    file: &Ed2kHash,
+    version: u8,
+) -> Option<(Instant, ShareMembershipRevision)> {
+    if version == 0 {
+        return None;
+    }
+    let catalog = runtime.shared_catalog();
+    let catalog = catalog.try_read().ok()?;
+    catalog
+        .entry_by_hash(file)
+        .filter(|entry| entry.verified_complete)
+        .map(|_| (Instant::now(), catalog.source_membership_revision()))
 }
 
 impl RequesterFileState {
@@ -163,6 +186,8 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
         Err(error) => return Err(error.into()),
     };
     let requested = requested_identifier.file_hash;
+    let observation =
+        requester_observation(transfer_runtime, &requested, peer.extended_requests_version);
     let Some(shared) = transfer_runtime
         .local_file_request_entry(&requested)
         .await?
@@ -211,6 +236,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_ext2_request(
                     part_status: ext_info.part_status,
                     complete_source_count: ext_info.complete_source_count,
                     pending_observation: true,
+                    observation: observation.clone(),
                 });
                 include_filename = true;
             }
@@ -316,6 +342,8 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
     } else {
         None
     };
+    let observation =
+        requester_observation(transfer_runtime, &requested, peer.extended_requests_version);
     let Some(shared) = transfer_runtime
         .local_file_request_entry(&requested)
         .await?
@@ -364,6 +392,7 @@ pub(in crate::ed2k_tcp) async fn handle_multipacket_request(
                     part_status: ext_info.part_status,
                     complete_source_count: ext_info.complete_source_count,
                     pending_observation: true,
+                    observation: observation.clone(),
                 });
                 include_filename = true;
             }
@@ -482,6 +511,8 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
     description: &mut UploadFileDescription,
 ) -> Result<Option<Ed2kHash>> {
     let requested = decode_file_hash_payload(payload)?;
+    let observation =
+        requester_observation(transfer_runtime, &requested, peer.extended_requests_version);
     let Some(shared) = transfer_runtime
         .local_file_request_entry(&requested)
         .await?
@@ -518,6 +549,7 @@ pub(in crate::ed2k_tcp) async fn handle_request_filename(
         part_status: ext_info.part_status,
         complete_source_count: ext_info.complete_source_count,
         pending_observation: true,
+        observation,
     });
     let reply =
         encode_request_filename_answer(&requested, &shared.display_name, peer.string_encoding)?;
@@ -568,15 +600,18 @@ pub(in crate::ed2k_tcp) async fn handle_hashset_request(
     payload: &[u8],
 ) -> Result<Option<Ed2kHash>> {
     let requested = decode_exact_file_hash_payload(payload, "OP_HASHSETREQUEST")?;
-    let reply = if transfer_runtime.local_entry(&requested).await?.is_some() {
-        if let Some(hashset) = transfer_runtime.md4_hashset(&requested).await? {
-            encode_hashset_answer(&requested, &hashset)?
-        } else {
-            encode_file_req_ans_nofil(&requested)
-        }
-    } else {
-        encode_file_req_ans_nofil(&requested)
+    let Some(view) = transfer_runtime
+        .local_upload_serving_view(&requested)
+        .await?
+    else {
+        // A withdrawal or temporary publication fence is not evidence for
+        // the remote peer's dead-source list. Leave this connection usable.
+        return Ok(None);
     };
+    let Some(hashset) = view.md4_parts()? else {
+        return Ok(None);
+    };
+    let reply = encode_hashset_answer(&requested, &hashset)?;
     transport
         .write_all_diagnostic("listener", peer_addr, "hashset_request", &reply)
         .await
@@ -593,32 +628,32 @@ pub(in crate::ed2k_tcp) async fn handle_hashset_request2(
     let (requested_identifier, request_options) = decode_hashset_request2(payload)?;
     let requested = requested_identifier.file_hash;
     if !request_options.has_known_request() {
-        return Ok(Some(requested));
+        return Ok(None);
     }
-    let reply = if let Some(shared) = transfer_runtime.local_entry(&requested).await? {
-        let shared_identifier = Ed2kFileIdentifier::from_shared_entry(&shared)?;
-        if !shared_identifier.matches_relaxed(&requested_identifier) {
-            encode_file_req_ans_nofil(&requested)
-        } else {
-            let md4_hashset = if request_options.request_md4 {
-                transfer_runtime.md4_hashset(&requested).await?
-            } else {
-                None
-            };
-            let aich_hashset = if request_options.request_aich {
-                transfer_runtime.aich_hashset(&requested).await?
-            } else {
-                None
-            };
-            encode_hashset_answer2(
-                &shared_identifier,
-                md4_hashset.as_deref(),
-                aich_hashset.as_ref(),
-            )?
-        }
-    } else {
-        encode_file_req_ans_nofil(&requested)
+    // Resolve identifier and requested sections against one admission. A
+    // competing reload cannot splice together separate views of the file.
+    let Some(view) = transfer_runtime
+        .local_upload_serving_view(&requested)
+        .await?
+    else {
+        return Ok(None);
     };
+    let shared_identifier =
+        Ed2kFileIdentifier::from_shared_entry(&Ed2kSharedEntry::from_serving_view(&view))?;
+    if !shared_identifier.matches_relaxed(&requested_identifier) {
+        return Ok(None);
+    }
+    let md4 = if request_options.request_md4 {
+        view.md4_parts()?
+    } else {
+        None
+    };
+    let aich = if request_options.request_aich {
+        view.aich_parts()?
+    } else {
+        None
+    };
+    let reply = encode_hashset_answer2(&shared_identifier, md4.as_deref(), aich.as_ref())?;
     transport
         .write_all_diagnostic("listener", peer_addr, "hashset_request", &reply)
         .await
@@ -907,114 +942,6 @@ fn source_is_useful_to_requester(
             .any(|(source_has, requester_has)| *source_has && !*requester_has)
 }
 
-async fn source_exchange_peers_excluding(
-    transfer_runtime: &Ed2kTransferRuntime,
-    requested: &Ed2kHash,
-    version: u8,
-    requester: Option<SourceExchangeRequester>,
-    requester_part_status: Option<&[bool]>,
-) -> Result<Vec<SourceExchangePeer>> {
-    let requested_hex = requested.to_string();
-    let Some(token) = transfer_runtime
-        .resolve_protocol_job(&requested_hex)
-        .await?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut peers = Vec::with_capacity(MAX_SOURCE_EXCHANGE_ENTRIES);
-    let mut live = HashMap::new();
-    transfer_runtime.visit_live_source_protocol(token, |endpoint, user_hash, options, bitmap| {
-        let IpAddr::V4(ip) = endpoint.ip() else {
-            return true;
-        };
-        if !source_exchange_eligible(ip, endpoint.port()) {
-            return true;
-        }
-        live.insert(
-            (ip, endpoint.port()),
-            source_is_useful_to_requester(requester_part_status, bitmap)
-                .then_some((user_hash, options)),
-        );
-        true
-    });
-    let mut after = 0;
-    while peers.len() < MAX_SOURCE_EXCHANGE_ENTRIES {
-        let page = transfer_runtime
-            .download_source_endpoints_after(token, after, 256)
-            .await?;
-        if page.is_empty() {
-            break;
-        }
-        for entry in &page {
-            after = entry.id;
-            let server = match entry.route {
-                Some(MetadataDownloadSourceRoute::DirectWithServer(server)) => Some(server),
-                Some(MetadataDownloadSourceRoute::ServerLowId { .. }) => continue,
-                None => None,
-            };
-            if !source_exchange_eligible(entry.ip, entry.tcp_port) {
-                continue;
-            }
-            let (user_hash, connect_options) = match live.remove(&(entry.ip, entry.tcp_port)) {
-                Some(Some((hash, options))) => {
-                    (hash.or(entry.user_hash), options.or(entry.connect_options))
-                }
-                Some(None) => continue,
-                None => (entry.user_hash, entry.connect_options),
-            };
-            if transfer_runtime.is_client_banned(Some(entry.ip), user_hash.as_ref())
-                || requester.is_some_and(|requester| {
-                    requester.excludes((entry.ip, entry.tcp_port), user_hash)
-                })
-            {
-                continue;
-            }
-            let peer = SourceExchangePeer {
-                ip: entry.ip.octets(),
-                low_client_id: None,
-                tcp_port: entry.tcp_port,
-                server_ip: server.map_or(0, |addr| u32::from_le_bytes(addr.ip().octets())),
-                server_port: server.map_or(0, |addr| addr.port()),
-                user_hash,
-                connect_options,
-            };
-            // WHY: a persisted endpoint may lack the identity required by
-            // this SX version. Only encodable entries consume reply capacity.
-            if !peer.can_advertise(version) {
-                continue;
-            }
-            peers.push(peer);
-            if peers.len() == MAX_SOURCE_EXCHANGE_ENTRIES {
-                break;
-            }
-        }
-    }
-    peers.extend(
-        live.into_iter()
-            .filter_map(|((ip, tcp_port), status)| {
-                let (user_hash, connect_options) = status?;
-                if transfer_runtime.is_client_banned(Some(ip), user_hash.as_ref())
-                    || requester
-                        .is_some_and(|requester| requester.excludes((ip, tcp_port), user_hash))
-                {
-                    return None;
-                }
-                Some(SourceExchangePeer {
-                    ip: ip.octets(),
-                    low_client_id: None,
-                    tcp_port,
-                    server_ip: 0,
-                    server_port: 0,
-                    user_hash,
-                    connect_options,
-                })
-            })
-            .filter(|peer| peer.can_advertise(version))
-            .take(MAX_SOURCE_EXCHANGE_ENTRIES.saturating_sub(peers.len())),
-    );
-    Ok(peers)
-}
-
 pub(in crate::ed2k_tcp) async fn handle_aich_file_hash_request(
     transfer_runtime: &Ed2kTransferRuntime,
     transport: &mut Ed2kTransport,
@@ -1089,6 +1016,9 @@ async fn send_nofile(
         .await
         .with_context(|| format!("failed to send OP_FILEREQANSNOFIL to {peer_addr}"))
 }
+
+#[cfg(test)]
+mod partial_sources_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1235,6 +1165,42 @@ mod tests {
                 vec![true, false],
             ));
         }
+        // Even with live payload, HELLO and bitmap evidence, neither
+        // callback owner may enter an SX2 answer as a direct peer.
+        use crate::ed2k_transfer::{DownloadActivityPeer, DownloadRouteSource};
+        for (owner, id) in [
+            (DownloadRouteSource::KadLowId([0x61; 16]), 0x61),
+            (
+                DownloadRouteSource::ServerLowId {
+                    server: SocketAddr::from((address(6), 4661)),
+                    client_id: 42,
+                },
+                0x62,
+            ),
+        ] {
+            let socket = SocketAddr::from((address(id), 52000));
+            let peer = DownloadActivityPeer::new(owner, socket);
+            runtime.note_download_source_bytes(job.token, peer, Some([id; 16]), Some(3), 1024);
+            assert!(runtime.note_download_source_part_bitmap_at(
+                job.token,
+                owner,
+                Some([id; 16]),
+                Some(3),
+                vec![true, false],
+                std::time::Instant::now()
+            ));
+            assert!(
+                runtime
+                    .queued_source_bitmap(job.token, socket, [id; 16])
+                    .is_none()
+            );
+            runtime.with_live_download_source_stats(job.token, owner, |source| {
+                let source = source.unwrap();
+                assert!(source.transferring);
+                assert_eq!(source.available_parts, 1);
+            });
+        }
+        assert_eq!(runtime.live_download_source_count(job.token), 4);
         // The stale hash on a recorded endpoint cannot ban a different live peer.
         runtime.ban_client(None, Some([0x42; 16]));
         let requester = SourceExchangeRequester {
@@ -1432,6 +1398,7 @@ mod tests {
                     part_status: Some(vec![marker == 0x22]),
                     complete_source_count: 0,
                     pending_observation: true,
+                    observation: requester_observation(&runtime, &hash, 2),
                 });
             }
             let _reply = queue
@@ -1464,6 +1431,7 @@ mod tests {
             part_status: Some(vec![false]),
             complete_source_count: 0,
             pending_observation: true,
+            observation: None,
         };
         let v2 = source_exchange_peers(&runtime, &hash, &shared, 2, requester, Some(&request))
             .await
@@ -1495,6 +1463,24 @@ mod tests {
         classic.push(0x07);
         let v4_packet = encode_answer_sources2(&hash, 4, &[source]).unwrap();
         assert_eq!(&v4_packet[25..], classic);
+
+        // The connected uploader reports the only additional complete copy.
+        // The other requester's empty map cannot raise this file's estimate.
+        let catalog = runtime.shared_catalog();
+        let files = [(shared.file_hash.as_str(), shared.file_size)];
+        {
+            let view = catalog.read().await;
+            assert_eq!(
+                runtime.keyword_complete_sources(&view, &files).unwrap(),
+                [2]
+            );
+        }
+        runtime.ban_client(Some(uploader), None);
+        let view = catalog.read().await;
+        assert_eq!(
+            runtime.keyword_complete_sources(&view, &files).unwrap(),
+            [1]
+        );
     }
 
     #[test]
@@ -1539,6 +1525,7 @@ mod tests {
             part_status: Some(vec![true, false]),
             complete_source_count: 17,
             pending_observation: true,
+            observation: None,
         };
 
         assert_eq!(

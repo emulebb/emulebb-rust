@@ -21,7 +21,7 @@ import tomllib
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 from urllib.parse import quote, unquote
 
 
@@ -31,6 +31,13 @@ ROOT = Path(__file__).resolve().parents[1]
 GITHUB_RELEASE_BODY_CHAR_LIMIT = 125_000
 GITHUB_RELEASE_BODY_SOFT_LIMIT = 110_000
 PUBLIC_RELEASE_CHANNELS = frozenset({"beta", "nightly", "stable"})
+# Optional until shipped. A selected CPU needs every same-run proof.
+_STABLE_GNU_ADDITIONS = {
+    "armv7": "ARMv7 hard-float (armhf)",
+    "riscv64": "RISC-V 64-bit (RV64GC)",
+    "ppc64le": "PowerPC64 little-endian (ppc64le)",
+    "i686": "x86 32-bit (i686)",
+}
 OCI_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -63,6 +70,13 @@ def expected_native_bsd_deferral(version: str) -> dict[str, str]:
     """Select only the OpenBSD ARM64 exceptions approved for a specific release."""
     reason = OPENBSD_ARM64_DEFERRALS.get(version)
     return {"openbsd-arm64": reason} if reason else {}
+
+
+ANDROID_STANDALONES = {
+    "arm64-v8a": "ARM64 · most phones and tablets",
+    "armeabi-v7a": "32-bit ARM · older devices and TVs",
+    "x86_64": "Intel or AMD 64-bit",
+}
 
 
 def android_version_code(now: datetime | None = None) -> int:
@@ -473,12 +487,28 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
     # WHY: Builder has already validated the candidate manifest and package
     # proofs. Render its verified public filenames independently of evidence keys.
     apk = stem + "android-universal.apk"
+    standalones = {stem + f"android-{abi}.apk": (abi, label) for abi, label in ANDROID_STANDALONES.items()}
+    android_apks = {name for name in names if name.startswith(stem + "android-") and name.endswith(".apk")}
+    if android_apks - {apk} and (android_apks != {apk, *standalones} or data.get("apkUniversalApi28") is not True):
+        raise RuntimeError("Android downloads require a universal APK and all three matching standalone APKs")
     if apk in names:
-        apk_heading = native_heading if public_release else "Android application"
-        apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
-                        else "Android 12+ · ARM64 and x86_64")
-        groups.setdefault(apk_heading, []).append((apk_platform, link(apk, "Signed universal APK")))
-        payloads.add(apk)
+        sizes = {item["name"]: item.get("sizeBytes") for item in data["artifacts"]}
+
+        def apk_link(name: str, label: str) -> str:
+            size = sizes[name]
+            suffix = f" ({size / 1_000_000:.1f} MB)" if type(size) is int and size > 0 else ""
+            return link(name, label) + suffix
+
+        rows = groups.setdefault(native_heading if public_release else "Android application", [])
+        if len(android_apks) > 1:
+            for name, (abi, label) in standalones.items():
+                rows.append((f"Android 9+ · {label}", apk_link(name, f"{abi} APK")))
+            rows.append(("Android 9+ · unsure which to choose?", apk_link(apk, "Signed universal APK")))
+        else:
+            apk_platform = ("Android 9+ · ARMv7, ARM64 and x86_64" if data.get("apkUniversalApi28") is True
+                            else "Android 12+ · ARM64 and x86_64")
+            rows.append((apk_platform, apk_link(apk, "Signed universal APK")))
+        payloads.update(android_apks)
     native_archive = re.compile(re.escape(stem) + r"android-([a-z0-9_]+(?:-[a-z0-9_]+)*)\.tar\.zst")
     android = [(match[1], name) for name in sorted(names) if (match := native_archive.fullmatch(name))]
     if android:
@@ -537,6 +567,9 @@ def release_download_guidance(data: dict, layout: dict, candidate_name: str, *,
         "windows-x86": (("Windows 10 32-bit (x86) · native guest smoke", stem + "windows-x86.zip"),),
         "gnu-s390x": (("IBM Z (s390x) · GNU/Linux portable archive · native guest lifecycle", stem + "linux-s390x-gnu.tar.zst"),),
         "gnu-loong64": (("LoongArch64 · GNU/Linux portable archive · native guest lifecycle", stem + "linux-loong64-gnu.tar.zst"),),
+        **{f"gnu-{cpu}": ((f"{label} · GNU/Linux portable archive · full-system guest lifecycle",
+                           stem + f"linux-{cpu}-gnu.tar.zst"),)
+           for cpu, label in _STABLE_GNU_ADDITIONS.items()},
         "scoop": (("Windows · Scoop · x64 and ARM64 clean install and lifecycle smoke", stem + "scoop.json"),),
     }
     for lane, downloads in optional_downloads.items():
@@ -714,6 +747,20 @@ def release_finalization_lock(release_dir: Path):
             release()
 
 
+_BASE_PORTS = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"}
+
+
+def stable_distributions(version: str) -> set[str]:
+    """Carry forward previously shipped distributions, including restored packages."""
+    lanes = _BASE_PORTS | {"nas", "compose"}
+    if version not in {"0.1.0", "0.1.1"}:
+        lanes.update({
+            "alpine-aarch64", "alpine-x86_64", "arch", "fedora-aarch64",
+            "fedora-x86_64", "macos-universal2", "openwrt", "openwrt-arm64", "scoop",
+        })
+    return lanes
+
+
 def stable_inventory(owner, context) -> set[str]:
     """Compute the mandatory inventory from the pinned producer's package layouts."""
     bsd = importlib.import_module("emule_workspace.bsd_candidate")
@@ -721,7 +768,7 @@ def stable_inventory(owner, context) -> set[str]:
     for lane, (_, _, _, suffix) in bsd.native_bsd_release_lanes(context.version).items():
         name = f"{context.stem}-{lane}.{suffix}"
         required.update((name, name + ".manifest.json"))
-    for lane in ("arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86"):
+    for lane in sorted(_BASE_PORTS):
         receipt, _, names = owner._distribution_files(context, lane)
         required.update(names | {receipt})
     deferred = bsd.native_bsd_deferred(context.version)
@@ -734,9 +781,12 @@ def stable_inventory(owner, context) -> set[str]:
         )
     # Controlled Gluetun checks gate the release separately. Public Gluetun
     # bundles require independent real-provider proof.
-    for lane in ("nas", "compose"):
+    for lane in sorted(stable_distributions(context.version) - _BASE_PORTS):
         receipt, inputs, names = owner._distribution_files(context, lane)
-        names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
+        # The producer already supplies architecture-specific smoke reports
+        # for native recipes, including Fedora's distinct naming convention.
+        if lane in {"nas", "compose", "scoop"}:
+            names.update(owner._distribution_smoke_name(context, lane, cpu) for cpu in inputs)
         required.update(names | {receipt})
     if context.version == "0.1.0":
         require_v010_asset_names(
@@ -773,6 +823,24 @@ def require_stable_inventory(owner, context, names: set[str], *, branch_rehearsa
             raise RuntimeError("Stable candidate contains a deferred OpenBSD ARM64 asset")
 
 
+def require_selected_gnu_ports(owner, context, data: dict, selections: Mapping[str, str]) -> None:
+    """Bind Stable opt-ins to verified receipts and their complete public inventories."""
+    # WHY: optional admission can omit a rejected bundle. Requested ports must
+    # fail the seal, and an unrequested bundle must never expand a release.
+    admitted = data.get("optionalDistributions", {})
+    names = {item["name"] for item in data["artifacts"]}
+    for cpu in _STABLE_GNU_ADDITIONS:
+        lane = f"gnu-{cpu}"
+        requested = selections.get(f"EMULEBB_STABLE_GNU_{cpu.upper()}", "false")
+        if requested not in {"true", "false"} or (requested == "true") != (lane in admitted):
+            raise RuntimeError(f"Stable GNU selection and verified distributions differ for {lane}")
+        if requested == "true":
+            receipt, _, files = owner._distribution_files(context, lane)
+            missing = (files | {receipt}) - names
+            if missing:
+                raise RuntimeError(f"Stable {lane} is missing public assets: " + ", ".join(sorted(missing)))
+
+
 def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[str, int]:
     """Project the selected inventory for a size check before any packages exist."""
     candidate = owner.candidate_path(Path("."), context).name
@@ -780,7 +848,7 @@ def planned_release_guidance(owner, context, *, distributions: bool) -> tuple[st
     public_page = context.channel in PUBLIC_RELEASE_CHANNELS
     names = stable_inventory(owner, context) if stable else owner.public_names(context)
     names.discard(candidate)
-    lanes = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"} if stable else set()
+    lanes = stable_distributions(context.version) if stable else set()
     if distributions:
         # The current workflows publish independent Fedora architecture receipts.
         lanes.update(owner.OPTIONAL_DISTRIBUTION_CHECKS.keys() - {"fedora"})
@@ -895,7 +963,7 @@ def extend_release_candidate(owner, *, base_release_dir: Path, base_manifest_sha
 
 def write_distribution_summary(path: Path, results: dict[str, str]) -> None:
     """Report the actual admission outcomes after the candidate has been sealed."""
-    lines = ["## Nightly package qualification", "",
+    lines = ["## Release package qualification", "",
              "| Package lane | Outcome | Evidence |", "| --- | --- | --- |"]
     for lane, result in sorted(results.items()):
         if lane == "fedora" and result == "no qualified artifacts":
@@ -986,6 +1054,7 @@ def _finalize_release_candidate(owner, *, release_dir: Path, context, archives_d
             raise RuntimeError("Unexpected native BSD release deferral")
         require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {candidate.name},
                                  branch_rehearsal=branch_rehearsal)
+        require_selected_gnu_ports(owner, context, data, os.environ)
     public_page = data["channel"] in PUBLIC_RELEASE_CHANNELS
     layout = owner.package_layout(context)
     members = {item["name"] for item in data["artifacts"] if item["name"] != "SHA256SUMS"}
@@ -1504,6 +1573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.command in {"release-assets", "publish-images"} and data.get("channel") == "stable":
             require_stable_inventory(owner, context, {item["name"] for item in data["artifacts"]} | {path.name})
+            require_selected_gnu_ports(owner, context, data, os.environ)
         if args.command == "release-assets":
             verify_release_assets(args, data, path, layout=owner.package_layout(context))
         else:

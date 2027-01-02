@@ -37,14 +37,14 @@ async fn upload_queue_recovers_wait_only_after_a_new_tcp_ask_from_a_fresh_runtim
             )
             .unwrap();
         metadata.pin_verified_secure_ident(user_hash, &key).unwrap();
-        let initial_ask = Ed2kUploadTcpAsk::new(Some(key.clone()));
+        let saved_at = Ed2kUploadTcpAsk::new(None).requested_at_s - 10;
         metadata
             .replace_upload_wait_observations(&[MetadataUploadWaitObservation {
                 user_hash,
                 file_hash: hash.0,
                 secure_ident_public_key: key.clone(),
                 elapsed_wait_s: 75,
-                last_tcp_reask_at_s: initial_ask.requested_at_s,
+                last_tcp_reask_at_s: saved_at,
             }])
             .unwrap();
 
@@ -62,13 +62,11 @@ async fn upload_queue_recovers_wait_only_after_a_new_tcp_ask_from_a_fresh_runtim
             .begin_upload_session(upload_peer(1, 0x41, 0x0A00_0041), &hash)
             .await;
         assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+        let ask = Ed2kUploadTcpAsk::new(Some(key.clone()));
+        let asked_at = ask.requested_at_s;
+        assert!(asked_at > saved_at);
         let (_, status) = runtime
-            .begin_tcp_upload_session(
-                returning.clone(),
-                &hash,
-                None,
-                Ed2kUploadTcpAsk::new(Some(key.clone())),
-            )
+            .begin_tcp_upload_session(returning.clone(), &hash, None, ask)
             .await;
         assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
         assert!(runtime.upload_queue_snapshot().await.iter().any(|entry| {
@@ -97,6 +95,7 @@ async fn upload_queue_recovers_wait_only_after_a_new_tcp_ask_from_a_fresh_runtim
         let checkpoint = metadata.load_upload_wait_observations(now_s, 30).unwrap();
         assert_eq!(checkpoint.len(), 1);
         assert!(checkpoint[0].elapsed_wait_s >= 75);
+        assert_eq!(checkpoint[0].last_tcp_reask_at_s, asked_at);
         drop(runtime);
         drop(metadata);
 
@@ -299,9 +298,15 @@ async fn upload_queue_opens_elastic_slot_after_sustained_underfill() {
             .await,
         Ed2kUploadSessionStatus::Granted
     );
-    let capacity = runtime.upload_queue_capacity_snapshot().await;
+    let capacity = runtime
+        .upload_queue
+        .lock()
+        .await
+        .capacity_snapshot(now + std::time::Duration::from_secs(11));
     assert_eq!(capacity.base_slots, 1);
     assert_eq!(capacity.elastic_slots, 1);
+    assert_eq!(capacity.active_slots, 2);
+    assert_eq!(capacity.active_sessions, 2);
 }
 
 #[tokio::test]
@@ -326,6 +331,7 @@ async fn upload_queue_keeps_elastic_slot_closed_when_upload_budget_is_full() {
         })
         .await;
     let file_hash = Ed2kHash::from_bytes([0x42; 16]);
+    super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
     let now = std::time::Instant::now();
 
     let (active_handle, active_status) = runtime
@@ -336,7 +342,7 @@ async fn upload_queue_keeps_elastic_slot_closed_when_upload_budget_is_full() {
         runtime
             .note_upload_payload_sent_at(
                 &active_handle,
-                256 * 1024,
+                11 * 128 * 1024,
                 now + std::time::Duration::from_secs(1),
             )
             .await,
@@ -361,6 +367,19 @@ async fn upload_queue_keeps_elastic_slot_closed_when_upload_budget_is_full() {
             .await,
         Ed2kUploadSessionStatus::Waiting { rank: 1 }
     );
+    let capacity = runtime
+        .upload_queue
+        .lock()
+        .await
+        .capacity_snapshot(now + std::time::Duration::from_secs(12));
+    assert_eq!(
+        capacity.upload_rate_bytes_per_sec,
+        capacity.upload_limit_bytes_per_sec
+    );
+    assert!(!capacity.elastic_underfill);
+    assert_eq!(capacity.underfill_since_ms, None);
+    assert_eq!(capacity.active_slots, 1);
+    assert_eq!(capacity.active_sessions, 1);
 }
 
 #[tokio::test]
@@ -608,6 +627,13 @@ async fn upload_queue_classifies_queued_and_completed_duplicates_across_packets(
         "a duplicate within one request packet remains queued"
     );
     assert_eq!(
+        runtime.note_upload_range_request(&handle, 1024, 2048).await,
+        (
+            Ed2kUploadSessionStatus::Granted,
+            Ed2kUploadRangeAdmission::Accepted
+        )
+    );
+    assert_eq!(
         runtime.note_upload_range_served(&handle, 0, 1024).await,
         Ed2kUploadSessionStatus::Granted
     );
@@ -620,9 +646,17 @@ async fn upload_queue_classifies_queued_and_completed_duplicates_across_packets(
         runtime.note_upload_range_request(&handle, 0, 1024).await,
         (
             Ed2kUploadSessionStatus::Granted,
+            Ed2kUploadRangeAdmission::DuplicateDone
+        ),
+        "the delivered block is already complete on the next packet"
+    );
+    assert_eq!(
+        runtime.note_upload_range_request(&handle, 1024, 2048).await,
+        (
+            Ed2kUploadSessionStatus::Granted,
             Ed2kUploadRangeAdmission::DuplicateQueued
         ),
-        "the immediately following packet retains MFC pending-queue classification"
+        "the other block is still pending across the packet boundary"
     );
 
     assert_eq!(
@@ -635,7 +669,15 @@ async fn upload_queue_classifies_queued_and_completed_duplicates_across_packets(
             Ed2kUploadSessionStatus::Granted,
             Ed2kUploadRangeAdmission::DuplicateDone
         ),
-        "once the pending generation drains, later repeats are completed duplicates"
+        "completed history survives the pending generation"
+    );
+    assert_eq!(
+        runtime.note_upload_range_request(&handle, 1024, 2048).await,
+        (
+            Ed2kUploadSessionStatus::Granted,
+            Ed2kUploadRangeAdmission::Accepted
+        ),
+        "an unserved block can be retried after its pending generation drains"
     );
 
     let next_file_hash = Ed2kHash::from_bytes([0x36; 16]);
@@ -1067,32 +1109,43 @@ async fn upload_queue_connected_low_id_waiter_keeps_stock_rank() {
     let file_hash = Ed2kHash::from_bytes([0xE5; 16]);
     super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
 
+    let now = std::time::Instant::now();
     let (active_handle, active_status) = runtime
-        .begin_upload_session(upload_peer(1, 0x44, 0x0A00_0011), &file_hash)
+        .begin_upload_session_at(upload_peer(1, 0x44, 0x0A00_0011), &file_hash, now)
         .await;
     assert_eq!(active_status, Ed2kUploadSessionStatus::Granted);
 
     let (low_id_handle, low_id_status) = runtime
-        .begin_upload_session(upload_peer(2, 0x55, 0x0000_1234), &file_hash)
+        .begin_upload_session_at(upload_peer(2, 0x55, 0x0000_1234), &file_hash, now)
         .await;
     assert_eq!(low_id_status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
 
     let (high_id_handle, high_id_status) = runtime
-        .begin_upload_session(upload_peer(3, 0x66, 0x0A00_0012), &file_hash)
+        .begin_upload_session_at(upload_peer(3, 0x66, 0x0A00_0012), &file_hash, now)
         .await;
     assert_eq!(high_id_status, Ed2kUploadSessionStatus::Waiting { rank: 2 });
     assert_eq!(
-        runtime.poll_upload_session(&low_id_handle, true).await,
+        runtime
+            .poll_upload_session_at(&low_id_handle, true, now)
+            .await,
         Ed2kUploadSessionStatus::Waiting { rank: 1 }
     );
 
-    runtime.release_upload_session(&active_handle).await;
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&active_handle, now);
     assert_eq!(
-        runtime.poll_upload_session(&low_id_handle, true).await,
+        runtime
+            .poll_upload_session_at(&low_id_handle, true, now)
+            .await,
         Ed2kUploadSessionStatus::Granted
     );
     assert_eq!(
-        runtime.poll_upload_session(&high_id_handle, true).await,
+        runtime
+            .poll_upload_session_at(&high_id_handle, true, now)
+            .await,
         Ed2kUploadSessionStatus::Waiting { rank: 1 }
     );
 }
@@ -1136,6 +1189,34 @@ async fn upload_queue_low_id_friend_slot_does_not_bypass_high_id_waiter() {
             .await,
         Ed2kUploadSessionStatus::Waiting { rank: 1 }
     );
+}
+
+#[tokio::test]
+async fn upload_queue_callback_identity_requires_unique_live_hello_at_exact_endpoint() {
+    use super::upload_queue_support::same_ip_upload_peer;
+
+    let root = unique_test_dir("ed2k-upload-callback-known-identity");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    runtime.configure_upload_queue(one_slot_config()).await;
+    let file = Ed2kHash::from_bytes([0x33; 16]);
+    let mut first = same_ip_upload_peer(1);
+    first.connect_options = 7;
+    let endpoint = std::net::SocketAddr::new(first.ip, first.tcp_port);
+    let (_slot, status) = runtime.begin_upload_session(first.clone(), &file).await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    let (_other, status) = runtime
+        .begin_upload_session(same_ip_upload_peer(2), &file)
+        .await;
+    assert!(matches!(status, Ed2kUploadSessionStatus::Waiting { .. }));
+    assert_eq!(
+        runtime.known_callback_identity(endpoint).await,
+        Some(([1; 16], 7))
+    );
+    let mut conflicting = same_ip_upload_peer(3);
+    conflicting.tcp_port = first.tcp_port;
+    let (_third, status) = runtime.begin_upload_session(conflicting, &file).await;
+    assert!(matches!(status, Ed2kUploadSessionStatus::Waiting { .. }));
+    assert_eq!(runtime.known_callback_identity(endpoint).await, None);
 }
 
 #[tokio::test]
@@ -1206,11 +1287,8 @@ async fn upload_queue_per_ip_cap_counts_non_upload_peer_connections() {
 async fn upload_queue_friend_slot_bypasses_soft_limit_gate() {
     let root = unique_test_dir("ed2k-upload-queue-soft-limit-friend");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    // soft_queue_size 0 puts every would-be waiter past the soft limit. With an
-    // empty queue the average is 0, so a default-priority candidate's positive
-    // combined score is admitted; once waiters exist the friend-slot bypass is
-    // the deterministic admit path past the soft gate (the score-comparison
-    // rejection itself is covered by the admission unit tests).
+    // All waiters face the soft limit. Give the existing waiter a higher
+    // priority so the same newcomer fails the gate without the friend slot.
     runtime
         .configure_upload_queue(crate::ed2k_transfer::Ed2kUploadQueueConfig {
             base_slots: 1,
@@ -1236,6 +1314,15 @@ async fn upload_queue_friend_slot_bypasses_soft_limit_gate() {
 
     // A friend-slot waiter is admitted past the soft limit regardless of score.
     let mut friend = upload_peer(3, 0x72, 0x0A00_0072);
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .update_file_priority(&file_hash.to_string(), 1000);
+    let (_, status) = runtime
+        .begin_upload_session(friend.clone(), &file_hash)
+        .await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Rejected);
     friend.friend_slot = true;
     let (_friend_handle, friend_status) = runtime.begin_upload_session(friend, &file_hash).await;
     assert!(matches!(
@@ -1276,8 +1363,15 @@ async fn upload_queue_waiter_survives_disconnect_with_wait_time_intact() {
     // its wait-start time (master keeps US_ONUPLOADQUEUE clients on disconnect,
     // BaseClient.cpp:1229) instead of being erased with the connection.
     runtime.release_upload_session(&older_handle).await;
+    let entries = runtime.upload_queue_snapshot().await;
+    let row = entries
+        .iter()
+        .find(|entry| entry.user_hash == Some([0x22; 16]))
+        .unwrap();
+    assert!(!row.connected);
+    assert!(row.wait_duration_seconds >= 20);
     assert_eq!(
-        runtime.upload_queue_snapshot().await.len(),
+        entries.len(),
         3,
         "the disconnected waiter must keep its queue entry"
     );
@@ -1285,11 +1379,7 @@ async fn upload_queue_waiter_survives_disconnect_with_wait_time_intact() {
     // connected younger one (rank derives from the waiting-time score).
     assert_eq!(
         runtime
-            .poll_upload_session_at(
-                &younger_handle,
-                false,
-                t0 + std::time::Duration::from_secs(10)
-            )
+            .poll_upload_session_at(&younger_handle, false, std::time::Instant::now())
             .await,
         Ed2kUploadSessionStatus::Waiting { rank: 2 },
         "a disconnected waiter with more accumulated wait must keep rank 1"
@@ -1298,70 +1388,74 @@ async fn upload_queue_waiter_survives_disconnect_with_wait_time_intact() {
 
 #[tokio::test]
 async fn upload_queue_reask_reattaches_disconnected_waiter_without_wait_reset() {
+    use std::time::{Duration, Instant};
+
     let root = unique_test_dir("ed2k-upload-queue-reask-reattach");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
-    runtime.configure_upload_queue(one_slot_config()).await;
+    let mut config = one_slot_config();
+    config.waiting_timeout = Duration::from_secs(120);
+    runtime.configure_upload_queue(config).await;
     let file_hash = Ed2kHash::from_bytes([0x7D; 16]);
     super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
-    let t0 = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    let t0 = Instant::now() - Duration::from_secs(10);
 
-    let (_active_handle, active_status) = runtime
+    let (_active, status) = runtime
         .begin_upload_session_at(upload_peer(1, 0x11, 0x0A00_0001), &file_hash, t0)
         .await;
-    assert_eq!(active_status, Ed2kUploadSessionStatus::Granted);
-    let (older_handle, older_status) = runtime
-        .begin_upload_session_at(upload_peer(2, 0x22, 0x0A00_0002), &file_hash, t0)
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    let mut older = upload_peer(2, 0x22, 0x0A00_0002);
+    let (mut original, status) = runtime
+        .begin_upload_session_at(older.clone(), &file_hash, t0)
         .await;
-    assert_eq!(older_status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
-    let (_younger_handle, younger_status) = runtime
+    assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    let (younger, status) = runtime
         .begin_upload_session_at(
             upload_peer(3, 0x33, 0x0A00_0003),
             &file_hash,
-            t0 + std::time::Duration::from_secs(10),
+            t0 + Duration::from_secs(5),
         )
         .await;
-    assert_eq!(younger_status, Ed2kUploadSessionStatus::Waiting { rank: 2 });
+    assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 2 });
 
-    // The older waiter disconnects, then re-asks on a NEW connection with a new
-    // server-assigned client id (same user hash) — the oracle resolves the same
-    // client by user hash (CUpDownClient::Compare) and the re-ask lands on the
-    // persisted entry WITHOUT resetting its wait time (UploadQueue.cpp:1865-1869).
-    runtime.release_upload_session(&older_handle).await;
-    let mut returning = upload_peer(2, 0x22, 0x0A00_0002);
-    returning.client_id = Some(0x0B00_0099);
-    let (reattached_handle, reattached_status) = runtime
-        .begin_upload_session_at(
-            returning,
-            &file_hash,
-            t0 + std::time::Duration::from_secs(30),
-        )
+    let proof = || Ed2kUploadTcpAsk::new(Some(vec![0x22; 8]));
+    let status = runtime
+        .refresh_tcp_upload_session_peer(&mut original, older.clone(), proof())
         .await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    runtime.release_upload_session(&original).await;
+    // Disconnect expires idle entries on the real clock. Check the original
+    // row and its competitor before accepting a rank as proof of continuity.
+    let detached = runtime.upload_queue_snapshot().await;
+    assert_eq!(detached.len(), 3);
+    let before = detached
+        .iter()
+        .find(|entry| entry.user_hash == older.user_hash)
+        .unwrap();
+    assert!(!before.connected);
+    assert!(before.wait_duration_seconds >= 10);
+
+    older.client_id = Some(0x0B00_0099);
+    let (reattached, status) = runtime
+        .begin_tcp_upload_session(older, &file_hash, None, proof())
+        .await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
     assert_eq!(
-        reattached_status,
-        Ed2kUploadSessionStatus::Waiting { rank: 1 },
-        "the re-ask must re-attach with the original wait time, not restart at the tail"
-    );
-    // The stale pre-disconnect handle no longer owns the session.
-    assert_eq!(
-        runtime
-            .poll_upload_session_at(
-                &older_handle,
-                false,
-                t0 + std::time::Duration::from_secs(31)
-            )
-            .await,
+        runtime.poll_upload_session(&original, false).await,
         Ed2kUploadSessionStatus::Stale
     );
     assert_eq!(
-        runtime
-            .poll_upload_session_at(
-                &reattached_handle,
-                false,
-                t0 + std::time::Duration::from_secs(31)
-            )
-            .await,
-        Ed2kUploadSessionStatus::Waiting { rank: 1 }
+        runtime.poll_upload_session(&reattached, false).await,
+        status
     );
+    assert_eq!(
+        runtime.poll_upload_session(&younger, false).await,
+        Ed2kUploadSessionStatus::Waiting { rank: 2 }
+    );
+    let attached = runtime.upload_queue_snapshot().await;
+    assert_eq!(attached.len(), 3);
+    let after = attached.iter().find(|entry| entry.id == before.id).unwrap();
+    assert!(after.connected);
+    assert!(after.wait_duration_seconds >= before.wait_duration_seconds);
 }
 
 #[tokio::test]
@@ -1472,11 +1566,11 @@ async fn upload_queue_connected_waiter_promotion_needs_no_outbound_connect() {
     // (master AddUpNextClient connected branch, UploadQueue.cpp:355-361), so
     // no outbound promote-connect is queued.
     runtime.release_upload_session(&active_handle).await;
+    assert!(runtime.take_pending_upload_promotions().await.is_empty());
     assert_eq!(
-        runtime.poll_upload_session(&waiting_handle, true).await,
+        runtime.poll_upload_session(&waiting_handle, false).await,
         Ed2kUploadSessionStatus::Granted
     );
-    assert!(runtime.take_pending_upload_promotions().await.is_empty());
 }
 
 #[tokio::test]
@@ -1491,8 +1585,9 @@ async fn low_id_callback_intent_keeps_waiting_while_ready_peer_fills_base_slot()
     let file_hash = Ed2kHash::from_bytes([0x80; 16]);
     super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
 
+    let now = std::time::Instant::now();
     let (active, active_status) = runtime
-        .begin_upload_session(upload_peer(1, 0x41, 0x0A00_0041), &file_hash)
+        .begin_upload_session_at(upload_peer(1, 0x41, 0x0A00_0041), &file_hash, now)
         .await;
     assert_eq!(active_status, Ed2kUploadSessionStatus::Granted);
 
@@ -1502,16 +1597,24 @@ async fn low_id_callback_intent_keeps_waiting_while_ready_peer_fills_base_slot()
     low_id.supports_direct_udp_callback = true;
     let returning_low_id = low_id.clone();
     let (low_id_handle, low_id_status) = runtime
-        .begin_upload_session(low_id.clone(), &file_hash)
+        .begin_upload_session_at(low_id.clone(), &file_hash, now)
         .await;
     assert_eq!(low_id_status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
     let (_ready, ready_status) = runtime
-        .begin_upload_session(upload_peer(3, 0x43, 0x0A00_0043), &file_hash)
+        .begin_upload_session_at(upload_peer(3, 0x43, 0x0A00_0043), &file_hash, now)
         .await;
     assert_eq!(ready_status, Ed2kUploadSessionStatus::Waiting { rank: 2 });
 
-    runtime.release_upload_session(&low_id_handle).await;
-    runtime.release_upload_session(&active).await;
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&low_id_handle, now);
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&active, now);
 
     let promotions = runtime.take_pending_upload_promotions().await;
     assert_eq!(promotions.len(), 1);
@@ -1598,10 +1701,13 @@ async fn low_id_callback_intent_keeps_waiting_while_ready_peer_fills_base_slot()
 }
 
 #[tokio::test]
-async fn low_id_callback_timeout_retains_missed_turn_for_reask() {
-    let root = unique_test_dir("ed2k-upload-queue-lowid-callback-timeout");
+async fn low_id_callback_loses_wire_authority_but_not_earned_turn_on_retirement() {
+    use crate::ed2k_transfer::{Ed2kUploadCallbackClaim, Ed2kUploadCallbackRoute};
+    let root = unique_test_dir("ed2k-upload-queue-lowid-callback-retirement");
     let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
     runtime.configure_upload_queue(one_slot_config()).await;
+    let owner = tokio_util::sync::CancellationToken::new();
+    runtime.attach_upload_listener(owner.clone()).await;
     let file_hash = Ed2kHash::from_bytes([0x81; 16]);
     super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
 
@@ -1617,13 +1723,129 @@ async fn low_id_callback_timeout_retains_missed_turn_for_reask() {
         .begin_upload_session(low_id.clone(), &file_hash)
         .await;
     assert_eq!(waiting_status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    runtime.release_upload_session(&waiting).await;
+    runtime.release_upload_session(&active).await;
+    let promotions = runtime.take_pending_upload_promotions().await;
+    let [Ed2kUploadPendingPromotion::Callback(permit)] = promotions.as_slice() else {
+        panic!("expected a single callback permit")
+    };
+    let route = Ed2kUploadCallbackRoute::DirectUdp {
+        endpoint: std::net::SocketAddr::new(low_id.ip, 41_052),
+    };
+    assert!(runtime.begin_upload_callback_dispatch(permit, route).await);
+    let id = runtime.upload_queue_snapshot().await[0].id;
+    owner.cancel();
+    // Simulate an aborted listener before its final orderly drain.
+    runtime
+        .attach_upload_listener(tokio_util::sync::CancellationToken::new())
+        .await;
+    assert!(permit.cancellation_token().is_cancelled());
+    assert!(!runtime.begin_upload_callback_dispatch(permit, route).await);
+    assert!(matches!(
+        runtime
+            .claim_upload_callback_promotion(low_id.clone())
+            .await,
+        Ed2kUploadCallbackClaim::NotMatched
+    ));
+    assert!(runtime.take_pending_upload_promotions().await.is_empty());
+    let (_, status) = runtime.begin_upload_session(low_id, &file_hash).await;
+    assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+    assert_eq!(runtime.upload_queue_snapshot().await[0].id, id);
+}
+
+#[tokio::test]
+async fn callback_settlement_at_expiry_distinguishes_unsent_from_a_late_return() {
+    use crate::ed2k_transfer::{Ed2kUploadCallbackClaim, Ed2kUploadCallbackRoute};
+
+    for unsent in [true, false] {
+        let root = unique_test_dir("ed2k-upload-callback-settlement");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        runtime.configure_upload_queue(one_slot_config()).await;
+        let file = Ed2kHash::from_bytes([0x81; 16]);
+        super::super::test_support::seed_upload_queue_catalog(&runtime, &[file]).await;
+        let mut peer = upload_peer(2, 0x52, 0x52);
+        peer.udp_port = Some(41_052);
+        peer.supports_direct_udp_callback = true;
+        let (holder, _) = runtime
+            .begin_upload_session(upload_peer(1, 0x51, 0x0A00_0051), &file)
+            .await;
+        let (waiting, status) = runtime.begin_upload_session(peer.clone(), &file).await;
+        assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+        runtime.release_upload_session(&waiting).await;
+        runtime.release_upload_session(&holder).await;
+
+        // Settle the dispatch while its original 30-second queue turn is still live.
+        let promotions = runtime
+            .take_pending_upload_promotions_with_timeout(std::time::Duration::from_secs(10))
+            .await;
+        let [Ed2kUploadPendingPromotion::Callback(permit)] = promotions.as_slice() else {
+            panic!("expected a single callback permit")
+        };
+        let route = Ed2kUploadCallbackRoute::DirectUdp {
+            endpoint: std::net::SocketAddr::new(peer.ip, 41_052),
+        };
+        assert!(runtime.begin_upload_callback_dispatch(permit, route).await);
+        let id = runtime.upload_queue_snapshot().await[0].id;
+        let mut queue = runtime.upload_queue.lock().await;
+        let now = permit.expires_at;
+        let retired = unsent && queue.cancel_callback_known_not_sent(permit, now);
+        if unsent {
+            assert!(!queue.cancel_callback_known_not_sent(permit, now));
+        }
+        let claim = queue.claim_callback_promotion(peer.clone(), now, 7, 0);
+        drop(queue);
+        if unsent {
+            assert!(
+                matches!(claim, Ed2kUploadCallbackClaim::NotMatched),
+                "a known non-send must revoke the late HELLO"
+            );
+            assert!(retired);
+            let (_, status) = runtime.begin_upload_session(peer, &file).await;
+            assert_eq!(status, Ed2kUploadSessionStatus::Granted);
+        } else {
+            assert!(matches!(claim, Ed2kUploadCallbackClaim::Granted(_)));
+        }
+        assert!(permit.cancellation_token().is_cancelled());
+        assert_eq!(runtime.upload_queue_snapshot().await[0].id, id);
+    }
+}
+
+#[tokio::test]
+async fn low_id_callback_timeout_retains_missed_turn_for_reask() {
+    let root = unique_test_dir("ed2k-upload-queue-lowid-callback-timeout");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    runtime.configure_upload_queue(one_slot_config()).await;
+    let file_hash = Ed2kHash::from_bytes([0x81; 16]);
+    super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
+
+    let now = std::time::Instant::now();
+    let (active, active_status) = runtime
+        .begin_upload_session_at(upload_peer(1, 0x51, 0x0A00_0051), &file_hash, now)
+        .await;
+    assert_eq!(active_status, Ed2kUploadSessionStatus::Granted);
+    let mut low_id = upload_peer(2, 0x52, 0x0000_0052);
+    low_id.friend_slot = true;
+    low_id.udp_port = Some(41_052);
+    low_id.supports_direct_udp_callback = true;
+    let (waiting, waiting_status) = runtime
+        .begin_upload_session_at(low_id.clone(), &file_hash, now)
+        .await;
+    assert_eq!(waiting_status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
     let (_ready, ready_status) = runtime
-        .begin_upload_session(upload_peer(3, 0x53, 0x0A00_0053), &file_hash)
+        .begin_upload_session_at(upload_peer(3, 0x53, 0x0A00_0053), &file_hash, now)
         .await;
     assert_eq!(ready_status, Ed2kUploadSessionStatus::Waiting { rank: 2 });
 
-    runtime.release_upload_session(&waiting).await;
-    runtime.release_upload_session(&active).await;
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&waiting, now);
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&active, now);
     let promotions = runtime
         .take_pending_upload_promotions_with_timeout(std::time::Duration::ZERO)
         .await;
@@ -1681,8 +1903,9 @@ async fn callback_claim_allows_only_one_temporary_overflow_slot() {
     let file_hash = Ed2kHash::from_bytes([0x82; 16]);
     super::super::test_support::seed_upload_queue_catalog(&runtime, &[file_hash]).await;
 
+    let now = std::time::Instant::now();
     let (active, active_status) = runtime
-        .begin_upload_session(upload_peer(1, 0x61, 0x0A00_0061), &file_hash)
+        .begin_upload_session_at(upload_peer(1, 0x61, 0x0A00_0061), &file_hash, now)
         .await;
     assert_eq!(active_status, Ed2kUploadSessionStatus::Granted);
 
@@ -1691,7 +1914,7 @@ async fn callback_claim_allows_only_one_temporary_overflow_slot() {
     low_a.udp_port = Some(41_062);
     low_a.supports_direct_udp_callback = true;
     let (low_a_handle, low_a_status) = runtime
-        .begin_upload_session(low_a.clone(), &file_hash)
+        .begin_upload_session_at(low_a.clone(), &file_hash, now)
         .await;
     assert_eq!(low_a_status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
 
@@ -1700,17 +1923,29 @@ async fn callback_claim_allows_only_one_temporary_overflow_slot() {
     low_b.udp_port = Some(41_063);
     low_b.supports_direct_udp_callback = true;
     let (low_b_handle, low_b_status) = runtime
-        .begin_upload_session(low_b.clone(), &file_hash)
+        .begin_upload_session_at(low_b.clone(), &file_hash, now)
         .await;
     assert_eq!(low_b_status, Ed2kUploadSessionStatus::Waiting { rank: 2 });
 
     let (ready, ready_status) = runtime
-        .begin_upload_session(upload_peer(4, 0x64, 0x0A00_0064), &file_hash)
+        .begin_upload_session_at(upload_peer(4, 0x64, 0x0A00_0064), &file_hash, now)
         .await;
     assert_eq!(ready_status, Ed2kUploadSessionStatus::Waiting { rank: 3 });
-    runtime.release_upload_session(&low_a_handle).await;
-    runtime.release_upload_session(&low_b_handle).await;
-    runtime.release_upload_session(&active).await;
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&low_a_handle, now);
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&low_b_handle, now);
+    runtime
+        .upload_queue
+        .lock()
+        .await
+        .release_session(&active, now);
 
     let first_promotions = runtime.take_pending_upload_promotions().await;
     let [Ed2kUploadPendingPromotion::Callback(first)] = first_promotions.as_slice() else {

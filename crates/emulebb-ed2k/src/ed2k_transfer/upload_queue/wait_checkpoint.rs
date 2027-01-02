@@ -65,6 +65,59 @@ impl Ed2kUploadQueueState {
         Ok(())
     }
 
+    pub(in crate::ed2k_transfer) fn detached_wait(
+        &self,
+        user_hash: [u8; 16],
+        file: &Ed2kHash,
+        requested_at: Instant,
+    ) -> Option<uuid::Uuid> {
+        if self.wait_checkpoints.sealed || user_hash == [0; 16] {
+            return None;
+        }
+        let (key, row) = self
+            .sessions
+            .iter()
+            .find(|(key, _)| key.peer.user_hash == Some(user_hash))?;
+        (key.peer.ident_verified
+            && !row.connected
+            && row.phase == Ed2kUploadSessionPhase::Waiting
+            && row.callback_promotion.is_none()
+            && row
+                .waiting_evidence
+                .as_ref()
+                .is_some_and(|e| e.file_hash == file.0)
+            && row.last_activity <= requested_at
+            && !self.checkpoint_peer_is_banned(key, requested_at))
+        .then_some(row.public_id)
+    }
+
+    /// A live waiting row may outlast its socket. Only the same verified TCP
+    /// requester can resume that wait without a separate callback entitlement.
+    pub(super) fn accepts_verified_reask(
+        &self,
+        session: &Ed2kUploadSessionEntry,
+        previous: &Ed2kUploadSessionKey,
+        incoming: &Ed2kUploadSessionKey,
+        ask: Option<&Ed2kUploadTcpAsk>,
+        now: Instant,
+    ) -> bool {
+        let (Some(evidence), Some(ask)) = (&session.waiting_evidence, ask) else {
+            return false;
+        };
+        previous.peer.ident_verified
+            && incoming.peer.ident_verified
+            && previous.peer.user_hash == incoming.peer.user_hash
+            && incoming.peer.user_hash.is_some_and(|hash| hash != [0; 16])
+            && previous.file_hash == incoming.file_hash
+            && ask.verified_public_key.as_ref() == Some(&evidence.public_key)
+            && ask.requested_at >= session.last_activity
+            && ask.requested_at <= now
+            && ask.requested_at_s >= 0
+            && !self.wait_checkpoints.sealed
+            && !self.checkpoint_peer_is_banned(incoming, now)
+            && self.catalog_allows_waiting_file(incoming)
+    }
+
     pub(super) fn observe_authenticated_tcp_ask(
         &mut self,
         key: &Ed2kUploadSessionKey,
@@ -75,6 +128,7 @@ impl Ed2kUploadQueueState {
             requested_at,
             requested_at_s,
             verified_public_key: Some(public_key),
+            ..
         }) = ask
         else {
             return;

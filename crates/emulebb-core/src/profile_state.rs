@@ -39,6 +39,7 @@ pub(crate) fn load_core_state(
 
     Ok(CoreState {
         searches: HashMap::new(),
+        settled_search_progress: Default::default(),
         // Startup durably ends interrupted collection; no cancellation handles survive.
         search_cancels: HashMap::new(),
         // Network trust votes apply only to evidence received in this process.
@@ -58,10 +59,9 @@ pub(crate) fn load_core_state(
         ed2k_dead_sources: crate::ed2k_dead_source_list::DeadSourceList::default(),
         ed2k_server_source_last_queried: HashMap::new(),
         ed2k_server_source_last_frame_at: None,
-        ed2k_kad_source_last_queried: HashMap::new(),
+        kad_source_history: Default::default(),
         ed2k_kad_callback_last_sent: HashMap::new(),
         ed2k_server_callback_last_sent: HashMap::new(),
-        ed2k_direct_callback_last_sent: HashMap::new(),
         shared_directories,
         monitor_shared_hashes: HashMap::new(),
         kad_requested: false,

@@ -1,5 +1,5 @@
 [product]
-mission = "automation-first headless IPv4 eD2K/Kad client for reliable search, download, upload, and sharing"
+mission = "The universal eMule daemon, an automation-first headless IPv4 eD2K/Kad client for reliable search, download, upload, and sharing"
 primary_audience = "automation systems operated through a browser operations console"
 delivery_phases = ["client", "indexer", "arr"]
 current_phase = "client"
@@ -41,6 +41,7 @@ conflict_precedence = "stock-wire-protocol"
 operational_limits = "emulebb-mfc applies only where a tracked mapping names the exact non-wire default or ceiling"
 io_behavior = "emulebb-mfc applies only where a tracked mapping names the exact disk or network I/O outcome"
 amule_role = "primary compatibility and direction reference for shared extensions, with stock wire precedence"
+ed2k_server_role = "upstream Rust server for deterministic eD2K interoperability tests and review of server-side changes"
 emuleai_role = "soft reference for specific techniques and corroboration"
 emule_qt_role = "selective interoperability reference for shared eD2K and Kad behavior"
 
@@ -130,6 +131,8 @@ allowed_ipv6_mentions = [
     "crates/emulebb-core/src/lib.rs",
     "crates/emulebb-core/src/kad_buddy.rs",
     "crates/emulebb-core/src/kad_hello.rs",
+    # Exercise rejection before the shared UDP listener can open a socket.
+    "crates/emulebb-core/src/tests/kad_protocol/udp_binding.rs",
     "crates/emulebb-core/tests/kad_swarm_support/node.rs",
     "crates/emulebb-ed2k/src/ed2k_tcp/transport.rs",
     "crates/emulebb-ed2k/src/ed2k_tcp/buddy_link.rs",

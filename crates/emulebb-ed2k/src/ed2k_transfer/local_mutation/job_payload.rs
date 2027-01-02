@@ -9,15 +9,30 @@ use emulebb_metadata::{
 // text twice and native paths at least four times; their live representation
 // plus one exact snapshot recheck and path/probe scratch fit this workspace.
 const WORKSPACE: usize = 2 * 1024 * 1024;
+pub(in crate::ed2k_transfer) enum PartialCheck {
+    Allocation,
+    Peer { verified_end: u64 },
+    Source,
+}
+
+#[derive(Debug)]
+pub(in crate::ed2k_transfer) enum PartialBacking {
+    Offline,
+    Owned,
+    Unreadable,
+    LostAfter(u64),
+    Readable(u64),
+}
+
 pub(in crate::ed2k_transfer) enum Request<'a> {
     Page(Option<JobId>, usize),
     Eligibility(&'a [[u8; 16]]),
-    PartialAllocation(JobToken),
+    PartialAllocation(JobToken, PartialCheck),
 }
 enum OwnedRequest {
     Page(Option<JobId>, usize),
     Eligibility(Vec<[u8; 16]>),
-    PartialAllocation(JobToken),
+    PartialAllocation(JobToken, PartialCheck),
 }
 #[derive(Debug)]
 pub(in crate::ed2k_transfer) struct PayloadPage {
@@ -28,7 +43,7 @@ pub(in crate::ed2k_transfer) struct PayloadPage {
 #[derive(Debug)]
 pub(in crate::ed2k_transfer) enum Output {
     Page(PayloadPage),
-    PartialAllocation(bool),
+    PartialAllocation(PartialBacking),
     Eligibility(
         Option<Vec<(bool, Option<emulebb_metadata::MetadataPartialOffer>)>>,
         CapacityLease,
@@ -92,7 +107,11 @@ fn probe(metadata: &MetadataStore, candidate: &MetadataDownloadPayload) -> Resul
     }
 }
 
-fn probe_partial_allocation(metadata: &MetadataStore, token: JobToken) -> Result<bool> {
+fn probe_partial_allocation(
+    metadata: &MetadataStore,
+    token: JobToken,
+    check: PartialCheck,
+) -> Result<PartialBacking> {
     let current_storage = || -> Result<Option<DownloadJobStorage>> {
         Ok(metadata
             .download_job(token.job_id)?
@@ -105,11 +124,47 @@ fn probe_partial_allocation(metadata: &MetadataStore, token: JobToken) -> Result
             .and_then(|job| job.storage))
     };
     let Some(storage) = current_storage()? else {
-        return Ok(false);
+        return Ok(PartialBacking::Offline);
     };
-    // Logical removal and generation changes can race the native marker read.
-    Ok(super::job_storage::validate_storage(&storage).is_ok()
-        && current_storage()?.as_ref() == Some(&storage))
+    if super::job_storage::validate_storage(&storage).is_err() {
+        return Ok(PartialBacking::Offline);
+    }
+    // A new job may legitimately have no pieces.bin. Serving and SOURCE
+    // selection also require the actual payload to be readable right now.
+    let mut backing = if matches!(check, PartialCheck::Allocation) {
+        PartialBacking::Owned
+    } else {
+        let path = crate::long_path::long_path(&storage.path).join(transfer::PAYLOAD_FILE_NAME);
+        let result = transfer::ingest::open_regular_file_without_follow(&path)
+            .and_then(|file| file.metadata());
+        if super::job_storage::validate_storage(&storage).is_err() {
+            return Ok(PartialBacking::Offline);
+        }
+        match result {
+            Ok(stat) if stat.is_file() => PartialBacking::Readable(stat.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                PartialBacking::LostAfter(0)
+            }
+            _ => PartialBacking::Unreadable,
+        }
+    };
+    if let PartialBacking::Readable(len) = backing {
+        let end = match check {
+            PartialCheck::Peer { verified_end } => Some(verified_end),
+            PartialCheck::Source => metadata.partial_offer_end(token)?,
+            PartialCheck::Allocation => unreachable!(),
+        };
+        backing = match end {
+            None => PartialBacking::Owned,
+            Some(verified) if verified > len => PartialBacking::LostAfter(len),
+            Some(_) => PartialBacking::Readable(len),
+        };
+    }
+    // Logical removal and generation changes can race the native reads.
+    if current_storage()?.as_ref() != Some(&storage) {
+        return Ok(PartialBacking::Offline);
+    }
+    Ok(backing)
 }
 
 impl LocalMutationRegistry {
@@ -125,7 +180,7 @@ impl LocalMutationRegistry {
             Request::Eligibility(hashes) => {
                 ensure!(hashes.len() <= 200, "invalid eligibility batch")
             }
-            Request::PartialAllocation(_) => {}
+            Request::PartialAllocation(..) => {}
         }
         let mut state = self.state.lock().map_err(|_| LocalMutationError::Unknown)?;
         Self::reap(&mut state);
@@ -133,7 +188,9 @@ impl LocalMutationRegistry {
         let request = match request {
             Request::Page(after, limit) => OwnedRequest::Page(after, limit),
             Request::Eligibility(hashes) => OwnedRequest::Eligibility(hashes.to_vec()),
-            Request::PartialAllocation(token) => OwnedRequest::PartialAllocation(token),
+            Request::PartialAllocation(token, check) => {
+                OwnedRequest::PartialAllocation(token, check)
+            }
         };
         let metadata = metadata.clone();
         let (send, receive) = oneshot::channel();
@@ -147,8 +204,9 @@ impl LocalMutationRegistry {
                     let _ = release.recv();
                 }
                 match request {
-                    OwnedRequest::PartialAllocation(token) => {
-                        probe_partial_allocation(&metadata, token).map(Output::PartialAllocation)
+                    OwnedRequest::PartialAllocation(token, check) => {
+                        probe_partial_allocation(&metadata, token, check)
+                            .map(Output::PartialAllocation)
                     }
                     OwnedRequest::Page(after, limit) => {
                         let page = metadata.download_payloads_after(after, limit)?;
@@ -203,21 +261,148 @@ impl LocalMutationRegistry {
     }
 }
 impl transfer::Ed2kTransferRuntime {
+    /// Only an existing storage wait needs this extra preflight. A first
+    /// allocation still follows normal capacity and exclusive creation.
+    pub async fn download_storage_ready_for_retry(&self, token: JobToken) -> Result<bool> {
+        let Some(job) = self.download_job(token.job_id).await? else {
+            return Ok(false);
+        };
+        if job.token != token || job.intent != emulebb_metadata::DownloadIntent::Started {
+            return Ok(false);
+        }
+        let established = job
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.identity.is_some());
+        drop(job);
+        if established {
+            self.partial_allocation_available(token).await
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// A partial catalog row can outlive its mounted storage. Recheck only
+    /// the part file selected for an outbound SOURCE, without hydrating the
+    /// whole manifest or holding the catalog across native I/O.
+    pub async fn partial_source_storage_available(&self, hash: &str) -> Result<bool> {
+        let probe: Result<bool> = async {
+            let Some(token) = self.resolve_protocol_job(hash).await? else {
+                return Ok(false);
+            };
+            // Do not stall all other Kad publications behind a busy part writer.
+            let Some(io) =
+                transfer::store::scoped_lock(&self.manifest_locks, token.job_id).try_lock_owned()
+            else {
+                return Ok(false);
+            };
+            Ok(self
+                .partial_offer_bytes(token, PartialCheck::Source, &io)
+                .await?
+                != 0)
+        }
+        .await;
+        match probe {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<LocalMutationError>(),
+                    Some(LocalMutationError::Busy)
+                ) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    pub(in crate::ed2k_transfer) fn record_unavailable_storage(&self, token: JobToken) {
+        let signal = self.active_job_session(token).and_then(|mut sessions| {
+            let session = sessions.get_mut(&token.job_id)?;
+            session.storage_unavailable = true;
+            Some(session.scheduling_yield.clone())
+        });
+        if let Some(signal) = signal {
+            self.invalidate_payload_handle(token);
+            signal.cancel();
+        }
+    }
+
+    /// All peer tasks share this execution. A local storage failure can
+    /// precede a different peer's normal completion or inconclusive result.
+    pub fn download_storage_unavailable(&self, token: JobToken) -> bool {
+        self.active_job_session(token)
+            .is_some_and(|sessions| sessions[&token.job_id].storage_unavailable)
+    }
+
     /// Probe one persisted allocation without a writer session. The serving
     /// lookup releases its manifest guard before retrying a busy submission.
     pub(in crate::ed2k_transfer) async fn partial_allocation_available(
         &self,
         token: JobToken,
     ) -> Result<bool> {
+        Ok(matches!(
+            self.partial_backing(token, PartialCheck::Allocation)
+                .await?,
+            PartialBacking::Owned
+        ))
+    }
+
+    pub(in crate::ed2k_transfer) async fn partial_readable_bytes(
+        &self,
+        token: JobToken,
+        verified_end: u64,
+        io: &transfer::store::ScopedLockGuard<JobId>,
+    ) -> Result<u64> {
+        self.partial_offer_bytes(token, PartialCheck::Peer { verified_end }, io)
+            .await
+    }
+
+    async fn partial_offer_bytes(
+        &self,
+        token: JobToken,
+        check: PartialCheck,
+        io: &transfer::store::ScopedLockGuard<JobId>,
+    ) -> Result<u64> {
+        ensure!(*io.key() == token.job_id, "partial offer changed jobs");
+        let readable = match self.partial_backing(token, check).await? {
+            PartialBacking::Readable(len) => len,
+            PartialBacking::LostAfter(len) => {
+                // Never turn newly allocated sparse space into a verified part.
+                // Keep the I/O lock through the existing transaction and cache update.
+                self.invalidate_payload_handle(token);
+                self.retire_lost_partial_ranges(token, len, io).await?
+            }
+            _ => 0,
+        };
+        self.note_readable_payload(token, readable);
+        Ok(readable)
+    }
+
+    pub(in crate::ed2k_transfer) fn note_readable_payload(&self, token: JobToken, bytes: u64) {
+        if let Some(mut sessions) = self.active_job_session(token)
+            && let Some(session) = sessions.get_mut(&token.job_id)
+        {
+            session.readable_payload = (bytes != 0).then(|| (tokio::time::Instant::now(), bytes));
+        }
+    }
+
+    async fn partial_backing(
+        &self,
+        token: JobToken,
+        check: PartialCheck,
+    ) -> Result<PartialBacking> {
         let receipt = self
             .local_mutations
-            .submit_payload_read(&self.metadata, Request::PartialAllocation(token))?;
-        let Output::PartialAllocation(available) =
+            .submit_payload_read(&self.metadata, Request::PartialAllocation(token, check))?;
+        let Output::PartialAllocation(backing) =
             receipt.await.map_err(|_| LocalMutationError::Unknown)??
         else {
             unreachable!()
         };
-        Ok(available)
+        if matches!(backing, PartialBacking::Offline) {
+            self.record_unavailable_storage(token);
+        }
+        Ok(backing)
     }
 
     pub(in crate::ed2k_transfer) async fn payload_catalog_page(

@@ -11,6 +11,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
+import re
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +27,13 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLCHAIN = json.loads((ROOT / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+
+EGRESS_LABEL = "vpn leak-test (observed egress)"
+EGRESS_SCENARIOS = (
+    "tunnel_up_every_p2p_socket_is_bound_and_pinned_to_the_tunnel",
+    "tunnel_down_opens_zero_p2p_sockets_but_control_plane_answers",
+    "tunnel_pulled_mid_run_opens_no_new_p2p_socket",
+)
 
 STATIC_CHECKS = ("policy", "policy-tests", "fmt")
 COMPILE_CHECKS = ("clippy", "diagnostics", "webui-test")
@@ -92,16 +103,101 @@ def main(argv: list[str] | None = None) -> int:
 def execute_gate(gate: str, commands: list[tuple[str, list[str]]], env: dict[str, str]) -> Path:
     """Retain per-check timings and failures without reusing prior pass results."""
     output = require_path_env(env, "EMULEBB_WORKSPACE_OUTPUT_ROOT")
+    # Match Builder's Rust unit run layout. Tests may create sibling locks and
+    # keep SQLite handles open until Cargo exits, so cleanup belongs here.
+    output.mkdir(parents=True, exist_ok=True)
+    parent = output
+    for part in ("tmp", "rust-unit"):
+        parent = parent / part
+        parent.mkdir(exist_ok=True)
+        _direct_directory(parent)
+    scratch = parent / uuid4().hex
+    scratch.mkdir()
+    identity = _direct_directory(scratch)
+    marker = scratch / ".run.json"
+    receipt = {"producer": "rust-quality-gate", "pid": os.getpid(), "status": "running"}
+    with marker.open("x", encoding="utf-8") as stream:
+        json.dump(receipt, stream)
+        owner = os.fstat(stream.fileno())
+    child = env.copy()
+    for key in ("EMULEBB_RUST_TEST_SCRATCH", "TEMP", "TMP", "TMPDIR"):
+        child[key] = str(scratch)
+    child["PYTHONDONTWRITEBYTECODE"] = "1"
+    child["PYTHONPYCACHEPREFIX"] = str(scratch / "pycache")
+    try:
+        report = _run_checks(gate, commands, child, output, scratch)
+    except BaseException:
+        # Preserve failed fixtures for Builder's retention period. A stale
+        # running marker can be mistaken for a new process reusing this PID.
+        try:
+            _mark_failed(scratch, identity, marker, owner, receipt)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"Left unverified Rust gate marker unchanged: {error}", file=sys.stderr)
+        print(f"Retained failed Rust gate scratch: {scratch}", flush=True)
+        raise
+    if not os.path.samestat(identity, _direct_directory(scratch)):
+        raise RuntimeError(f"Replaced Rust gate scratch: {scratch}")
+    if _held(scratch) or any(os.path.lexists(path / ".retain") for path in (parent, parent.parent, output)):
+        print(f"Retained held Rust gate scratch: {scratch}", flush=True)
+        return report
+    if (marker.is_symlink() or marker.stat().st_nlink != 1
+            or json.loads(marker.read_text(encoding="utf-8")) != receipt):
+        raise RuntimeError(f"Changed Rust gate receipt: {marker}")
+    if not os.path.samestat(identity, _direct_directory(scratch)):
+        raise RuntimeError(f"Replaced Rust gate scratch: {scratch}")
+    shutil.rmtree(scratch)
+    return report
+
+
+def _mark_failed(scratch: Path, identity: os.stat_result, marker: Path,
+                 owner: os.stat_result, receipt: dict) -> None:
+    if not os.path.samestat(identity, _direct_directory(scratch)) or not os.path.samestat(owner, marker.lstat()):
+        raise RuntimeError(f"Replaced Rust gate owner: {marker}")
+    with marker.open("r+", encoding="utf-8") as stream:
+        actual = os.fstat(stream.fileno())
+        if (not os.path.samestat(owner, actual) or actual.st_nlink != 1
+                or json.load(stream) != receipt):
+            raise RuntimeError(f"Changed Rust gate receipt: {marker}")
+        stream.seek(0)
+        json.dump({**receipt, "status": "failed"}, stream)
+        stream.truncate()
+
+
+def _held(scratch: Path) -> bool:
+    pending = [scratch]
+    while pending:
+        with os.scandir(pending.pop()) as children:
+            for child in children:
+                if child.name.lower() == ".retain":
+                    return True
+                info = child.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    pending.append(child.path)
+    return False
+
+
+def _direct_directory(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise RuntimeError(f"Redirected Rust gate directory: {path}")
+    return info
+
+
+def _run_checks(gate, commands, env, output, scratch):
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     directory = output / "reports" / "rust-quality-gate" / run_id
     directory.mkdir(parents=True)
     path = directory / "results.json"
-    report = {"gate": gate, "started_at": datetime.now(timezone.utc).isoformat(), "status": "running", "checks": []}
+    report = {"gate": gate, "started_at": datetime.now(timezone.utc).isoformat(), "status": "running",
+              "scratch": scratch.relative_to(output).as_posix(), "checks": []}
     for label, command in commands:
         started = perf_counter()
         check = {"label": label, "command": command, "status": "failed"}
         try:
-            run_step(label, command, env)
+            result = run_step(label, command, env)
+            if label == EGRESS_LABEL:
+                verify_egress(result, check, env)
             check["status"] = "passed"
         except BaseException as exc:
             check["error"] = str(exc)
@@ -129,21 +225,7 @@ def build_env() -> dict[str, str]:
             "CARGO_TARGET_DIR must be "
             f"{expected_target}, got {target}"
         )
-    configure_output_scratch(env, output_root)
     return env
-
-
-def configure_output_scratch(env: dict[str, str], output_root: Path) -> Path:
-    """Route child-process temporary files into the canonical output root."""
-
-    scratch = output_root / "cache" / "tmp"
-    pycache = output_root / "cache" / "pycache"
-    scratch.mkdir(parents=True, exist_ok=True)
-    pycache.mkdir(parents=True, exist_ok=True)
-    for name in ("TEMP", "TMP", "TMPDIR"):
-        env[name] = str(scratch)
-    env["PYTHONPYCACHEPREFIX"] = str(pycache)
-    return scratch
 
 
 def require_path_env(env: dict[str, str], name: str) -> Path:
@@ -308,6 +390,21 @@ def diagnostics_step() -> tuple[str, list[str]]:
             "check",
             "-p",
             "emulebb-daemon",
+            # The binary alone misses diagnostics-only protocol tests. Keep
+            # their helper interfaces checked on each selected target.
+            "-p",
+            "emulebb-ed2k",
+            "-p",
+            "emulebb-core",
+            "-p",
+            "emulebb-rest",
+            "-p",
+            "emulebb-kad-net",
+            "-p",
+            "emulebb-kad-dht",
+            "-p",
+            "emulebb-diagnostics",
+            "--tests",
             "--bin",
             "emulebb-rust-diagnostics",
             "--features",
@@ -381,7 +478,7 @@ def test_vpn_leak_step() -> tuple[str, list[str]]:
     # egress recorder. The feature is test-only and must never reach a release
     # build (enforced by check_rust_client_policy.py).
     return (
-        "vpn leak-test (observed egress)",
+        EGRESS_LABEL,
         [
             "cargo",
             "test",
@@ -394,16 +491,55 @@ def test_vpn_leak_step() -> tuple[str, list[str]]:
             "--locked",
             "--",
             "--test-threads=1",
+            "--format=pretty",
+            "--color=never",
         ],
     )
 
 
-def run_step(label: str, command: list[str], env: dict[str, str]) -> None:
+def verify_egress(result: subprocess.CompletedProcess, check: dict, env: dict[str, str]) -> None:
+    """Require one successful libtest execution per mandatory observed-egress scenario."""
+    from ci_environment import input_state
+
+    source = input_state(ROOT, env.get("GITHUB_SHA", ""))
+    outcomes = {name: [] for name in EGRESS_SCENARIOS}
+    summaries = []
+    for line in result.stdout.splitlines():
+        if line.startswith("test result:"):
+            summaries.append(line)
+        case = re.fullmatch(r"test (\w+) \.\.\. (.*)", line)
+        if case and case[1] in outcomes:
+            outcomes[case[1]].append(case[2] if case[2] in {"ok", "FAILED"} else
+                                     "ignored" if case[2].partition(",")[0] == "ignored" else "unknown")
+
+    # WHY: libtest exits successfully with zero or ignored tests. Accept only
+    # complete, serial output from this suite, without counting workspace tests.
+    summary = re.match(r"test result: ok\. (\d+) passed; 0 failed;", summaries[0]) if len(summaries) == 1 else None
+    complete = summary is not None and int(summary[1]) >= len(outcomes)
+    check["egress"] = {
+        "revision": source["observed"], "dirty": source["dirty"],
+        "platform": sys.platform, "architecture": platform.machine(),
+        "returncode": result.returncode, "complete": complete, "scenarios": outcomes,
+    }
+    invalid = {name: values or ["missing"] for name, values in outcomes.items() if values != ["ok"]}
+    if result.returncode or not complete or invalid:
+        raise RuntimeError(
+            f"vpn_leak_egress failed (exit {result.returncode}, complete={complete}), "
+            f"expected exactly one ok per required scenario, discrepancies={invalid}"
+        )
+
+
+def run_step(label: str, command: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
     from ci_environment import prepare_command
     print(f"==> {label}", flush=True)
     command = prepare_command(command, env)
     print("+ " + " ".join(command), flush=True)
-    subprocess.run(command, cwd=ROOT, env=env, check=True)
+    if label == EGRESS_LABEL:
+        result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                encoding="utf-8", errors="replace", check=False)
+        print(result.stdout, end="", flush=True)
+        return result
+    return subprocess.run(command, cwd=ROOT, env=env, check=True)
 
 
 if __name__ == "__main__":

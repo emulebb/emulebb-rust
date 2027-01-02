@@ -138,6 +138,7 @@ async fn uncertain_library_metadata_commit_fences_profile_and_preserves_note_sch
         file_hash: hash.clone(),
         key: emulebb_metadata::MetadataKadOutboundPublishKey::Notes,
         published_at_s: 100,
+        source_route: None,
     };
     core.metadata_store
         .upsert_kad_outbound_publish(&schedule, 100)

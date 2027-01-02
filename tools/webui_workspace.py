@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Mapping
 
@@ -34,6 +35,13 @@ class WebUiWorkspace:
     dist: Path
     env: dict[str, str]
     output_root: Path
+
+    @contextmanager
+    def run_environment(self):
+        """Keep transient browser and npm files inside this external stage."""
+        with tempfile.TemporaryDirectory(prefix="run-", dir=self.source.parent) as scratch:
+            env = dict(self.env, TEMP=scratch, TMP=scratch, TMPDIR=scratch)
+            yield replace(self, env=env)
 
 
 def install_webui_dependencies(npm: str, workspace: WebUiWorkspace) -> None:
@@ -115,17 +123,13 @@ def _stage_webui_workspace(name: str, output_root: Path, process_env: dict[str, 
 
     npm_cache = output_root / "cache" / "npm"
     playwright_browsers = output_root / "cache" / "ms-playwright"
-    scratch = output_root / "cache" / "tmp"
     pycache = output_root / "cache" / "pycache"
     npm_cache.mkdir(parents=True, exist_ok=True)
     playwright_browsers.mkdir(parents=True, exist_ok=True)
-    scratch.mkdir(parents=True, exist_ok=True)
     pycache.mkdir(parents=True, exist_ok=True)
     process_env["NPM_CONFIG_CACHE"] = str(npm_cache)
     process_env["PLAYWRIGHT_BROWSERS_PATH"] = str(playwright_browsers)
     process_env["PYTHONPYCACHEPREFIX"] = str(pycache)
-    for variable in ("TEMP", "TMP", "TMPDIR"):
-        process_env[variable] = str(scratch)
     return WebUiWorkspace(source=source, dist=dist, env=process_env, output_root=output_root)
 
 

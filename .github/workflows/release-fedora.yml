@@ -83,7 +83,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: fe6dc597f453831aca351db4475cd49d435d328c
+          ref: 1ea83ad71da93abc4dc1d30c9afb2b6c49548983
           path: builder
           persist-credentials: false
       - &fedora-harness-checkout
@@ -91,7 +91,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: a1dac15f2d347b36c486e4a6905d709eb8740fb0
+          ref: d0b564a8d4d2d9625fa8712533db4c7796fc838d
           path: harness
           persist-credentials: false
       - &fedora-tooling-checkout
@@ -99,7 +99,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
-          ref: 61c87f6b3d1e9e1818173a84b5f928e7f92ed467
+          ref: 0230c298ad8f0be7b878d54441f34d7424ee6287
           path: tooling
           persist-credentials: false
       - name: Download the source-bound GNU payload
@@ -136,7 +136,7 @@ jobs:
               python3 -m venv /tmp/qualifier
               rust=/workspace/repos/emulebb-rust
               harness=/workspace/repos/emulebb-build-tests
-              /tmp/qualifier/bin/python -m pip install -r "$rust/tools/requirements-ci.txt" click==8.4.1 pydantic==2.14.3 psutil==7.2.2
+              /tmp/qualifier/bin/python -m pip install -r "$rust/tools/requirements-ci.txt" click==8.5.1 pydantic==2.14.4 psutil==7.2.2
               git config --global --add safe.directory "$rust"
               git config --global --add safe.directory "$harness"
               /tmp/qualifier/bin/python -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; directory = prepare_fedora_candidate(Path(\"/output\"), Path(\"/output/inputs\"), os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]); Path(\"/tmp/fedora-candidate-directory\").write_text(str(directory), encoding=\"utf-8\")"

@@ -11,6 +11,7 @@ use tokio::time::{Instant, error::Elapsed, timeout_at};
 
 use crate::{ed2k_string::Ed2kStringEncoding, ed2k_transfer::Ed2kTransferRuntime};
 
+use super::peer_upload::{PeerInput, PeerUploadFacet, wait_for_peer_input};
 use super::{
     Ed2kHelloIdentity, Ed2kPeerDispatcher, EmuleTcpPacket, OP_ASKSHAREDDIRS, OP_ASKSHAREDFILES,
     OP_ASKSHAREDFILESDIR,
@@ -43,7 +44,12 @@ pub(super) struct BrowsePeer {
 
 impl BrowsePeer {
     pub(super) fn from_hello(hello: &DecodedHelloProfile) -> Self {
-        let emule_version = hello.emule_version_tag.filter(|tag| tag >> 24 == 0);
+        // Stock BaseClient separates the top software byte and ignores the
+        // seven build bits. Compatible clients negotiate by version too.
+        let emule_version = hello
+            .emule_version_tag
+            .map(|tag| tag & 0x00ff_ff80)
+            .filter(|v| *v != 0);
         let compact_tags = emule_version.is_some_and(|version| version >= ((42 << 10) | (7 << 7)));
         let supports_dirs = hello.is_mule_hello || hello.stock_software.is_hybrid();
         let mldonkey = hello.stock_software.has_mldonkey_trailer();
@@ -63,6 +69,8 @@ impl BrowsePeer {
                     hello.misc_options1.unicode_support,
                 ),
                 compact_tags,
+                integer_media_length: emule_version.is_some_and(|v| v >= ((42 << 10) | (4 << 7))),
+                numeric_media_tags: hello.stock_software.is_amule(),
                 emule_family: emule_version.is_some(),
                 supports_large_files: hello.supports_large_files,
                 local_endpoint: None,
@@ -130,6 +138,18 @@ pub(super) struct BrowseConnection {
 }
 
 impl BrowseConnection {
+    /// Preserve both a remote peer's directory listing and our own pending request.
+    pub(super) fn detach_if_idle(&self) -> bool {
+        self.serving
+            .directories
+            .as_ref()
+            .is_none_or(|dirs| dirs.labels().is_empty())
+            && self
+                .session
+                .as_ref()
+                .is_none_or(PeerBrowseSession::detach_if_idle)
+    }
+
     pub(super) fn negotiate_hello(&mut self, hello: &DecodedHelloProfile) -> BrowsePeer {
         self.apply_legacy_info(BrowsePeer::from_hello(hello))
     }
@@ -278,8 +298,9 @@ async fn authorized(runtime: &Ed2kTransferRuntime, identity: BrowseIdentity<'_>)
 
 pub(super) enum PeerOrBrowse {
     Packet(std::result::Result<Result<Option<EmuleTcpPacket>>, Elapsed>),
-    Browse(Vec<u8>),
-    AichWork,
+    Command(super::peer_dispatcher::PeerCommand),
+    LocalWork,
+    Upload,
 }
 
 pub(super) async fn read_peer_or_browse(
@@ -287,17 +308,21 @@ pub(super) async fn read_peer_or_browse(
     read_timeout: Duration,
     flow: &'static str,
     peer_addr: SocketAddr,
-    aich_work: impl Future<Output = ()>,
+    upload: Option<&mut PeerUploadFacet>,
+    local_work: impl Future<Output = ()>,
 ) -> PeerOrBrowse {
     let deadline = Instant::now() + read_timeout;
     let input = tokio::select! {
         biased;
-        input = timeout_at(deadline, transport.wait_for_input()) => input,
-        () = aich_work => return PeerOrBrowse::AichWork,
+        input = timeout_at(deadline, wait_for_peer_input(transport, upload)) => input,
+        () = local_work => return PeerOrBrowse::LocalWork,
     };
     let read = match input {
-        Ok(Ok(Some(frame))) => return PeerOrBrowse::Browse(frame),
-        Ok(Ok(None)) => Ok(read_ready_packet(transport, deadline, flow, peer_addr).await),
+        Ok(Ok(PeerInput::Upload)) => return PeerOrBrowse::Upload,
+        Ok(Ok(PeerInput::Socket(Some(frame)))) => return PeerOrBrowse::Command(frame),
+        Ok(Ok(PeerInput::Socket(None))) => {
+            Ok(read_ready_packet(transport, deadline, flow, peer_addr).await)
+        }
         Ok(Err(error)) => Ok(Err(error.into())),
         Err(elapsed) => Err(elapsed),
     };
@@ -322,6 +347,49 @@ pub(super) async fn read_ready_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_and_client_id_negotiate_independent_browse_fields() {
+        use crate::ed2k_tcp::{
+            CT_EMULE_VERSION, TAGTYPE_UINT32, hello::decode_hello_answer_profile,
+        };
+        let decode = |tag: u32| {
+            let mut hello = vec![0x61; 16];
+            hello.extend(0u32.to_le_bytes());
+            hello.extend(4662u16.to_le_bytes());
+            hello.extend(1u32.to_le_bytes());
+            hello.extend([TAGTYPE_UINT32, 1, 0, CT_EMULE_VERSION]);
+            hello.extend(tag.to_le_bytes());
+            hello.extend([0; 6]);
+            BrowsePeer::from_hello(&decode_hello_answer_profile(&hello).unwrap()).encoding
+        };
+        let v042 = 42 << 10;
+        for (tag, family, integer, compact, numeric) in [
+            (
+                (3 << 24) | (2 << 17) | (3 << 10) | (1 << 7),
+                true,
+                true,
+                true,
+                true,
+            ),
+            (0x7f, false, false, false, false),
+            (v042 | (3 << 7) | 0x7f, true, false, false, false),
+            (v042 | (4 << 7), true, true, false, false),
+            (v042 | (7 << 7), true, true, true, false),
+        ] {
+            let peer = decode(tag);
+            assert_eq!(
+                (
+                    peer.emule_family,
+                    peer.integer_media_length,
+                    peer.compact_tags,
+                    peer.numeric_media_tags
+                ),
+                (family, integer, compact, numeric),
+                "CT_EMULE_VERSION {tag:#x}"
+            );
+        }
+    }
 
     fn identity(hash: [u8; 16], session: &Ed2kPeerSecureIdentState) -> BrowseIdentity<'_> {
         BrowseIdentity {

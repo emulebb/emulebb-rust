@@ -17,7 +17,7 @@ use crate::{
         decode_public_ip_answer_payload, decode_reask_callback_tcp_payload,
         dump_ed2k_tcp_download_meta,
     },
-    ed2k_transfer::{Ed2kSourceHint, Ed2kTransferRuntime},
+    ed2k_transfer::{DownloadRouteSource, Ed2kTransferRuntime},
 };
 
 const MAX_FILE_COMMENT_CHARS: usize = 128;
@@ -27,12 +27,12 @@ pub(super) fn handle_public_ip_answer(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
     payload: &[u8],
-) -> Result<()> {
+) -> Result<std::net::Ipv4Addr> {
     let public_ip = decode_public_ip_answer_payload(payload)?;
     dump_ed2k_tcp_download_meta(peer_addr, Some(transport.mode), "public_ip_answer", || {
         format!("public_ip={public_ip}")
     });
-    Ok(())
+    Ok(public_ip)
 }
 
 /// OP_CALLBACK: a Kad firewalled-callback request relayed to us.
@@ -140,6 +140,9 @@ pub(super) fn handle_buddy_ping_pong(transport: &Ed2kTransport, peer_addr: Socke
 pub(super) struct FileDescriptionTarget<'a> {
     pub hash: &'a str,
     pub job: emulebb_metadata::JobToken,
+    pub owner: DownloadRouteSource,
+    pub user_hash: Option<[u8; 16]>,
+    pub connect_options: Option<u8>,
 }
 
 /// OP_FILEDESC: the peer's file rating/comment description.
@@ -148,7 +151,6 @@ pub(super) async fn handle_file_desc(
     peer_addr: SocketAddr,
     transfer_runtime: &Ed2kTransferRuntime,
     target: FileDescriptionTarget<'_>,
-    mut source: Ed2kSourceHint,
     payload: &[u8],
     encoding: Ed2kStringEncoding,
 ) -> Result<()> {
@@ -166,12 +168,25 @@ pub(super) async fn handle_file_desc(
             comment.chars().count()
         )
     });
-    source.file_comment = comment;
-    source.file_rating = file_desc.rating;
-    transfer_runtime
-        .remember_source_file_description(target.job, source)
-        .await?;
-    Ok(())
+    if let DownloadRouteSource::Endpoint(address) = target.owner {
+        let mut source =
+            super::connected_peer_source(address, target.user_hash, target.connect_options);
+        source.file_comment = comment;
+        source.file_rating = file_desc.rating;
+        transfer_runtime
+            .remember_source_file_description(target.job, source)
+            .await
+    } else {
+        transfer_runtime
+            .remember_callback_reply(
+                target.job,
+                target.owner,
+                target.user_hash,
+                target.connect_options,
+                Some((comment, file_desc.rating)),
+            )
+            .await
+    }
 }
 
 /// OP_REQUESTPREVIEW: a preview request from the peer.

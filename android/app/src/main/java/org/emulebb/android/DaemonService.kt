@@ -57,6 +57,7 @@ class DaemonService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val desired = AtomicBoolean(false)
     private val networkNotificationPending = AtomicBoolean(false)
+    private val routeInvalidated = AtomicBoolean(false)
     private val prefs by lazy { getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE) }
     private var phase = "Stopped"
     private var error: String? = null
@@ -69,7 +70,6 @@ class DaemonService : Service() {
     private var confirmedStopped = false
     private var stopRequest: String? = null
     private var stopCommandPending = false
-    private var restartForNetwork = false
     private var stopFailures = 0
     private var statusFailures = 0
     private var notifiedPhase: String? = null
@@ -116,26 +116,24 @@ class DaemonService : Service() {
     private fun defaultRouteChanged() {
         publicIpv4 = null
         recordEvent(AndroidSupportLog.Event.NETWORK_CHANGED)
-        notifyNetworkChanged()
-        if (desired.get() && (phase == "Running" || (phase == "Starting" && !waitingForNetwork))) {
-            restartForNetwork = true
-            phase = "Stopping"
-            requestNativeStop()
-        }
+        notifyNetworkChanged(replaced = true)
     }
 
     private fun recordEvent(event: AndroidSupportLog.Event) {
         AndroidSupportLog.enqueue(this, System.currentTimeMillis(), event)
     }
 
-    private fun notifyNetworkChanged() {
+    private fun notifyNetworkChanged(replaced: Boolean = false) {
         if (destroyed || !desired.get()) return
+        // A later, unchanged LinkProperties event must not hide a default route loss.
+        if (replaced) routeInvalidated.set(true)
         if (!networkNotificationPending.compareAndSet(false, true)) return
         commands.execute {
             // Coalesce callbacks while setup occupies the command executor.
             // Reset before JNI so an event racing this call retains a final wake.
             networkNotificationPending.set(false)
-            try { if (desired.get()) NativeBridge.call("networkChanged") }
+            val replacedRoute = routeInvalidated.getAndSet(false)
+            try { if (desired.get()) NativeBridge.call("networkChanged", "replaced" to replacedRoute) }
             catch (failure: Exception) {
                 handler.post { if (!destroyed && desired.get()) fail(failure.message ?: "Cannot notify native network change") }
             }
@@ -308,13 +306,11 @@ class DaemonService : Service() {
             if (destroyed) return
             try {
                 if (!ShellFiles.hasRequiredStorageAccess(this@DaemonService) && desired.get()) {
-                    restartForNetwork = false
                     error = "All-files access was revoked; stopping the daemon"
                     setDesired(false)
                     requestNativeStop()
                 }
                 if (!hasLocalNetworkPermission() && desired.get()) {
-                    restartForNetwork = false
                     error = "Local-network permission was revoked; stopping the daemon"
                     setDesired(false)
                     requestNativeStop()
@@ -326,12 +322,12 @@ class DaemonService : Service() {
                 val status = NativeBridge.call("status") as JSONObject
                 val nextPhase = status.getString("phase")
                 statusFailures = 0
-                if (phase != "Running" && nextPhase == "Running" && desired.get() && !restartForNetwork) {
+                if (phase != "Running" && nextPhase == "Running" && desired.get()) {
                     recordEvent(AndroidSupportLog.Event.RUNNING)
                 }
                 phase = nextPhase
                 publicIpv4 = status.optString("publicIpv4").takeUnless {
-                    it.isEmpty() || it == "null" || network == null || !desired.get() || restartForNetwork
+                    it.isEmpty() || it == "null" || network == null || !desired.get()
                 }
                 waitingForNetwork = status.getBoolean("waitingForNetwork")
                 address = status.optString("address").takeUnless { it.isEmpty() || it == "null" }
@@ -341,17 +337,12 @@ class DaemonService : Service() {
                     finishStopped()
                     return
                 }
-                if ((!desired.get() || restartForNetwork) && (phase == "Running" || phase == "Starting")) {
+                if (!desired.get() && (phase == "Running" || phase == "Starting")) {
                     phase = "Stopping"
                     if (stopFailures in 1..2) requestNativeStop()
                     if (stopFailures >= 3) error = "Native Stop failed. Use Android app settings to force-stop eMuleBB."
                 }
                 if (phase == "Stopped") {
-                    if (desired.get() && restartForNetwork) {
-                        restartForNetwork = false
-                        startNative()
-                        return
-                    }
                     // A graceful REST shutdown is an explicit stop, too. Process
                     // death never reaches this path, retaining restart intent.
                     finishStopped()
@@ -367,7 +358,6 @@ class DaemonService : Service() {
                 statusFailures = (statusFailures + 1).coerceAtMost(3)
                 error = failure.message ?: "Cannot inspect native runtime"
                 setDesired(false)
-                restartForNetwork = false
                 phase = "Stopping"
                 if (!NativeBridge.isAvailable()) finishStopped()
                 else {
@@ -398,7 +388,6 @@ class DaemonService : Service() {
         }
         recordEvent(AndroidSupportLog.Event.STOP_REQUESTED)
         setDesired(false)
-        restartForNetwork = false
         confirmedStopped = false
         stopFailures = 0
         statusFailures = 0
@@ -409,7 +398,6 @@ class DaemonService : Service() {
     private fun fail(message: String) {
         error = message
         setDesired(false)
-        restartForNetwork = false
         phase = "Stopping"
         requestNativeStop()
     }

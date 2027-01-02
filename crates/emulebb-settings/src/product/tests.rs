@@ -16,26 +16,140 @@ fn apply_value(
 }
 
 #[test]
+fn kad_service_limits_are_independent_validated_live_settings() {
+    let initial = SavedSettings::default();
+    let publish = "sharing.kadPublishMaxPacketsPerSecond";
+    let serving = "sharing.kadBuddyMaxSlots";
+    let constrained = apply_value(&initial, publish, &json!(2)).unwrap();
+    let stopped = apply_value(&constrained, serving, &json!(0)).unwrap();
+    let values = stopped.values();
+    assert_eq!(values.sharing.kad_publish_max_packets_per_second, 2);
+    assert_eq!(values.sharing.kad_buddy_max_slots, 0);
+    assert!(values.sharing.kad_publishing_enabled && values.network.kad_enabled);
+    let plan = SettingsApplicationPlan::new(&initial.values(), &values).unwrap();
+    assert!(plan.pending_restart().is_empty());
+    assert_eq!(plan.candidate(), &values);
+    for (field, value) in [(publish, 1), (publish, 129), (serving, 9), (serving, -1)] {
+        let edit = apply_value(&initial, field, &json!(value));
+        assert!(edit.is_err() || !edit.unwrap().values().validate().is_empty());
+    }
+}
+
+#[test]
+fn remembering_kad_candidates_is_independent_of_live_buddy_service() {
+    let initial = SavedSettings::default();
+    let field = "network.rememberKadBuddies";
+    assert!(initial.values().network.remember_kad_buddies);
+    let disabled = apply_value(&initial, field, &json!(false)).unwrap();
+    let saved =
+        SavedSettings::decode_overrides(&disabled.to_overrides_json_bytes().unwrap()).unwrap();
+    let plan = SettingsApplicationPlan::new(&initial.values(), &saved.values()).unwrap();
+    assert!(plan.pending_restart().is_empty());
+    assert!(!plan.candidate().network.remember_kad_buddies);
+    assert!(plan.candidate().network.kad_enabled);
+    assert_eq!(plan.candidate().sharing, initial.values().sharing);
+    assert!(apply_value(&initial, field, &json!(1)).is_err());
+}
+
+#[test]
+fn automatic_discovery_has_a_durable_separate_restart_switch() {
+    let initial = SavedSettings::default();
+    let field = "network.autoSeedDiscovery";
+    let platform_default = cfg!(not(target_os = "android"));
+    assert_eq!(
+        initial.values().network.auto_seed_discovery,
+        platform_default
+    );
+    for enabled in [false, true] {
+        let edited = apply_value(&initial, field, &json!(enabled)).unwrap();
+        let saved =
+            SavedSettings::decode_overrides(&edited.to_overrides_json_bytes().unwrap()).unwrap();
+        assert_eq!(saved.values().network.auto_seed_discovery, enabled);
+        assert!(saved.values().network.auto_connect);
+        let plan = SettingsApplicationPlan::new(&initial.values(), &saved.values()).unwrap();
+        assert_eq!(
+            plan.pending_restart().len(),
+            usize::from(enabled != platform_default)
+        );
+        assert_eq!(
+            plan.candidate().network.auto_seed_discovery,
+            platform_default
+        );
+    }
+    assert!(apply_value(&initial, field, &json!("off")).is_err());
+}
+
+#[test]
+fn public_stun_permission_survives_a_round_trip_independently_of_list_downloads() {
+    let initial = SavedSettings::default();
+    let field = "network.publicStun";
+    let default = cfg!(not(target_os = "android"));
+    assert_eq!(initial.values().network.public_stun, default);
+    for seed in [false, true] {
+        let lists = apply_value(&initial, "network.autoSeedDiscovery", &json!(seed)).unwrap();
+        assert_eq!(lists.values().network.public_stun, default);
+        for enabled in [false, true] {
+            let edited = apply_value(&lists, field, &json!(enabled)).unwrap();
+            let bytes = edited.to_overrides_json_bytes().unwrap();
+            let stored: Value = serde_json::from_slice(&bytes).unwrap();
+            // Setting the current default explicitly clears a sparse override.
+            assert_eq!(
+                stored["network"].get("publicStun"),
+                (enabled != default).then_some(json!(enabled)).as_ref()
+            );
+            let saved = SavedSettings::decode_overrides(&bytes).unwrap();
+            assert_eq!(saved.values().network.public_stun, enabled);
+            assert_eq!(saved.values().network.auto_seed_discovery, seed);
+            let plan = SettingsApplicationPlan::new(&lists.values(), &saved.values()).unwrap();
+            assert_eq!(
+                plan.pending_restart().len(),
+                usize::from(enabled != default)
+            );
+            assert_eq!(plan.candidate(), &lists.values());
+        }
+    }
+    // A custom choice already stored on another target remains custom even
+    // when its value coincides with the local default.
+    let imported = json!({"network":{"publicStun":default}});
+    let saved = SavedSettings::decode_overrides(&serde_json::to_vec(&imported).unwrap()).unwrap();
+    assert_eq!(saved.network.public_stun.mode, ValueMode::Custom);
+    assert_eq!(saved.network.public_stun.value, default);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved.to_overrides_json_bytes().unwrap()).unwrap(),
+        imported
+    );
+    assert!(apply_value(&initial, field, &json!("true")).is_err());
+}
+
+#[test]
 fn complete_defaults_and_metadata_have_exactly_the_same_typed_leaves() {
     let saved = SavedSettings::default();
     let values = saved.values();
     assert!(values.validate().is_empty());
     let specs = setting_specs();
-    assert_eq!(specs.len(), 63);
+    // Pin the reviewed public inventory once. Other checks compare against the catalog.
+    assert_eq!(specs.len(), 69);
     assert_eq!(
         specs
             .iter()
             .map(|spec| spec.key)
             .collect::<HashSet<_>>()
             .len(),
-        63
+        specs.len()
     );
     let plain = serde_json::to_value(values).unwrap();
     let document = serde_json::to_value(&saved).unwrap();
     // The Python fixture initializer consumes this generated snapshot. Product
     // runtime code always uses the typed declaration, never this test fixture.
-    let fixture: Value =
+    let mut fixture: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/default-settings.json")).unwrap();
+    // The shared snapshot is for non-Android targets.
+    for key in ["autoSeedDiscovery", "publicStun"] {
+        assert_eq!(fixture["network"][key]["value"], true);
+        if cfg!(target_os = "android") {
+            fixture["network"][key]["value"] = json!(false);
+        }
+    }
     assert_eq!(
         document, fixture,
         "Regenerate the harness fixture from compiled setting metadata after changing defaults."
@@ -228,6 +342,39 @@ fn dependent_checks_do_not_report_secondary_connection_errors_after_invalid_cap(
     let issues = values.validate();
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].key.as_str(), "network.connections.maxConnections");
+}
+
+#[test]
+fn external_listener_assignment_requires_an_exclusive_guarded_interface() {
+    let mut values = SavedSettings::default().values();
+    assert_eq!(
+        values.network.p2p.forwarded_port_source,
+        ForwardedPortSource::Configured
+    );
+    for source in [ForwardedPortSource::Gluetun, ForwardedPortSource::LeaseFile] {
+        values.network.p2p.forwarded_port_source = source;
+        values.security.vpn_guard.mode = VpnMode::Off;
+        values.network.nat.enabled = true;
+        values.network.p2p.bind_interface = None;
+        assert!(!values.validate().is_empty());
+        values.network.p2p.bind_ip = Some(Ipv4Addr::new(10, 8, 0, 2));
+        values.security.vpn_guard.mode = VpnMode::Block;
+        values.network.nat.enabled = false;
+        assert!(!values.validate().is_empty());
+        values.network.p2p.bind_interface = Some("tun0".to_owned());
+        assert!(values.validate().is_empty());
+        values.network.nat.enabled = true;
+        assert!(!values.validate().is_empty());
+        values.network.nat.enabled = false;
+        values.network.nat.require_initial_mapping = true;
+        assert!(!values.validate().is_empty());
+        values.network.nat.require_initial_mapping = false;
+        values.network.nat.external_ip_override = Some(Ipv4Addr::new(8, 8, 4, 4));
+        assert!(!values.validate().is_empty());
+        values.network.nat.external_ip_override = None;
+        values.security.vpn_guard.mode = VpnMode::Off;
+        assert!(!values.validate().is_empty());
+    }
 }
 
 #[test]

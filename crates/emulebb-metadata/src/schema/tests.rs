@@ -5,6 +5,7 @@ use rusqlite::params;
 fn current_marker_cannot_hide_missing_indexes_triggers_or_wrong_columns() {
     for damage in [
         "DROP INDEX search_results_claim_idx",
+        "DROP INDEX download_job_sources_verified_direct_idx",
         "DROP TRIGGER file_names_ai",
         "ALTER TABLE known_files ADD COLUMN obsolete_value TEXT",
         "DELETE FROM profile",
@@ -12,6 +13,8 @@ fn current_marker_cannot_hide_missing_indexes_triggers_or_wrong_columns() {
         "DELETE FROM download_job_counts",
         "DELETE FROM discovery_initialization WHERE domain = 'kad'",
         "DELETE FROM kad_routing_revision",
+        "DROP TABLE kad_buddy_candidates",
+        "DROP TABLE nat_port_hints",
     ] {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::SCHEMA_SQL).unwrap();
@@ -131,6 +134,11 @@ fn schema_rejects_wrong_storage_types_null_keys_and_out_of_range_values() {
         "INSERT INTO metadata_schema(schema_id,schema_version,created_at_s) VALUES ('second-schema',1,0)",
         "UPDATE discovery_initialization SET status = 'invalid' WHERE domain = 'kad'",
         "INSERT INTO discovery_initialization(domain,status) VALUES ('invalid','pending')",
+        "INSERT INTO nat_port_hints VALUES ('other',zeroblob(32),41327,1)",
+        "INSERT INTO nat_port_hints VALUES ('tcp',zeroblob(31),41327,1)",
+        "INSERT INTO nat_port_hints VALUES ('udp',zeroblob(32),0,1)",
+        "INSERT INTO nat_port_hints VALUES ('tcp',zeroblob(32),65536,1)",
+        "INSERT INTO nat_port_hints VALUES ('udp',zeroblob(32),41327,-1)",
         "INSERT INTO shared_file_ignore_patterns(pattern,created_at_s) VALUES (NULL,0)",
         "INSERT INTO peer_credits(user_hash,first_seen_at_s,last_seen_at_s) VALUES(NULL,0,0)",
         "INSERT INTO peer_credits(user_hash,secure_ident_pubkey,first_seen_at_s,last_seen_at_s) VALUES(zeroblob(16),zeroblob(81),0,0)",
@@ -253,6 +261,46 @@ fn verification_requires_immutable_accepted_content_identity() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn verified_direct_sources_are_unique_per_job_and_user_hash() {
+    let store = MetadataStore::in_memory().unwrap();
+    let conn = store.connection().unwrap();
+    conn.execute_batch(
+        "INSERT INTO known_files(id,ed2k_hash,display_name,first_seen_at_s,last_seen_at_s,updated_at_s)
+         VALUES (1,zeroblob(16),'sample',0,0,0), (2,x'11111111111111111111111111111111','other',0,0,0);
+         INSERT INTO download_jobs(id,known_file_id,display_name,part_size_bytes,part_count,delivery_state,created_at_s,updated_at_s)
+         VALUES (1,1,'sample',1,0,'pending',0,0), (2,2,'other',1,0,'pending',0,0);
+         INSERT INTO download_job_sources(id,job_id,ip,tcp_port,user_hash,first_seen_at_s,last_seen_at_s)
+         VALUES (1,1,'192.0.2.1',4662,x'11111111111111111111111111111111',0,0),
+                (2,1,'192.0.2.2',4662,x'11111111111111111111111111111111',0,0),
+                (3,1,'192.0.2.3',4662,x'22222222222222222222222222222222',0,0),
+                (4,2,'192.0.2.1',4662,x'11111111111111111111111111111111',0,0),
+                (5,1,'192.0.2.5',4662,NULL,0,0);",
+    )
+    .unwrap();
+    let verify = "UPDATE download_job_sources SET verified_direct_at_s=?1 WHERE id=?2";
+    assert!(conn.execute(verify, [-1, 1]).is_err());
+    assert!(conn.execute(verify, [0, 5]).is_err());
+    for id in [1, 3, 4] {
+        assert_eq!(conn.execute(verify, [0, id]).unwrap(), 1);
+    }
+    assert!(conn.execute(verify, [1, 2]).is_err());
+    for change in [
+        "user_hash=NULL",
+        "low_client_id=8,server_ip=3221225991,server_port=4661",
+        "kad_low_id=1,discovery_source=3",
+    ] {
+        let sql = format!("UPDATE download_job_sources SET {change} WHERE id=1");
+        assert!(conn.execute(&sql, []).is_err(), "accepted {change}");
+    }
+    conn.execute(
+        "UPDATE download_job_sources SET verified_direct_at_s=NULL WHERE id=1",
+        [],
+    )
+    .unwrap();
+    assert_eq!(conn.execute(verify, [1, 2]).unwrap(), 1);
 }
 
 #[test]

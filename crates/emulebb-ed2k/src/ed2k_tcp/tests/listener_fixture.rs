@@ -69,16 +69,116 @@ pub(super) struct VerifiedUploadFile {
 
 pub(super) struct ListenerTestRuntime {
     listener: Option<TcpListener>,
-    dht: DhtNode,
+    pub(super) dht: DhtNode,
     pub(super) server_state: Arc<RwLock<Ed2kServerState>>,
     server_search: crate::ed2k_server::Ed2kServerSearchHandle,
     _server_search_inbox: crate::ed2k_server::Ed2kServerSearchInbox,
     pub(super) kad_firewall: Arc<Mutex<KadFirewallState>>,
-    secure_ident: Arc<Ed2kSecureIdent>,
+    pub(super) secure_ident: Arc<Ed2kSecureIdent>,
     hello_identity: Ed2kHelloIdentity,
     pub(super) peer_addr: SocketAddr,
     pub(super) transfer_runtime: Arc<Ed2kTransferRuntime>,
     pub(super) buddy_registry: crate::buddy_socket::BuddySocketRegistry,
+}
+
+pub(super) async fn seed_verified_upload(
+    runtime: &Ed2kTransferRuntime,
+    name: &str,
+    payload: Vec<u8>,
+) -> VerifiedUploadFile {
+    let file_hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
+    let job = crate::ed2k_transfer::test_support::admit_download_job(
+        runtime,
+        file_hash,
+        name.to_string(),
+        payload.len() as u64,
+    );
+    runtime.ensure_job(&job).await.unwrap();
+    runtime
+        .store_md4_hashset(job.token, Vec::new())
+        .await
+        .unwrap();
+    runtime
+        .store_piece_data(job.token, 0, &payload)
+        .await
+        .unwrap();
+
+    VerifiedUploadFile { file_hash, payload }
+}
+
+pub(super) async fn check_missing_reverse_file(stream: &mut TcpStream) {
+    let missing = Ed2kHash([0xD7; 16]);
+    stream
+        .write_all(&encode_request_filename(
+            &missing,
+            4096,
+            FILENAME_EXTENSION_V2,
+            std::iter::once(false),
+        ))
+        .await
+        .unwrap();
+    // Stock ignores a standalone unknown filename. The status request
+    // gets exactly one negative answer. No upload slot may follow the ask.
+    stream
+        .write_all(&encode_packet(OP_EDONKEYPROT, OP_SETREQFILEID, &missing.0))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(stream).await,
+        encode_file_req_ans_nofil(&missing)
+    );
+    request_upload_file(stream, &missing).await;
+}
+
+/// Run on the existing connection with the download already in progress.
+/// Read the next frame strictly so duplicate answers or a second HELLO fail.
+pub(super) async fn start_reverse_upload(
+    stream: &mut TcpStream,
+    runtime: &Ed2kTransferRuntime,
+    file: &VerifiedUploadFile,
+    identity: [u8; 16],
+) -> uuid::Uuid {
+    check_missing_reverse_file(stream).await;
+    let hash = file.file_hash;
+    stream
+        .write_all(&encode_request_filename(
+            &hash,
+            file.payload.len() as u64,
+            FILENAME_EXTENSION_V2,
+            std::iter::once(false),
+        ))
+        .await
+        .unwrap();
+    let reply = read_packet(stream).await;
+    assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_REQFILENAMEANSWER));
+    assert_eq!(
+        decode_request_filename_answer(&reply[6..], crate::ed2k_string::Ed2kStringEncoding::Utf8,)
+            .unwrap(),
+        (hash, "reverse.zip".to_owned())
+    );
+    stream
+        .write_all(&encode_packet(OP_EDONKEYPROT, OP_SETREQFILEID, &hash.0))
+        .await
+        .unwrap();
+    let reply = read_packet(stream).await;
+    assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_FILESTATUS));
+    assert_eq!(decode_file_status_payload(&reply[6..]).unwrap().0, hash);
+    request_upload_file(stream, &hash).await;
+    assert_eq!(read_packet(stream).await, encode_accept_upload_req());
+    let queue = runtime.upload_queue_snapshot().await;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].user_hash, Some(identity));
+    assert_eq!(queue[0].file_hash, hash.to_string());
+    assert!(queue[0].connected);
+    assert_eq!(queue[0].queue_rank, None);
+    request_upload_parts(stream, &hash, &[(0, 2048)]).await;
+    // The ZIP fixture is never compressed. A second grant must not be
+    // silently consumed by a permissive payload reader.
+    assert_eq!(
+        read_packet(stream).await,
+        encode_sending_part(&hash, 0, 2048, &file.payload[..2048], false).unwrap()
+    );
+    queue[0].id
 }
 
 impl ListenerTestRuntime {
@@ -118,6 +218,69 @@ impl ListenerTestRuntime {
         }
     }
 
+    /// Bootstrap the same shared UDP socket the promotion driver will use.
+    /// The local responder supplies one contact and no other route.
+    pub(super) async fn bootstrap_promotion_kad(
+        &mut self,
+        relay: &tokio::net::UdpSocket,
+    ) -> tokio::task::JoinHandle<()> {
+        use emulebb_kad_proto::packet::{BootstrapRes, Res};
+        self.dht = DhtNode::new(DhtConfig {
+            bind_addr: Some(test_bind_addr()),
+            node_id: self.dht.own_id(),
+            nodes_text: Some(relay.local_addr().unwrap().to_string()),
+            bootstrap_min_routing_contacts: 1,
+            obfuscation_enabled: false,
+            ..DhtConfig::default()
+        })
+        .await
+        .unwrap();
+        let receiver = self.dht.start();
+        let respond = async {
+            let mut buffer = [0; 1500];
+            let (size, client) = relay.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(client, self.dht.bind_addr().unwrap());
+            assert!(matches!(
+                KadPacket::decode(&buffer[..size]).unwrap(),
+                KadPacket::BootstrapReq
+            ));
+            let sender_id = NodeId::from_bytes([0x62; 16]);
+            let reply = KadPacket::BootstrapRes(BootstrapRes {
+                sender_id,
+                sender_tcp_port: 4662,
+                sender_version: 9,
+                contacts: vec![],
+            });
+            relay
+                .send_to(&reply.encode().unwrap(), client)
+                .await
+                .unwrap();
+            let (size, from) = relay.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(from, client);
+            let KadPacket::Req(req) = KadPacket::decode(&buffer[..size]).unwrap() else {
+                panic!("expected Kad bootstrap self lookup")
+            };
+            assert_eq!(req.recipient_id, sender_id);
+            assert_eq!(req.target, self.dht.own_id());
+            let reply = KadPacket::Res(Res {
+                target: req.target,
+                contacts: vec![],
+            });
+            relay
+                .send_to(&reply.encode().unwrap(), client)
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(self.dht.bootstrap(), respond)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(self.dht.is_bootstrapped());
+        receiver
+    }
+
     pub(super) fn set_kad_running(&self, running: bool) {
         self.dht.set_running(running);
     }
@@ -147,24 +310,7 @@ impl ListenerTestRuntime {
         name: &str,
         payload: Vec<u8>,
     ) -> VerifiedUploadFile {
-        let file_hash = Ed2kHash::from_bytes(Md4::digest(&payload).into());
-        let job = crate::ed2k_transfer::test_support::admit_download_job(
-            &self.transfer_runtime,
-            file_hash,
-            name.to_string(),
-            payload.len() as u64,
-        );
-        self.transfer_runtime.ensure_job(&job).await.unwrap();
-        self.transfer_runtime
-            .store_md4_hashset(job.token, Vec::new())
-            .await
-            .unwrap();
-        self.transfer_runtime
-            .store_piece_data(job.token, 0, &payload)
-            .await
-            .unwrap();
-
-        VerifiedUploadFile { file_hash, payload }
+        seed_verified_upload(&self.transfer_runtime, name, payload).await
     }
 
     /// Build the outbound promote-connect driver over this fixture's runtime,
@@ -175,6 +321,7 @@ impl ListenerTestRuntime {
         Arc::new(crate::ed2k_tcp::upload_promote::UploadPromoteDriver {
             egress_route: crate::networking::EgressRoute::StrictInterface,
             dht: self.dht.clone(),
+            ip_filter: crate::ipfilter::IpFilter::default(),
             server_state: Arc::clone(&self.server_state),
             server_search: self.server_search.clone(),
             kad_firewall: Arc::clone(&self.kad_firewall),
@@ -223,6 +370,42 @@ impl ListenerTestRuntime {
             },
         ));
         (handle, cancel, task)
+    }
+
+    /// Run the production accept loop and its shutdown barrier, including
+    /// the promote driver. Individual session fixtures do not own the queue.
+    pub(super) fn spawn_owned_listener(
+        &mut self,
+    ) -> (
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use crate::ed2k_tcp::{Ed2kListenerOptions, run_ed2k_listener};
+        let (callback_sessions, callback_session_inbox) = ed2k_callback_session_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(run_ed2k_listener(Ed2kListenerOptions {
+            egress_route: crate::networking::EgressRoute::StrictInterface,
+            listener: Arc::new(self.listener.take().expect("listener already spawned")),
+            dht: self.dht.clone(),
+            server_state: Arc::clone(&self.server_state),
+            server_search: self.server_search.clone(),
+            kad_firewall: Arc::clone(&self.kad_firewall),
+            secure_ident: Arc::clone(&self.secure_ident),
+            transfer_runtime: Arc::clone(&self.transfer_runtime),
+            hello_identity: self.hello_identity.clone(),
+            cancel: cancel.clone(),
+            ip_filter: crate::ipfilter::IpFilter::default(),
+            reachability: crate::reachability::ReachabilityRuntimeAuthority::new().reader(),
+            buddy_registry: self.buddy_registry.clone(),
+            port_test_registry: crate::PortTestRegistry::new(),
+            callback_sessions,
+            callback_session_inbox,
+            callback_timeout: crate::ed2k_tcp::ED2K_CONNECTION_IDLE_TIMEOUT,
+            detect_tcp_error_flooder: false,
+            tcp_error_flooder_interval: Duration::from_secs(30),
+            tcp_error_flooder_threshold: 10,
+        }));
+        (cancel, task)
     }
 
     pub(super) fn spawn_listener_connections(
@@ -356,10 +539,42 @@ pub(super) fn spawn_single_listener_connection_with_port_test_registry(
     hello_identity: Ed2kHelloIdentity,
     port_test_registry: crate::PortTestRegistry,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    start_single_listener_connection(
+        listener,
+        dht,
+        server_state,
+        kad_firewall,
+        secure_ident,
+        transfer_runtime,
+        hello_identity,
+        port_test_registry,
+    )
+    .0
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors the listener connection dependencies"
+)]
+pub(super) fn start_single_listener_connection(
+    listener: TcpListener,
+    dht: DhtNode,
+    server_state: Arc<RwLock<Ed2kServerState>>,
+    kad_firewall: Arc<Mutex<KadFirewallState>>,
+    secure_ident: Arc<Ed2kSecureIdent>,
+    transfer_runtime: Arc<Ed2kTransferRuntime>,
+    hello_identity: Ed2kHelloIdentity,
+    port_test_registry: crate::PortTestRegistry,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio_util::sync::CancellationToken,
+) {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let listener_stop = cancel.clone();
+    let owner = tokio::spawn(async move {
         let (stream, remote_addr) = listener.accept().await.unwrap();
         super::handle_connection(
-            super::Ed2kSessionSource::Inbound(stream),
+            super::Ed2kSessionSource::Inbound(stream, tokio::time::Instant::now()),
             remote_addr,
             super::Ed2kConnectionContext {
                 dht: &dht,
@@ -372,12 +587,13 @@ pub(super) fn spawn_single_listener_connection_with_port_test_registry(
                 buddy_registry: &crate::buddy_socket::BuddySocketRegistry::new(),
                 port_test_registry: &port_test_registry,
                 callback_sessions: callback_session_handle_for_test(),
-                cancel: &tokio_util::sync::CancellationToken::new(),
+                cancel: &listener_stop,
             },
         )
         .await
         .unwrap();
-    })
+    });
+    (owner, cancel)
 }
 
 pub(super) async fn connect_peer_and_exchange_hello(

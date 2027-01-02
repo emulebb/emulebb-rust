@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { DownloadSummary, SearchItem, SearchResult } from "../../src/api";
+import type { DownloadSource, DownloadSummary, SearchItem, SearchResult } from "../../src/api";
 import { installMockApi, mockDownloadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
@@ -54,6 +54,10 @@ for (const width of [320, 390]) {
     await page.getByRole("button", { name: "Connect", exact: true }).click();
     const input = page.getByRole("textbox", { name: "eD2K links" });
     await expect(input).toHaveValue(link);
+    await expect(page.getByRole("combobox", { name: "Link destination" })).toHaveValue("");
+    const stopped = page.getByRole("checkbox", { name: "Stopped", exact: true });
+    expect(await stopped.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
+    await expectNoOverflow(page);
     expect(requests.some((request) => request.method === "POST" && request.path === "downloads")).toBe(false);
     await page.getByRole("button", { name: "Add links", exact: true }).click();
     await expect.poll(() => requests.find((request) => request.method === "POST" && request.path === "downloads")?.body).toContain(link);
@@ -83,6 +87,7 @@ for (const width of [320, 390]) {
     await actions.getByRole("button", { name: "Start download", exact: true }).click();
     await trigger.click();
     await actions.getByRole("button", { name: "Verify download", exact: true }).click();
+    await expect(page.getByText("The daemon did not report what was verified.")).toBeVisible();
     expect(controls).toEqual(["downloads/stop", "downloads/start", "downloads/verify"]);
     await expect(page).toHaveURL("/downloads?from=phone");
     await trigger.click();
@@ -93,14 +98,17 @@ for (const width of [320, 390]) {
     await page.clock.fastForward(10_000);
     await expect(details.getByRole("status", { name: "Update delayed: Details temporarily unavailable", exact: true })).toBeVisible();
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
+    const sections = details.getByRole("group", { name: "Download detail sections" });
+    await expect(sections).toBeVisible();
     await page.setViewportSize({ width: 1280, height: 840 });
+    await expect(sections).toHaveCount(0);
     await expect(page).toHaveURL("/downloads/1");
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
     await page.setViewportSize({ width, height: 640 });
+    await expect(sections).toBeVisible();
     await page.reload();
     await expect(page).toHaveURL("/downloads/1");
     await expect(details.getByText(job.name, { exact: true })).toBeVisible();
-    const sections = details.getByRole("group", { name: "Download detail sections" });
     const info = sections.getByRole("button", { name: "Info", exact: true });
     await expect(info).toHaveAttribute("aria-pressed", "true");
     await expect(details.getByRole("progressbar", { name: "Download progress" })).toBeVisible();
@@ -230,6 +238,88 @@ for (const width of [320, 390]) {
     await expect(page.getByRole("navigation", { name: "More views" }).getByRole("link", { name: "Settings", exact: true })).toHaveAttribute("href", "/settings");
   });
 }
+
+for (const [layout, width] of [["desktop", 1280], ["phone workflow", 390]] as const) {
+  test(`${layout} keeps Kad discovery when a Buddy callback retires`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 720 });
+    await page.addInitScript(() => sessionStorage.setItem("emulebb.webui.apiKey", "sample-key"));
+    await page.clock.install();
+    const mock = installMockApi([]);
+    const callback: DownloadSource = {
+      id: "17", userHash: "53".repeat(16), userName: "", address: "", port: 0, lowId: true,
+      discoverySource: "kad", connectionRoute: "kadBuddyCallback", downloadState: "downloading",
+      downloadRateBytesPerSecond: 2048, viewSharedFiles: false, sharedFilesRequestPending: false,
+      clientSoftware: "aMule", reportedFileNames: [], reportedFileNamesHasMore: false
+    };
+    await page.route("**/api/v1/**", (route) => {
+      if (new URL(route.request().url()).pathname === "/api/v1/downloads/1/sources") {
+        return route.fulfill({ json: { data: [callback], meta } });
+      }
+      return mock(route);
+    });
+    await page.goto("/downloads/1");
+    const details = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Download details" }) });
+    if (layout === "desktop") {
+      await details.locator("summary").filter({ hasText: /^Sources$/ }).click();
+    } else {
+      await details.getByRole("button", { name: "Sources", exact: true }).click();
+    }
+    const source = details.getByRole("row").filter({ has: page.getByRole("cell", { name: "17", exact: true }) });
+    const cell = (name: string) => source.getByRole("cell", { name, exact: true });
+    await expect(cell("Kad")).toBeVisible();
+    await expect(cell("Low ID")).toBeVisible();
+    await expect(cell("Kad buddy callback")).toBeVisible();
+    await expect(source.getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
+    await expectNoOverflow(page);
+
+    callback.connectionRoute = "idle";
+    callback.downloadState = "remembered";
+    callback.downloadRateBytesPerSecond = 0;
+    await page.clock.fastForward(10_000);
+    await expect(cell("Idle")).toBeVisible();
+    await expect(cell("Kad")).toBeVisible();
+    await expect(cell("Low ID")).toBeVisible();
+    await expect(source.getByRole("button", { name: "Shared-file browsing unavailable" })).toBeDisabled();
+    await expectNoOverflow(page);
+  });
+}
+
+test("phone workflow identifies skipped links after a session expires without retaining the paste", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.addInitScript(() => sessionStorage.setItem("emulebb.webui.apiKey", "sample-key"));
+  const mock = installMockApi([]);
+  const links = [1, 2, 3, 4].map(n => `ed2k://|file|Private-${n}.bin|42|${String(n).repeat(32)}|/`);
+  const writes: string[] = [];
+  await page.route("**/api/v1/**", route => {
+    const request = route.request();
+    if (request.method() !== "POST" || new URL(request.url()).pathname !== "/api/v1/downloads") return mock(route);
+    writes.push(request.postDataJSON().source.link);
+    if (writes.length === 1) return route.fulfill({ status: 201, json: { data: mockDownloadFixture()[0] } });
+    return route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: links[1] } } });
+  });
+  await page.goto("/downloads");
+  const toggle = page.getByRole("button", { name: "Add eD2K links", exact: true });
+  const input = page.getByRole("textbox", { name: "eD2K links" });
+  await toggle.click();
+  await input.fill(links.join("\n"));
+  await page.getByRole("button", { name: "Add links", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Connect to the local daemon" })).toBeVisible();
+  expect(writes).toEqual(links.slice(0, 2));
+  await expect(input).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText("Private-");
+  const warning = page.getByRole("alert").filter({ hasText: "Session expired" });
+  await expect(warning).toContainText("check link 2 of 4 in Downloads");
+  await expect(warning).toContainText("Links 3–4 were not attempted");
+  await expectNoOverflow(page);
+  expect(await page.evaluate(() => sessionStorage.getItem("emulebb.webui.apiKey"))).toBeNull();
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain("Private-");
+  await page.getByLabel("API key", { exact: true }).fill("replacement");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await toggle.click();
+  await expect(input).toHaveValue("");
+  await expect(warning).toHaveCount(0);
+  expect(writes).toEqual(links.slice(0, 2));
+});
 
 test("phone workflow rejects the removed mobile URLs", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 640 });

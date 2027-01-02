@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -13,6 +13,7 @@ use emulebb_kad_dht::DhtNode;
 use crate::ed2k_server::Ed2kServerState;
 use crate::ed2k_transfer::Ed2kTransferRuntime;
 
+use super::callback_crypt::{Attempt, AuthorizedDial, BuddyCallbacks, Credentials, RequestKey};
 use super::codec::{KadCallbackRequest, decode_kad_callback_payload};
 use super::dump::dump_ed2k_tcp_helper_meta;
 use super::hello::{
@@ -501,10 +502,10 @@ pub async fn request_udp_firewall_check(
 /// `!uCheck[i] == own_kad_id[i]` for every byte.
 #[must_use]
 pub(crate) fn kad_callback_check_matches(buddy_check: [u8; 16], own_kad_id: [u8; 16]) -> bool {
-    buddy_check
-        .iter()
-        .zip(own_kad_id.iter())
-        .all(|(check, own)| !check == *own)
+    // aMule accepts both the raw Kad word order and the reask layout.
+    // Neither form relaxes the exact complement check.
+    let expected = emulebb_kad_proto::NodeId::from_bytes(own_kad_id.map(|byte| !byte));
+    buddy_check == expected.0 || buddy_check == expected.to_be_bytes()
 }
 
 /// Apply stock's Kad-running gate before parsing a received `OP_CALLBACK`.
@@ -549,23 +550,24 @@ pub(crate) async fn kad_callback_is_authorized(
 ///
 /// Shared by the inbound listener session and the outbound buddy link so the two
 /// acceptance surfaces cannot diverge.
-pub(crate) async fn complete_authorized_kad_callback(
+pub(super) async fn complete_authorized_kad_callback(
     dht: &DhtNode,
     transfer_runtime: &Ed2kTransferRuntime,
     callback_sessions: &super::Ed2kCallbackSessionHandle,
     callback: &KadCallbackRequest,
     source: &str,
+    held: Option<&mut BuddyCallbacks>,
 ) -> bool {
     // Recheck after decode. The ingress paths also gate before parsing to
     // preserve stock's request-local handling of malformed callbacks while Kad
     // is stopped.
-    if !dht.is_running() {
+    let Some(generation) = dht.running_lease() else {
         debug!(
             "dropping {source} OP_CALLBACK file_hash={} requester={}:{}: Kad is not running",
             callback.file_hash, callback.peer_ip, callback.peer_tcp_port
         );
         return false;
-    }
+    };
     if !kad_callback_is_authorized(dht.own_id().0, transfer_runtime, callback).await {
         debug!(
             "dropping {source} OP_CALLBACK file_hash={} requester={}:{}: failed uCheck / \
@@ -574,28 +576,30 @@ pub(crate) async fn complete_authorized_kad_callback(
         );
         return false;
     }
-    // The ownership lookup is asynchronous. Fail closed if Kad stopped while it
-    // was in flight, before handing work to the callback-session supervisor.
-    if !dht.is_running() {
-        debug!(
-            "dropping {source} OP_CALLBACK file_hash={} requester={}:{}: Kad stopped before dispatch",
-            callback.file_hash, callback.peer_ip, callback.peer_tcp_port
-        );
+    let Some(key) = RequestKey::new(callback.peer_ip, callback.peer_tcp_port, callback.file_hash)
+    else {
         return false;
-    }
-    // Skip obviously invalid endpoints (oracle constructs a client only for a
-    // real (ip, tcp) pair).
-    if callback.peer_tcp_port == 0 || callback.peer_ip.is_unspecified() {
+    };
+    let requester = SocketAddr::V4(key.endpoint);
+    let known = match callback.credentials {
+        Some(_) => None,
+        None => transfer_runtime
+            .known_callback_identity(requester)
+            .await
+            .map(|(hash, options)| Credentials { hash, options }),
+    };
+    let dial = match held {
+        Some(link) => link.callback(key, callback.credentials, known, generation),
+        None => Some(AuthorizedDial {
+            key,
+            identity: callback.credentials.or(known),
+            attempt: Attempt::new(key.file, generation),
+        }),
+    };
+    let Some(dial) = dial.filter(|dial| dial.attempt.pending()) else {
         return false;
-    }
-    let requester = SocketAddr::new(IpAddr::V4(callback.peer_ip), callback.peer_tcp_port);
-    match callback_sessions.try_start(super::Ed2kCallbackSessionRequest {
-        peer_addr: requester,
-        expected_user_hash: None,
-        peer_connect_options: None,
-        timeout: super::ED2K_CONNECTION_IDLE_TIMEOUT,
-        origin: super::Ed2kCallbackSessionOrigin::Kad,
-    }) {
+    };
+    match callback_sessions.try_start_kad(dial) {
         Ok(()) => true,
         Err(error) => {
             debug!("Kad firewalled-callback dispatch to {requester} failed: {error}");
@@ -731,6 +735,7 @@ mod tests {
             file_hash,
             peer_ip: Ipv4Addr::new(203, 0, 113, 7),
             peer_tcp_port: 4662,
+            credentials: None,
             trailing_len: 0,
         }
     }
@@ -807,9 +812,13 @@ mod tests {
 
     #[test]
     fn check_matches_only_the_complement_of_our_kad_id() {
-        let own = [0xABu8; 16];
+        let own = *b"ABCDEFGHIJKLMNOP";
         // The requester places `own XOR allones` (= complement) into uCheck.
         assert!(kad_callback_check_matches(own.map(|b| !b), own));
+        assert!(kad_callback_check_matches(
+            (*b"DCBAHGFELKJIPONM").map(|b| !b),
+            own
+        ));
         // Echoing our id verbatim (not the complement) must be rejected.
         assert!(!kad_callback_check_matches(own, own));
         assert!(!kad_callback_check_matches([0u8; 16], own));
@@ -900,8 +909,15 @@ mod tests {
 
         assert!(dht.is_running());
         assert!(
-            complete_authorized_kad_callback(&dht, &runtime, &callback_sessions, &request, "test",)
-                .await
+            complete_authorized_kad_callback(
+                &dht,
+                &runtime,
+                &callback_sessions,
+                &request,
+                "test",
+                None
+            )
+            .await
         );
 
         dht.set_running(false);
@@ -912,6 +928,7 @@ mod tests {
                 &callback_sessions,
                 &request,
                 "test",
+                None,
             )
             .await
         );

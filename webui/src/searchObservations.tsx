@@ -13,13 +13,29 @@ export function ReportedNameTooltip(props: {
   client: RestClient; session?: string; claim: string; name: string;
 }) {
   const id = useId();
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const [preview, setPreview] = useState<{ anchor: HTMLElement; rect: DOMRect } | null>(null);
+  const anchor = preview?.anchor;
+  const show = (element: HTMLElement) => setPreview({ anchor: element, rect: element.getBoundingClientRect() });
   const [page, setPage] = useState<CursorPage<SearchObservation> | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (!anchor || !props.session) return;
     const controller = new AbortController();
-    const dismiss = () => setAnchor(null);
+    const dismiss = () => setPreview(null);
+    const onScroll = (event: Event) => {
+      // Keyboard focus can scroll a table before the first response arrives.
+      // Move the fixed portal without restarting the observations request.
+      if (document.activeElement !== anchor) return dismiss();
+      if (event.target instanceof Node && !event.target.contains(anchor)) return;
+      const rect = anchor.getBoundingClientRect();
+      const clip = anchor.closest(".table-wrap")?.getBoundingClientRect();
+      const outsideViewport = rect.bottom <= 0 || rect.top >= window.innerHeight ||
+        rect.right <= 0 || rect.left >= window.innerWidth;
+      const outsideTable = clip && (rect.bottom <= clip.top || rect.top >= clip.bottom ||
+        rect.right <= clip.left || rect.left >= clip.right);
+      if (outsideViewport || outsideTable) return dismiss();
+      setPreview({ anchor, rect });
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") dismiss();
     };
@@ -32,30 +48,35 @@ export function ReportedNameTooltip(props: {
     }).catch(() => {
       if (!controller.signal.aborted) setFailed(true);
     });
-    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", dismiss);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       controller.abort();
-      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [anchor, props.client, props.session, props.claim]);
 
   if (!props.session) return <strong>{props.name}</strong>;
-  const rect = anchor?.getBoundingClientRect();
+  const rect = preview?.rect;
   const names = [...new Set(page?.data.map((row) => row.rawName).filter((name): name is string => Boolean(name?.trim())))];
   const width = Math.min(360, window.innerWidth - 16);
   const above = rect && rect.bottom > window.innerHeight / 2;
   return <><strong tabIndex={0} aria-describedby={anchor ? id : undefined}
-    onFocus={(event) => setAnchor(event.currentTarget)}
-    onBlur={() => setAnchor(null)}
-    onMouseEnter={(event) => setAnchor(event.currentTarget)}
+    onFocus={(event) => {
+      // WHY: The page can smooth-scroll to an offscreen name even when the table fits.
+      // Reveal it before measuring so intermediate scroll events cannot dismiss the preview.
+      event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: "instant" });
+      show(event.currentTarget);
+    }}
+    onBlur={() => setPreview(null)}
+    onMouseEnter={(event) => show(event.currentTarget)}
     onMouseLeave={(event) => {
       const tooltip = document.getElementById(id);
       if (event.relatedTarget instanceof Node && tooltip?.contains(event.relatedTarget)) return;
-      if (document.activeElement !== event.currentTarget) setAnchor(null);
+      if (document.activeElement !== event.currentTarget) setPreview(null);
     }}>
     {props.name}</strong>
     {rect && createPortal(
@@ -65,7 +86,7 @@ export function ReportedNameTooltip(props: {
         ...(above ? { bottom: window.innerHeight - rect.top } : { top: rect.bottom })
       }} onMouseLeave={(event) => {
         if (event.relatedTarget instanceof Node && anchor?.contains(event.relatedTarget)) return;
-        if (document.activeElement !== anchor) setAnchor(null);
+        if (document.activeElement !== anchor) setPreview(null);
       }}>
         <strong>Reported file names</strong>
         {failed ? <div>Could not load reported names.</div> : !page ? <div>Loading…</div> :

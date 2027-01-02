@@ -1,0 +1,45 @@
+name: Release qualification
+description: Track an exact Stable candidate, package checks and remaining decisions.
+type: Task
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search existing issues](https://github.com/emulebb/emulebb-rust/issues) first. A short title is enough.
+        [Report suspected vulnerabilities privately](https://github.com/emulebb/emulebb-rust/security/advisories/new).
+        Redact API keys, addresses, personal paths and filenames. Never attach a raw diagnostic bundle.
+
+        Follow the [candidate checklist](https://github.com/emulebb/emulebb-tooling/blob/main/docs/reference/DELIVERY-POLICY.md#pull-requests-and-completion),
+        [platform contract](https://github.com/emulebb/emulebb-tooling/blob/main/docs/products/emulebb-rust/RELEASE-SCOPE.md#platform-contract)
+        and [public release checklist](https://github.com/emulebb/emulebb-tooling/blob/main/docs/reference/PUBLIC-PRESENCE-CONTRACT.md#publish-a-stable-release-on-emulebborg).
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Name the version, candidate commit, previous Stable release and owning issues. Link companion PRs or inputs when ready.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: Compare platforms and packages with the previous Stable inventory. Identify additions, upgrade paths and compatibility checks.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Validation and evidence
+      description: Link the full unpublished Stable rehearsal for each exact PR and merged main commit. Record run attempts, sealed inventory, tested installs, upgrades and pending checks.
+    validations:
+      required: true
+  - type: textarea
+    id: handoff
+    attributes:
+      label: Operator handoff
+      description: Record blockers and any decision needed before tagging or publication. Filing this issue does not authorize either.
+  - type: input
+    id: references
+    attributes:
+      label: Related issue or specification
+      description: Link the original report, design or reference implementation and credit its author if applicable.

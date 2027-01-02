@@ -90,6 +90,16 @@ fn validate_route_specific_body_fields(
     path: &str,
     object: &JsonObject,
 ) -> Result<(), Box<Response>> {
+    // Derived structs can also deserialize from positional arrays. A
+    // delivery retry must explicitly name the job and its generation.
+    if method == "POST"
+        && path == "/api/v1/downloads/start"
+        && object
+            .get("retryDelivery")
+            .is_some_and(|retry| !retry.is_object())
+    {
+        return Err(invalid_body_error("retryDelivery must be an object"));
+    }
     if method == "PATCH" && path_matches_library_file(path) {
         return validate_library_file_patch_body_fields(object);
     }
@@ -140,9 +150,10 @@ fn validate_route_specific_body_fields(
 
 fn route_body_fields(method: &str, path: &str) -> Option<&'static [&'static str]> {
     const DOWNLOAD_CREATE: &[&str] = &["source", "category", "intent", "redownload"];
+    const DOWNLOAD_START: &[&str] = &["ids", "retryDelivery"];
     const DOWNLOAD_IDS: &[&str] = &["ids"];
     const DOWNLOAD_REMOVE: &[&str] = &["ids", "deleteData"];
-    const DOWNLOAD_PATCH: &[&str] = &["name", "category", "sizeBytes"];
+    const DOWNLOAD_PATCH: &[&str] = &["name", "expectedName", "category", "sizeBytes"];
     const SEARCH_RESULT_DOWNLOAD: &[&str] = &["category", "intent", "redownload"];
     const LIBRARY_FILE_PATCH: &[&str] = &["uploadPriority", "comment", "rating"];
     const LIBRARY_ROOT_CREATE: &[&str] = &["path", "watchEnabled"];
@@ -241,12 +252,10 @@ fn route_body_fields(method: &str, path: &str) -> Option<&'static [&'static str]
     if method == "POST" && path == "/api/v1/downloads" {
         return Some(DOWNLOAD_CREATE);
     }
-    if method == "POST"
-        && matches!(
-            path,
-            "/api/v1/downloads/start" | "/api/v1/downloads/stop" | "/api/v1/downloads/verify"
-        )
-    {
+    if method == "POST" && path == "/api/v1/downloads/start" {
+        return Some(DOWNLOAD_START);
+    }
+    if method == "POST" && matches!(path, "/api/v1/downloads/stop" | "/api/v1/downloads/verify") {
         return Some(DOWNLOAD_IDS);
     }
     if method == "POST" && path == "/api/v1/downloads/remove" {
@@ -305,6 +314,11 @@ fn route_body_fields(method: &str, path: &str) -> Option<&'static [&'static str]
         ("PATCH", ["library", "roots", _]) => Some(LIBRARY_ROOT_PATCH),
         ("POST", ["library", "scan"]) => Some(EMPTY),
         ("PATCH", ["downloads", _]) => Some(DOWNLOAD_PATCH),
+        ("POST", ["downloads", _, "sources", _, "operations", "ban" | "unban"])
+        | ("POST", ["uploads" | "upload-queue", _, "operations", "ban" | "unban"]) => {
+            Some(&["scope"])
+        }
+        ("POST", ["bans", _, "operations", "revoke"]) => Some(EMPTY),
         ("POST", ["downloads", _, "sources", _, "operations", _]) => Some(EMPTY),
         ("PATCH", ["library", "files", _]) => Some(LIBRARY_FILE_PATCH),
         ("PATCH", ["library", "ignores", "defaults", _]) => Some(SHARED_FILE_IGNORE_RULE),

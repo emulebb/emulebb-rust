@@ -1,18 +1,13 @@
 //! Manifest metadata reconciliation and read views for ED2K transfers.
 
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use emulebb_kad_proto::Ed2kHash;
 use emulebb_metadata::{
-    DownloadDiscoverySource, JobToken, MetadataDownloadPeerDelta, MetadataDownloadSourceRoute,
-    MetadataLocalShareEntry, MetadataSharedFilePage, MetadataSharedFileQuery,
-    MetadataVerifiedLocalContent, NativeFileFingerprint,
+    DownloadRouteSource, JobToken, MetadataDownloadPeerDelta, MetadataLocalShareEntry,
+    MetadataSharedFilePage, MetadataSharedFileQuery, MetadataVerifiedLocalContent,
+    NativeFileFingerprint,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -27,6 +22,8 @@ use super::{
     Ed2kTransferRuntime, ResidentManifest, RetainedRead,
 };
 
+mod discovery;
+
 pub(super) const SHARE_ELIGIBILITY_BACKOFF: [Duration; 3] = [
     Duration::from_millis(10),
     Duration::from_millis(30),
@@ -39,6 +36,25 @@ enum ServingLookup {
     Upload,
 }
 
+/// Packet admission for a single verified download generation. Keep a short
+/// content revision, never a metadata page, content lock or resident transfer,
+/// while the request waits for the connected server.
+#[derive(Debug)]
+pub struct DownloadSourcePermit {
+    hash: Ed2kHash,
+    size: u64,
+    ownership: Arc<super::catalog::SharedEligibility>,
+    revision: Vec<(u8, u64)>,
+}
+
+impl DownloadSourcePermit {
+    pub fn admits(&self, hash: Ed2kHash, size: u64) -> bool {
+        self.hash == hash
+            && self.size == size
+            && self.ownership.stripe_snapshot(&[hash.0]).as_ref() == Some(&self.revision)
+    }
+}
+
 /// Keeps the selected execution current through the caller's cache update and
 /// notification. Stop and Remove serialize on the same content lock.
 pub struct DownloadExecutionProjection {
@@ -47,6 +63,45 @@ pub struct DownloadExecutionProjection {
     _category: tokio::sync::OwnedRwLockReadGuard<()>,
     _content: ScopedLockGuard<String>,
     _io: ScopedLockGuard<emulebb_metadata::JobId>,
+}
+
+fn file_name_observation(
+    source: Option<&Ed2kSourceHint>,
+    raw_name: &str,
+    client_software: Option<&str>,
+    origin: &str,
+    reporter_endpoint: Option<&str>,
+) -> Result<emulebb_metadata::MetadataTransferFileNameObservation> {
+    ensure!(
+        raw_name.len() <= 65_536
+            && client_software.is_none_or(|value| value.len() <= 65_536)
+            && origin.len() <= 64
+            && reporter_endpoint.is_none_or(|value| value.len() <= 256),
+        "source filename observation exceeds command allowance"
+    );
+    ensure!(
+        source.is_none_or(|value| value.ip.len() <= 45
+            && value.user_hash.as_ref().is_none_or(|hash| hash.len() == 32)
+            && value.file_comment.len() <= 65_536),
+        "source metadata exceeds command allowance"
+    );
+    let raw_name = raw_name.trim();
+    let normalized_name = normalize_ed2k_file_name(raw_name);
+    ensure!(
+        !normalized_name.is_empty(),
+        "source filename must not be empty"
+    );
+    Ok(emulebb_metadata::MetadataTransferFileNameObservation {
+        source_ip: source.map(|value| value.ip.clone()),
+        source_tcp_port: source.map(|value| value.tcp_port),
+        user_hash: source.and_then(|value| value.user_hash.clone()),
+        client_software: client_software.unwrap_or_default().to_owned(),
+        origin: if origin.is_empty() { "peer" } else { origin }.to_owned(),
+        reporter_endpoint: reporter_endpoint.map(str::to_owned),
+        raw_name: raw_name.to_owned(),
+        normalized_name,
+        observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
+    })
 }
 
 impl Ed2kTransferRuntime {
@@ -69,13 +124,18 @@ impl Ed2kTransferRuntime {
             if cancelled.is_cancelled() {
                 return Ok((state, false));
             }
-            let has_queue =
-                metadata.visit_verified_peer_files(view, ids, max_file_size, |file| {
+            let has_queue = metadata.visit_verified_peer_files(
+                view,
+                ids,
+                max_file_size,
+                super::transfer_sql::MEDIA_METADATA_EXTRACTOR_VERSION,
+                |file| {
                     if cancelled.is_cancelled() {
                         return Ok(false);
                     }
                     visit(&mut state, file)
-                })?;
+                },
+            )?;
             Ok((state, has_queue))
         })
         .await?
@@ -216,41 +276,42 @@ impl Ed2kTransferRuntime {
         origin: &str,
         reporter_endpoint: Option<&str>,
     ) -> Result<()> {
-        ensure!(
-            raw_name.len() <= 65_536
-                && client_software.is_none_or(|value| value.len() <= 65_536)
-                && origin.len() <= 64
-                && reporter_endpoint.is_none_or(|value| value.len() <= 256),
-            "source filename observation exceeds command allowance"
-        );
-        ensure!(
-            source.as_ref().is_none_or(|value| value.ip.len() <= 45
-                && value.user_hash.as_ref().is_none_or(|hash| hash.len() == 32)
-                && value.file_comment.len() <= 65_536),
-            "source metadata exceeds command allowance"
-        );
-        let raw_name = raw_name.trim();
-        let normalized_name = normalize_ed2k_file_name(raw_name);
-        ensure!(
-            !normalized_name.is_empty(),
-            "source filename must not be empty"
-        );
-        let observation = emulebb_metadata::MetadataTransferFileNameObservation {
-            source_ip: source.as_ref().map(|value| value.ip.clone()),
-            source_tcp_port: source.as_ref().map(|value| value.tcp_port),
-            user_hash: source.as_ref().and_then(|value| value.user_hash.clone()),
-            client_software: client_software.unwrap_or_default().to_owned(),
-            origin: if origin.is_empty() { "peer" } else { origin }.to_owned(),
-            reporter_endpoint: reporter_endpoint.map(str::to_owned),
-            raw_name: raw_name.to_owned(),
-            normalized_name,
-            observed_at_s: OffsetDateTime::now_utc().unix_timestamp(),
-        };
+        let observation = file_name_observation(
+            source.as_ref(),
+            raw_name,
+            client_software,
+            origin,
+            reporter_endpoint,
+        )?;
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::ObserveName {
                 observation,
                 source: source.map(source_to_metadata),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Callback reports belong to the admitted hash. Recording a source
+    /// endpoint here would make the accepted TCP port a future dial target.
+    pub(crate) async fn remember_callback_file_name(
+        &self,
+        token: JobToken,
+        user_hash: Option<[u8; 16]>,
+        raw_name: &str,
+        software: Option<&str>,
+    ) -> Result<()> {
+        let mut observation = file_name_observation(None, raw_name, software, "peer", None)?;
+        observation.user_hash = user_hash
+            .filter(emulebb_metadata::has_usable_peer_user_hash)
+            .map(hex::encode);
+        self.apply_peer_delta(
+            token,
+            MetadataDownloadPeerDelta::ObserveName {
+                observation,
+                source: None,
             },
         )
         .await?;
@@ -466,69 +527,6 @@ impl Ed2kTransferRuntime {
         Ok(())
     }
 
-    /// Retain source identities that can be reconstructed for a later connection.
-    pub async fn remember_discovered_source(
-        &self,
-        token: JobToken,
-        source: &Ed2kFoundSource,
-        discovery_source: Option<DownloadDiscoverySource>,
-    ) -> Result<()> {
-        if source.tcp_port == 0 {
-            return Ok(());
-        }
-        let server = match source.source_server {
-            Some(SocketAddr::V4(server)) if server.port() != 0 && !server.ip().is_unspecified() => {
-                Some(server)
-            }
-            _ => None,
-        };
-        let route = if source.low_id {
-            let Some(server) = server else {
-                return Ok(());
-            };
-            if source.client_id == 0 || source.client_id >= 0x0100_0000 {
-                return Ok(());
-            }
-            Some(MetadataDownloadSourceRoute::ServerLowId {
-                client_id: source.client_id,
-                server,
-            })
-        } else {
-            if !source.is_direct_dialable() || source.ip.is_unspecified() {
-                return Ok(());
-            }
-            server.map(MetadataDownloadSourceRoute::DirectWithServer)
-        };
-        #[cfg(feature = "packet-diagnostics")]
-        let endpoint = std::net::SocketAddr::from((source.ip, source.tcp_port));
-        let source = Ed2kSourceHint {
-            ip: source.ip.to_string(),
-            tcp_port: source.tcp_port,
-            user_hash: source.user_hash.map(hex::encode),
-            connect_options: source.obfuscation_options,
-            file_comment: String::new(),
-            file_rating: 0,
-        };
-        let _changed = self
-            .apply_peer_delta(
-                token,
-                MetadataDownloadPeerDelta::DiscoveredSource {
-                    source: source_to_metadata(source),
-                    route,
-                    discovery_source,
-                },
-            )
-            .await?;
-        #[cfg(feature = "packet-diagnostics")]
-        emulebb_diagnostics::emit_kad_overlap_fixture("sched", "discovered_source_write", || {
-            (
-                serde_json::json!({"downloadId": token.job_id.to_string(), "peer": endpoint}),
-                serde_json::json!({"generation": token.generation, "changed": _changed, "discoverySource": discovery_source.map(|value| value as u8)}),
-            )
-        });
-        Ok(())
-    }
-
     /// Persist status from a validated peer reply, never from discovery hints.
     /// The owned peer-delta worker fences generation/intent and retains capacity
     /// through commit even if its observer disconnects.
@@ -556,14 +554,38 @@ impl Ed2kTransferRuntime {
         Ok(())
     }
 
+    /// Only update the existing callback owner. The incoming remote port
+    /// is an ephemeral transport detail and is intentionally absent here.
+    pub(crate) async fn remember_callback_reply(
+        &self,
+        token: JobToken,
+        owner: DownloadRouteSource,
+        user_hash: Option<[u8; 16]>,
+        connect_options: Option<u8>,
+        description: Option<(String, u8)>,
+    ) -> Result<()> {
+        if let Some(user_hash) = user_hash.filter(emulebb_metadata::has_usable_peer_user_hash) {
+            self.apply_peer_delta(
+                token,
+                MetadataDownloadPeerDelta::CallbackReply {
+                    owner,
+                    user_hash,
+                    connect_options,
+                    description,
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn remember_source_file_description(
         &self,
         token: JobToken,
         source: Ed2kSourceHint,
     ) -> Result<()> {
-        if source.file_comment.is_empty() && source.file_rating == 0 {
-            return Ok(());
-        }
+        // An explicit empty OP_FILEDESC withdraws the peer's previous vote.
+        // Route-only rediscovery goes through remember_source instead.
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::Source {
@@ -583,6 +605,44 @@ impl Ed2kTransferRuntime {
         self.apply_peer_delta(
             token,
             emulebb_metadata::MetadataDownloadPeerDelta::RemoveSourceById(id),
+        )
+        .await
+    }
+
+    /// Remove only the observation that produced the negative peer response.
+    pub async fn remove_discovered_source(
+        &self,
+        token: JobToken,
+        source: &Ed2kFoundSource,
+    ) -> Result<bool> {
+        use crate::ed2k_server::Ed2kFoundSourceKey;
+        use emulebb_metadata::{DownloadRouteSource, MetadataDownloadPeerDelta};
+        let owner = match source.identity_key() {
+            Ed2kFoundSourceKey::HighIdEndpoint { ip, tcp_port } => {
+                return self
+                    .remove_source_identity(token, ip, tcp_port, source.user_hash)
+                    .await;
+            }
+            Ed2kFoundSourceKey::ServerLowId {
+                server_endpoint,
+                client_id,
+            } => DownloadRouteSource::ServerLowId {
+                server: server_endpoint,
+                client_id,
+            },
+            Ed2kFoundSourceKey::HashedLowId { user_hash } => {
+                DownloadRouteSource::KadLowId(user_hash)
+            }
+            Ed2kFoundSourceKey::AnonymousKadBuddy { .. }
+            | Ed2kFoundSourceKey::UnscopedLowId { .. } => return Ok(false),
+        };
+        self.apply_peer_delta(
+            token,
+            MetadataDownloadPeerDelta::RemoveCallbackSource {
+                owner,
+                tcp_port: source.tcp_port,
+                user_hash: source.user_hash,
+            },
         )
         .await
     }
@@ -747,7 +807,7 @@ impl Ed2kTransferRuntime {
                     .resolve_protocol_job(&hash_hex)
                     .await
                     .context("failed to resolve job for local serving view")?;
-                let _guard = match token {
+                let job_guard = match token {
                     Some(token) => Some(self.lock_manifest(token).await),
                     None => None,
                 };
@@ -762,18 +822,24 @@ impl Ed2kTransferRuntime {
                     .context("failed to load local serving view")?;
                 if let ServingView::Resolved(Some(partial)) = &mut view
                     && !partial.completed
-                    && !partial.verified_ranges.is_empty()
+                    && let Some(last) = partial.verified_ranges.last()
                 {
                     let token = partial
                         .job_token
                         .context("missing partial download token")?;
                     capacity_revision = self.local_mutations.capacity_revision();
-                    if !self.partial_allocation_available(token).await? {
-                        // WHY: a detached allocation still has verified checkpoints.
-                        // Hide those parts before status replies and cached reader
-                        // admission, retaining ownership and file-request progress.
-                        partial.verified_ranges.clear();
-                        partial.has_payload_authority = false;
+                    let io = job_guard.as_ref().context("missing partial job guard")?;
+                    let len = self.partial_readable_bytes(token, last.end, io).await?;
+                    if len < partial.file_size {
+                        // A range can span many verified pieces. Preserve complete
+                        // pieces before EOF but never advertise a truncated piece.
+                        // This request still holds the pre-probe snapshot.
+                        let through = len - len.checked_rem(partial.piece_size).unwrap_or(len);
+                        partial.verified_ranges.retain_mut(|range| {
+                            range.end = range.end.min(through);
+                            range.start < range.end
+                        });
+                        partial.has_payload_authority &= !partial.verified_ranges.is_empty();
                     }
                 }
                 Ok::<_, anyhow::Error>(view)
@@ -863,7 +929,7 @@ impl Ed2kTransferRuntime {
             .filter(Ed2kSharedEntry::is_servable))
     }
 
-    pub(super) async fn local_upload_serving_view(
+    pub(crate) async fn local_upload_serving_view(
         &self,
         file_hash: &Ed2kHash,
     ) -> Result<Option<super::Ed2kFileServingView>> {
@@ -886,72 +952,24 @@ impl Ed2kTransferRuntime {
 
     /// Return the canonical MD4 hashset for this file when known.
     pub async fn md4_hashset(&self, file_hash: &Ed2kHash) -> Result<Option<Vec<[u8; 16]>>> {
-        let hash_hex = file_hash.to_string();
-        let token = self.resolve_protocol_job(&hash_hex).await?;
-        let _guard = if let Some(token) = token {
-            Some(self.lock_manifest(token).await)
-        } else {
-            None
-        };
-        let Some(manifest) = self
-            .load_serving_view_optional_unlocked(&hash_hex, token)
+        self.local_upload_serving_view(file_hash)
             .await?
-        else {
-            return Ok(None);
-        };
-        if !manifest.md4_hashset_acquired {
-            return Ok(None);
-        }
-        manifest
-            .md4_hashset
-            .iter()
-            .map(|hash| {
-                let bytes = hex::decode(hash).with_context(|| {
-                    format!("invalid stored MD4 hashset entry for {}", file_hash)
-                })?;
-                let array: [u8; 16] = bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("stored MD4 hashset entry has wrong length"))?;
-                Ok(array)
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+            .map(|view| view.md4_parts())
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Return the canonical AICH root plus per-part hashes for this file when known.
+    #[cfg(test)]
     pub(crate) async fn aich_hashset(
         &self,
         file_hash: &Ed2kHash,
     ) -> Result<Option<Ed2kAichHashset>> {
-        let hash_hex = file_hash.to_string();
-        let token = self.resolve_protocol_job(&hash_hex).await?;
-        let _guard = if let Some(token) = token {
-            Some(self.lock_manifest(token).await)
-        } else {
-            None
-        };
-        let Some(manifest) = self
-            .load_serving_view_optional_unlocked(&hash_hex, token)
+        self.local_upload_serving_view(file_hash)
             .await?
-        else {
-            return Ok(None);
-        };
-        if !manifest.aich_hashset_acquired {
-            return Ok(None);
-        }
-        let Some(root) = manifest.aich_root.as_deref() else {
-            return Ok(None);
-        };
-        let hashset = Ed2kAichHashset {
-            master_hash: decode_aich_hash_hex(root)?,
-            part_hashes: manifest
-                .aich_hashset
-                .iter()
-                .map(|hash| decode_aich_hash_hex(hash))
-                .collect::<Result<Vec<_>>>()?,
-        };
-        validate_aich_hashset(manifest.file_size, &hashset)?;
-        Ok(Some(hashset))
+            .map(|view| view.aich_parts())
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Build the OP_AICHANSWER recovery-data body for `part` of a locally
@@ -1062,6 +1080,37 @@ impl Ed2kTransferRuntime {
         }))
     }
 
+    /// Stop, remove and execution replacement fence the same content stripe
+    /// before committing. A collision can defer an unsent request, never
+    /// authorize a different job. Re-read the job for incoming answers.
+    pub async fn download_source_permit(
+        &self,
+        token: JobToken,
+        hash: Ed2kHash,
+        size: u64,
+    ) -> Result<Option<DownloadSourcePermit>> {
+        let key = hash.to_string();
+        let _content = self.lock_content(&key).await;
+        let Some(job) = self.current_started_download(token, &key).await? else {
+            return Ok(None);
+        };
+        if job.payload_verified
+            || job.expected_size_bytes.unwrap_or_default() != size
+            || (size != 0 && job.checkpointed_bytes >= size)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .share_eligibility
+            .stripe_snapshot(&[hash.0])
+            .map(|revision| DownloadSourcePermit {
+                hash,
+                size,
+                ownership: Arc::clone(&self.share_eligibility),
+                revision,
+            }))
+    }
+
     /// Publish a short runtime-only change while the exact durable generation
     /// is still started. Do slow work before entering this content lock.
     pub async fn with_current_started_download<R>(
@@ -1096,17 +1145,25 @@ impl Ed2kTransferRuntime {
     /// A content-only incoming protocol request resolves the sole current job
     /// once; every subsequent callback retains the returned generation.
     pub(crate) async fn resolve_protocol_job(&self, file_hash: &str) -> Result<Option<JobToken>> {
+        Ok(self
+            .protocol_download(file_hash.parse()?)
+            .await?
+            .map(|job| job.token))
+    }
+
+    pub(super) async fn protocol_download(
+        &self,
+        file_hash: Ed2kHash,
+    ) -> Result<Option<RetainedRead<emulebb_metadata::DownloadJobRecord>>> {
         let super::local_mutation::job_read::JobReadResult::Exact(job) = self
             .read_job_metadata(super::local_mutation::job_read::JobRead::Latest(
-                file_hash.parse::<Ed2kHash>()?.0,
+                file_hash.0,
             ))
             .await?
         else {
             unreachable!()
         };
-        Ok(job
-            .filter(|job| job.removed_at_s.is_none() && job.finalized_at_s.is_none())
-            .map(|job| job.token))
+        Ok(job.filter(|job| job.removed_at_s.is_none() && job.finalized_at_s.is_none()))
     }
 
     pub async fn serving_view(&self, file_hash: &str) -> Result<super::Ed2kFileServingView> {
@@ -1120,6 +1177,46 @@ impl Ed2kTransferRuntime {
         self.load_serving_view_optional_unlocked(file_hash, token)
             .await?
             .with_context(|| format!("missing ED2K transfer or shared file {file_hash}"))
+    }
+}
+
+impl super::Ed2kFileServingView {
+    pub(crate) fn md4_parts(&self) -> Result<Option<Vec<[u8; 16]>>> {
+        if !self.md4_hashset_acquired {
+            return Ok(None);
+        }
+        self.md4_hashset
+            .iter()
+            .map(|hash| {
+                let bytes = hex::decode(hash).with_context(|| {
+                    format!("invalid stored MD4 hashset entry for {}", self.file_hash)
+                })?;
+                let array: [u8; 16] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("stored MD4 hashset entry has wrong length"))?;
+                Ok(array)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    pub(crate) fn aich_parts(&self) -> Result<Option<Ed2kAichHashset>> {
+        if !self.aich_hashset_acquired {
+            return Ok(None);
+        }
+        let Some(root) = self.aich_root.as_deref() else {
+            return Ok(None);
+        };
+        let hashset = Ed2kAichHashset {
+            master_hash: decode_aich_hash_hex(root)?,
+            part_hashes: self
+                .aich_hashset
+                .iter()
+                .map(|hash| decode_aich_hash_hex(hash))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        validate_aich_hashset(self.file_size, &hashset)?;
+        Ok(Some(hashset))
     }
 }
 

@@ -1,7 +1,10 @@
 //! NAT reachability and port-mapping model for the eMuleBB Rust client.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -23,12 +26,21 @@ use crate::reachability::{NatPortGrant, RuntimeReachabilityWriter};
 mod miniupnpc;
 #[path = "nat/pcpnatpmp.rs"]
 mod pcpnatpmp;
+mod preferences;
+mod retry;
+
+pub use preferences::{AutomaticPortHints, PortScopes};
+pub use retry::NatRetryHistory;
+use retry::reconcile_once;
 
 pub use miniupnpc::MiniupnpcPortMappingProvider;
 pub use pcpnatpmp::PcpNatPmpPortMappingProvider;
 
 mod types {
-    use std::{net::SocketAddr, time::Duration};
+    use std::{
+        net::SocketAddr,
+        time::{Duration, SystemTime},
+    };
 
     use super::{Instant, NatBackend};
     use serde::{Deserialize, Serialize};
@@ -82,35 +94,144 @@ mod types {
         pub external_ip: Option<String>,
     }
 
+    /// One confirmation, bounded by both clocks. Preserve the original
+    /// observation through provider work, publication and server login.
+    /// Some OS monotonic clocks stop on suspend. A backward wall adjustment
+    /// cannot extend the monotonic lifetime or predate this observation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct MappingDeadline {
+        monotonic: Instant,
+        observed: SystemTime,
+        expires: SystemTime,
+        // Chosen once per successful PCP/NAT-PMP reply. A sibling's timer
+        // must never move the next renewal of this transport.
+        renewal_at: Option<Instant>,
+    }
+
+    impl MappingDeadline {
+        pub(crate) fn from_confirmation(
+            monotonic: Instant,
+            observed: SystemTime,
+            expires: SystemTime,
+        ) -> Self {
+            Self {
+                monotonic,
+                observed,
+                expires,
+                renewal_at: None,
+            }
+        }
+
+        pub(super) fn native_grant(info: &emulebb_pcpnatpmp::MappingInfo) -> Self {
+            use emulebb_pcpnatpmp::ProtocolVersion;
+            use rand::RngExt;
+
+            let mut deadline = Self::from_confirmation(
+                Instant::from_std(info.expires_at),
+                info.observed_wall,
+                info.expires_wall,
+            );
+            let lifetime = info
+                .expires_wall
+                .duration_since(info.observed_wall)
+                .unwrap_or_default();
+            // RFC 6886 §3.3 and RFC 6887 §11.2. The request timestamp,
+            // not the completion of the entire TCP/UDP batch, starts the lease.
+            let after = match info.protocol_version {
+                ProtocolVersion::NatPmpV0 => lifetime / 2,
+                ProtocolVersion::PcpV1 | ProtocolVersion::PcpV2 => rand::rng()
+                    .random_range(lifetime / 2..=lifetime / 2 + lifetime / 8)
+                    .max(Duration::from_secs(4)),
+            };
+            deadline.renewal_at = deadline
+                .monotonic
+                .checked_sub(lifetime)
+                .map(|start| start + after);
+            deadline
+        }
+
+        pub(super) fn renewal_delay(self, now: Instant, wall: SystemTime) -> Option<Duration> {
+            let at = self.renewal_at?;
+            let advance = self.monotonic.saturating_duration_since(at);
+            let wall_delay = self.remaining_at(now, wall).saturating_sub(advance);
+            let lifetime = self
+                .expires
+                .duration_since(self.observed)
+                .unwrap_or_default();
+            let earliest = self
+                .monotonic
+                .checked_sub(lifetime)
+                .map(|start| {
+                    (start + Duration::from_secs(4))
+                        .min(at)
+                        .saturating_duration_since(now)
+                })
+                .unwrap_or_default();
+            Some(wall_delay.max(earliest))
+        }
+
+        pub(crate) fn after(now: Instant, lifetime: Duration) -> Self {
+            let observed = SystemTime::now();
+            Self::from_confirmation(
+                now + lifetime,
+                observed,
+                observed.checked_add(lifetime).unwrap_or(observed),
+            )
+        }
+
+        #[cfg(test)]
+        pub(super) fn wall_confirmation(self) -> (SystemTime, SystemTime) {
+            (self.observed, self.expires)
+        }
+
+        pub(crate) fn remaining_at(self, now: Instant, wall: SystemTime) -> Duration {
+            if wall < self.observed {
+                return Duration::ZERO;
+            }
+            self.monotonic
+                .saturating_duration_since(now)
+                .min(self.expires.duration_since(wall).unwrap_or_default())
+        }
+
+        // The route monitor also samples every ten seconds. Check the wall
+        // clock only for a live timer. No gateway traffic runs at this rate.
+        pub(crate) fn next_check(self, now: Instant, wall: SystemTime) -> Instant {
+            now + self.remaining_at(now, wall).min(Duration::from_secs(10))
+        }
+    }
+
     /// Validity of one gateway mapping confirmation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MappingLease {
-        Finite {
-            expires_at: Instant,
-        },
+        Finite(MappingDeadline),
         Permanent,
         /// The gateway reported an active entry without a lease duration.
-        Unknown {
-            recheck_by: Instant,
-        },
+        Unknown(MappingDeadline),
     }
 
     impl MappingLease {
         #[must_use]
         pub fn finite(remaining: Duration) -> Self {
-            Self::Finite {
-                expires_at: Instant::now() + remaining,
+            Self::Finite(MappingDeadline::after(Instant::now(), remaining))
+        }
+
+        pub(crate) fn deadline(self) -> Option<MappingDeadline> {
+            match self {
+                Self::Finite(deadline) | Self::Unknown(deadline) => Some(deadline),
+                Self::Permanent => None,
             }
         }
 
-        /// Deadline after which this confirmation is no longer current.
+        /// Original monotonic upper bound for scheduling. Actual validity
+        /// additionally depends on the gateway confirmation's wall clock.
         #[must_use]
         pub fn valid_until(self) -> Option<Instant> {
-            match self {
-                Self::Finite { expires_at } => Some(expires_at),
-                Self::Permanent => None,
-                Self::Unknown { recheck_by } => Some(recheck_by),
-            }
+            self.deadline().map(|deadline| deadline.monotonic)
+        }
+
+        pub(crate) fn is_current_at(self, now: Instant, wall: SystemTime) -> bool {
+            self.deadline()
+                .is_none_or(|deadline| !deadline.remaining_at(now, wall).is_zero())
         }
     }
 
@@ -134,14 +255,17 @@ mod types {
     }
 
     impl MappedEndpoint {
-        fn snapshot(&self, now: Instant) -> MappedEndpointSnapshot {
+        fn snapshot(&self, now: Instant, wall: SystemTime) -> MappedEndpointSnapshot {
             let (lease_kind, lease_expires_in_secs) = match self.lease {
-                MappingLease::Finite { expires_at } => (
-                    MappingLeaseKind::Finite,
-                    Some(expires_at.saturating_duration_since(now).as_secs()),
-                ),
+                MappingLease::Finite(deadline) => {
+                    let remaining = deadline.remaining_at(now, wall);
+                    // Round a partial second up, as on initial publication
+                    // of an integral gateway lifetime.
+                    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+                    (MappingLeaseKind::Finite, Some(seconds))
+                }
                 MappingLease::Permanent => (MappingLeaseKind::Permanent, None),
-                MappingLease::Unknown { .. } => (MappingLeaseKind::Unknown, None),
+                MappingLease::Unknown(_) => (MappingLeaseKind::Unknown, None),
             };
             MappedEndpointSnapshot {
                 name: self.name.clone(),
@@ -155,9 +279,7 @@ mod types {
         }
 
         pub(super) fn is_current_at(&self, now: Instant) -> bool {
-            self.lease
-                .valid_until()
-                .is_none_or(|deadline| now < deadline)
+            self.lease.is_current_at(now, SystemTime::now())
         }
     }
 
@@ -210,6 +332,14 @@ mod types {
         pub external_ip_override: Option<String>,
         pub gateway: Option<SelectedGateway>,
         pub mappings: Vec<MappedEndpoint>,
+        /// Route-local gateway epoch, shared across independently renewed transports.
+        pub gateway_generation: u64,
+        /// Only automatic grants on a reliably identified gateway have a scope.
+        pub port_scopes: super::PortScopes,
+        /// Explicitly denied optional grants for the current attempt. Manager-local.
+        pub refused_mappings: Vec<MappingSpec>,
+        /// Optional mappings the gateway showed absent or reassigned. Manager-local.
+        pub invalidated_mappings: Vec<MappingSpec>,
         pub observed_external_addresses: Vec<String>,
         pub last_refresh_unix_secs: Option<u64>,
         pub last_error: Option<String>,
@@ -220,6 +350,7 @@ mod types {
         #[must_use]
         pub fn snapshot(&self) -> NatStatusSnapshot {
             let now = Instant::now();
+            let wall = SystemTime::now();
             NatStatusSnapshot {
                 enabled: self.enabled,
                 gateway_discovered: self.gateway_discovered,
@@ -235,8 +366,8 @@ mod types {
                 mappings: self
                     .mappings
                     .iter()
-                    .filter(|mapping| mapping.is_current_at(now))
-                    .map(|mapping| mapping.snapshot(now))
+                    .filter(|mapping| mapping.lease.is_current_at(now, wall))
+                    .map(|mapping| mapping.snapshot(now, wall))
                     .collect(),
                 observed_external_addresses: self.observed_external_addresses.clone(),
                 last_refresh_unix_secs: self.last_refresh_unix_secs,
@@ -247,8 +378,9 @@ mod types {
 }
 
 pub use types::{
-    MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
-    MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway, TransportProtocol,
+    MappedEndpoint, MappedEndpointSnapshot, MappingDeadline, MappingExposure, MappingLease,
+    MappingLeaseKind, MappingSpec, NatStatus, NatStatusSnapshot, SelectedGateway,
+    TransportProtocol,
 };
 
 /// NAT traversal configuration loaded from the daemon config.
@@ -316,6 +448,32 @@ pub trait NatCapableAgent: Send + Sync + 'static {
     fn nat_mappings(&self) -> Vec<MappingSpec>;
 }
 
+/// Stop new mapping attempts while letting in-flight grants drain to their owner.
+#[derive(Clone, Default)]
+struct MappingStop(Arc<AtomicBool>);
+
+impl MappingStop {
+    fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.0.load(Ordering::Acquire), MappingStopped);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct MappingStopped;
+
+impl std::fmt::Display for MappingStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NAT mapping stopped")
+    }
+}
+
+impl std::error::Error for MappingStopped {}
+
 /// Backend interface for UPnP/NAT-PMP-style port mapping providers.
 #[async_trait]
 pub trait PortMappingProvider: Send + Sync + 'static {
@@ -327,6 +485,13 @@ pub trait PortMappingProvider: Send + Sync + 'static {
         mappings: &[MappingSpec],
         status: Arc<RwLock<NatStatus>>,
     ) -> Result<()>;
+
+    /// Stop issuing new grants and renewals. Keep owned grants available for release.
+    fn request_stop(&self) {}
+
+    /// Synchronously forbid further operations on a route which ceased to be safe.
+    /// Providers with native operations must also check this during cleanup.
+    fn request_route_loss(&self) {}
 
     /// Releases grants owned by this provider instance.
     async fn release(&self, config: &NatConfig) -> Result<()>;
@@ -366,6 +531,11 @@ impl NatPortPublisher {
 #[async_trait]
 impl ReachabilityStrategy for NatPortPublisher {
     async fn on_nat_status_changed(&self, status: NatStatus) {
+        let gateway = status
+            .gateway
+            .as_ref()
+            .and_then(|g| g.gateway_ip.as_deref())
+            .and_then(|ip| ip.parse().ok());
         let grant = |protocol, internal| {
             status
                 .mappings
@@ -374,12 +544,14 @@ impl ReachabilityStrategy for NatPortPublisher {
                     mapping.protocol == protocol && mapping.local_addr.port() == internal
                 })
                 .find_map(|mapping| {
-                    NatPortGrant::new(mapping.external_addr.port(), mapping.lease.valid_until())
+                    NatPortGrant::from_mapping(mapping, gateway, status.gateway_generation)
                 })
         };
-        self.writer.set_nat_mapped_ports(
+        self.writer.publish_scoped_grants(
             grant(TransportProtocol::Tcp, self.tcp_port),
             grant(TransportProtocol::Udp, self.udp_port),
+            status.gateway_generation,
+            status.port_scopes,
         );
     }
 }
@@ -399,8 +571,38 @@ pub fn built_in_port_mapping_providers() -> Vec<Arc<dyn PortMappingProvider>> {
     ]
 }
 
+/// Build providers with the same routing requirements as the P2P sockets.
+#[must_use]
+pub fn port_mapping_providers_for(
+    binding: crate::networking::EgressBinding,
+) -> Vec<Arc<dyn PortMappingProvider>> {
+    port_mapping_providers_with_hints(binding, None)
+}
+
+/// Automatic preferences are only admissible on a direct system route.
+#[must_use]
+pub fn port_mapping_providers_with_hints(
+    binding: crate::networking::EgressBinding,
+    hints: Option<Arc<AutomaticPortHints>>,
+) -> Vec<Arc<dyn PortMappingProvider>> {
+    if matches!(
+        binding.route,
+        crate::networking::EgressRoute::DirectSystemRoute
+    ) {
+        return vec![
+            Arc::new(PcpNatPmpPortMappingProvider::default()),
+            Arc::new(MiniupnpcPortMappingProvider::with_hints(hints)),
+        ];
+    }
+    vec![
+        Arc::new(PcpNatPmpPortMappingProvider::for_binding(Some(binding))),
+        Arc::new(MiniupnpcPortMappingProvider::for_strict_interface()),
+    ]
+}
+
 /// Builder for one NAT manager instance.
 pub struct NatManagerBuilder {
+    retry_history: NatRetryHistory,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
@@ -414,6 +616,7 @@ impl NatManagerBuilder {
         Self {
             config,
             mappings: Vec::new(),
+            retry_history: NatRetryHistory::default(),
             providers: Vec::new(),
             reachability: Arc::new(NoopReachabilityStrategy),
         }
@@ -447,30 +650,39 @@ impl NatManagerBuilder {
         self
     }
 
+    /// Share failure history across manager replacements on this same route.
+    #[must_use]
+    pub fn with_retry_history(mut self, history: NatRetryHistory) -> Self {
+        self.retry_history = history;
+        self
+    }
+
     /// Builds the NAT manager.
     #[must_use]
     pub fn build(self) -> NatManager {
         NatManager {
+            retry_history: self.retry_history,
+            retirement: Arc::default(),
             config: self.config,
             mappings: self.mappings,
             providers: self.providers,
             reachability: self.reachability,
             status: Arc::new(RwLock::new(NatStatus::default())),
             task: Mutex::new(None),
-            shutdown: CancellationToken::new(),
         }
     }
 }
 
 /// Runtime NAT manager shared by the ED2K server session loop.
 pub struct NatManager {
+    retry_history: NatRetryHistory,
+    retirement: Arc<ManagerRetirement>,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
     reachability: Arc<dyn ReachabilityStrategy>,
     status: Arc<RwLock<NatStatus>>,
     task: Mutex<Option<ManagerTask>>,
-    shutdown: CancellationToken,
 }
 
 impl Default for NatManager {
@@ -500,7 +712,7 @@ impl NatManager {
 
         let (response_tx, response_rx) = oneshot::channel();
         let mut task = self.task.lock().await;
-        if self.shutdown.is_cancelled() {
+        if self.retirement.is_requested() {
             bail!("NAT manager has stopped");
         }
         if let Some(existing) = task.as_ref() {
@@ -517,14 +729,20 @@ impl NatManager {
             self.write_config_status().await;
             let (refresh, requests) = mpsc::channel(1);
             let state = ManagerLoopState {
+                retry_history: self.retry_history.clone(),
+                retirement: Arc::clone(&self.retirement),
                 config: self.config.clone(),
                 mappings: self.mappings.clone(),
                 providers: self.providers.clone(),
                 status: Arc::clone(&self.status),
                 reachability: Arc::clone(&self.reachability),
-                shutdown: self.shutdown.clone(),
             };
-            let handle = tokio::spawn(run_manager_loop(state, response_tx, requests));
+            let handle = tokio::spawn(run_manager_loop(
+                state,
+                response_tx,
+                requests,
+                !initial_only,
+            ));
             *task = Some(ManagerTask { handle, refresh });
             drop(task);
         }
@@ -534,9 +752,31 @@ impl NatManager {
             .map_err(anyhow::Error::msg)
     }
 
+    /// Retire the gateway without sending deletes via a replacement route.
+    /// The caller must still drain the owner with `stop` before port reuse.
+    pub fn request_route_loss(&self) {
+        self.retirement.route_lost.store(true, Ordering::Release);
+        for provider in &self.providers {
+            provider.request_route_loss();
+        }
+        self.request_stop();
+    }
+
+    /// Retire an attempt that exceeded the strict startup deadline. Call
+    /// `stop` afterwards to drain the provider and release any late grant.
+    pub fn request_initial_timeout(&self) {
+        self.retirement
+            .initial_timeout
+            .store(true, Ordering::Release);
+        self.request_stop();
+    }
+
     /// Requests retirement without waiting for an outstanding gateway call.
     pub fn request_stop(&self) {
-        self.shutdown.cancel();
+        self.retirement.requested.cancel();
+        for provider in &self.providers {
+            provider.request_stop();
+        }
     }
 
     /// Stops reconciliation and waits for the owner task to finish releasing its grants.
@@ -584,7 +824,7 @@ impl NatManager {
 impl Drop for NatManager {
     fn drop(&mut self) {
         // Dropping the join handle detaches the task so it can finish cleanup.
-        self.shutdown.cancel();
+        self.request_stop();
     }
 }
 
@@ -595,47 +835,59 @@ struct ManagerTask {
     refresh: mpsc::Sender<ReconcileReply>,
 }
 
+#[derive(Default)]
+struct ManagerRetirement {
+    requested: CancellationToken,
+    initial_timeout: AtomicBool,
+    route_lost: AtomicBool,
+}
+
+impl ManagerRetirement {
+    fn is_requested(&self) -> bool {
+        self.requested.is_cancelled()
+            || self.initial_timeout.load(Ordering::Acquire)
+            || self.route_lost.load(Ordering::Acquire)
+    }
+}
+
 struct ManagerLoopState {
+    retry_history: NatRetryHistory,
+    retirement: Arc<ManagerRetirement>,
     config: NatConfig,
     mappings: Vec<MappingSpec>,
     providers: Vec<Arc<dyn PortMappingProvider>>,
     status: Arc<RwLock<NatStatus>>,
     reachability: Arc<dyn ReachabilityStrategy>,
-    shutdown: CancellationToken,
 }
 
 async fn run_manager_loop(
     state: ManagerLoopState,
     initial_tx: ReconcileReply,
     mut requests: mpsc::Receiver<ReconcileReply>,
+    mut manual: bool,
 ) -> Result<()> {
     let ManagerLoopState {
+        retry_history,
+        retirement,
         config,
         mappings,
         providers,
         status,
         reachability,
-        shutdown,
     } = state;
-    let refresh_period = Duration::from_secs(
-        config
-            .lease_duration_secs
-            .saturating_sub(u32::try_from(config.renew_margin_secs).unwrap_or(u32::MAX))
-            .max(30)
-            .into(),
-    );
-
-    // Failure backoff: on a point-to-point VPN with no IGD every reconcile fails;
-    // a flat 30s retry would warn-spam for the whole session. Start at 30s, double
-    // up to a 5-minute cap, and reset on the first success. Only the first failure
-    // logs at warn (so it is visible once); subsequent failures drop to debug.
-    const BACKOFF_INITIAL: Duration = Duration::from_secs(30);
-    const BACKOFF_MAX: Duration = Duration::from_secs(300);
-    let mut failure_backoff = BACKOFF_INITIAL;
+    let shutdown = &retirement.requested;
     let mut consecutive_failures: u32 = 0;
     let mut response = Some(initial_tx);
+    // A timed-out disconnect may still be finishing native work. Keep the
+    // route's single owner through release so a late delete cannot undo the
+    // next manager's grant. A replacement route has its own history.
+    let mut history = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(()),
+        history = retry_history.0.lock() => history,
+    };
 
-    while !shutdown.is_cancelled() {
+    while !retirement.is_requested() {
         info!(
             "NAT reconcile starting: bind_ip={} pcp_server_ip={} igd_ip={} backends={} mappings={}",
             option_display(config.bind_ip.as_deref(), "auto"),
@@ -644,16 +896,24 @@ async fn run_manager_loop(
             backend_order_display(&config.backend_order),
             requested_mappings_display(&mappings)
         );
-        let result = reconcile_once(
+        // A failed renewal can carry authoritative evidence of a removed
+        // mapping. Compare against the grants we actually advertised.
+        let (previous, previous_generation) = {
+            let old = status.read().await;
+            (old.mappings.clone(), old.gateway_generation)
+        };
+        let (result, next_attempt) = reconcile_once(
             &config,
             &mappings,
             &providers,
             Arc::clone(&status),
-            &shutdown,
+            &retirement,
+            &mut history,
+            manual,
         )
         .await;
         let reply = result.as_ref().map(|_| ()).map_err(ToString::to_string);
-        let retry_delay = match result {
+        match result {
             Ok(()) => {
                 let snapshot = status.read().await.clone();
                 info!(
@@ -663,17 +923,10 @@ async fn run_manager_loop(
                     observed_external_ip_display(&snapshot.observed_external_addresses),
                     mapped_endpoints_display(&snapshot.mappings)
                 );
-                let now = Instant::now();
-                let delay =
-                    next_mapping_refresh(&config, &mappings, &snapshot, refresh_period, now);
-                let mut current = snapshot;
-                current
-                    .mappings
-                    .retain(|mapping| mapping.is_current_at(now));
-                reachability.on_nat_status_changed(current).await;
-                failure_backoff = BACKOFF_INITIAL;
+                if !retirement.is_requested() {
+                    reachability.on_nat_status_changed(snapshot).await;
+                }
                 consecutive_failures = 0;
-                delay
             }
             Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -681,9 +934,8 @@ async fn run_manager_loop(
                     warn!("nat mapping reconcile failed: {error:#}");
                 } else {
                     debug!(
-                        "nat mapping reconcile failed ({consecutive_failures} consecutive), \
-                         next retry in {}s: {error:#}",
-                        failure_backoff.as_secs()
+                        ?next_attempt,
+                        "nat mapping reconcile failed ({consecutive_failures} consecutive): {error:#}"
                     );
                 }
                 let now = SystemTime::now()
@@ -700,12 +952,17 @@ async fn run_manager_loop(
                 guard.external_ip_override = config.external_ip_override.clone();
                 guard.last_error = Some(error.to_string());
                 guard.last_refresh_unix_secs = Some(now);
+                let changed = (guard.mappings != previous
+                    || guard.gateway_generation != previous_generation)
+                    .then(|| guard.clone());
                 drop(guard);
-                let delay = failure_backoff;
-                failure_backoff = failure_backoff.saturating_mul(2).min(BACKOFF_MAX);
-                delay
+                if let Some(current) = changed
+                    && !retirement.is_requested()
+                {
+                    reachability.on_nat_status_changed(current).await;
+                }
             }
-        };
+        }
         if let Some(sender) = response.take() {
             let _ = sender.send(reply);
         }
@@ -716,12 +973,16 @@ async fn run_manager_loop(
                 Some(request) => Some(request),
                 None => break,
             },
-            () = tokio::time::sleep(retry_delay) => None,
+            () = next_attempt.wait() => None,
         };
+        manual = response.is_some();
     }
 
     let mut cleanup = Ok(());
     for backend in &config.backend_order {
+        if retirement.route_lost.load(Ordering::Acquire) {
+            break;
+        }
         if let Some(provider) = providers
             .iter()
             .find(|provider| provider.backend() == *backend)
@@ -733,103 +994,6 @@ async fn run_manager_loop(
     }
     status.write().await.mappings.clear();
     cleanup
-}
-
-const PREFERRED_MAPPING_RETRY: Duration = Duration::from_secs(30);
-const MIN_MAPPING_REFRESH_DELAY: Duration = Duration::from_millis(250);
-
-fn next_mapping_refresh(
-    config: &NatConfig,
-    specs: &[MappingSpec],
-    status: &NatStatus,
-    refresh_period: Duration,
-    now: Instant,
-) -> Duration {
-    let renew_margin = Duration::from_secs(config.renew_margin_secs);
-    let mut delay = refresh_period;
-    for mapping in &status.mappings {
-        let Some(deadline) = mapping.lease.valid_until() else {
-            continue;
-        };
-        let remaining = deadline.saturating_duration_since(now);
-        // A short grant can be smaller than the configured margin.
-        let margin = renew_margin.min(remaining / 2);
-        delay = delay.min(remaining.saturating_sub(margin));
-    }
-    if specs
-        .iter()
-        .filter(|spec| spec.exposure == MappingExposure::Preferred)
-        .any(|spec| !has_current_mapping(spec, status, now))
-    {
-        delay = delay.min(PREFERRED_MAPPING_RETRY);
-    }
-    delay.max(MIN_MAPPING_REFRESH_DELAY)
-}
-
-fn has_current_mapping(spec: &MappingSpec, status: &NatStatus, now: Instant) -> bool {
-    status.mappings.iter().any(|mapping| {
-        mapping.name == spec.name
-            && mapping.local_addr == spec.local_addr
-            && mapping.protocol == spec.protocol
-            && mapping.external_addr.port() != 0
-            && mapping.is_current_at(now)
-    })
-}
-
-async fn reconcile_once(
-    config: &NatConfig,
-    mappings: &[MappingSpec],
-    providers: &[Arc<dyn PortMappingProvider>],
-    status: Arc<RwLock<NatStatus>>,
-    shutdown: &CancellationToken,
-) -> Result<()> {
-    config.validate()?;
-    let backend_order = &config.backend_order;
-    let mut backend_errors = Vec::new();
-    for backend_name in backend_order {
-        if shutdown.is_cancelled() {
-            bail!("NAT manager has stopped");
-        }
-        let Some(provider) = providers
-            .iter()
-            .find(|provider| provider.backend() == *backend_name)
-        else {
-            backend_errors.push(format!(
-                "{backend_name}: backend not available in this build"
-            ));
-            continue;
-        };
-
-        match provider
-            .reconcile(config, mappings, Arc::clone(&status))
-            .await
-        {
-            Ok(()) => {
-                let snapshot = status.read().await;
-                let now = Instant::now();
-                if let Some(spec) = mappings
-                    .iter()
-                    .filter(|spec| spec.exposure == MappingExposure::Required)
-                    .find(|spec| !has_current_mapping(spec, &snapshot, now))
-                {
-                    backend_errors.push(format!(
-                        "{backend_name}: no current grant for required mapping {}",
-                        spec.name
-                    ));
-                } else {
-                    return Ok(());
-                }
-            }
-            Err(error) => backend_errors.push(format!("{backend_name}: {error}")),
-        }
-    }
-
-    let count = backend_order.len();
-    let noun = if count == 1 { "backend" } else { "backends" };
-    Err(anyhow!(
-        "NAT reconcile failed after {count} {noun}: {}",
-        backend_errors.join("; ")
-    ))
 }
 
 fn option_display(value: Option<&str>, fallback: &str) -> String {

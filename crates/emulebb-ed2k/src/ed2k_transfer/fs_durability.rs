@@ -674,6 +674,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_no_replace_preserves_source_and_foreign_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.tmp");
+        let destination = root.path().join("destination.bin");
+        std::fs::write(&source, b"owned").unwrap();
+
+        for occupied in [false, true] {
+            if occupied {
+                std::fs::write(&destination, b"foreign").unwrap();
+            }
+            // Exercise the actual refusal where the OS has no adapter. Elsewhere
+            // inject it for this destination only, without masking native success.
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            force_unsupported_move(&destination);
+            let error = move_path_no_replace(&source, &destination)
+                .await
+                .unwrap_err();
+            assert!(error.is::<AtomicMoveUnsupported>(), "{error:#}");
+            assert_eq!(std::fs::read(&source).unwrap(), b"owned");
+            if occupied {
+                assert_eq!(std::fs::read(&destination).unwrap(), b"foreign");
+            } else {
+                assert!(!destination.try_exists().unwrap());
+            }
+        }
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    #[tokio::test]
     async fn no_replace_move_publishes_once_without_clobbering() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source.tmp");

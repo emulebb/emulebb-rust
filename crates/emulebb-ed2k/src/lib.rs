@@ -9,6 +9,7 @@ mod ed2k_client_udp_obfuscation;
 mod ed2k_string;
 mod file_link_source;
 mod file_name;
+mod file_type;
 pub use client_udp_version::{
     CURRENT_CLIENT_UDP_VERSION, configure_local_client_udp_version, local_client_udp_version,
 };
@@ -56,6 +57,7 @@ pub use file_link_source::{
     Ed2kFileLinkSourceHint, Ed2kFileLinkSourceHost, parse_ed2k_file_link_source_hint,
 };
 pub use file_name::{ed2k_file_extension, ed2k_file_matches_extension, normalize_ed2k_file_name};
+pub use file_type::Ed2kFileType;
 pub use nat::{
     MappedEndpoint, MappedEndpointSnapshot, MappingExposure, MappingLease, MappingLeaseKind,
     MappingSpec, MiniupnpcPortMappingProvider, NatBackend, NatCapableAgent, NatConfig, NatManager,
@@ -95,26 +97,15 @@ pub(crate) fn test_bind_ip() -> std::net::Ipv4Addr {
 
 #[cfg(test)]
 pub(crate) mod paths {
-    use std::{
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    use std::path::PathBuf;
 
     pub(crate) fn unique_test_dir(name: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock before unix epoch")
-            .as_nanos();
-        let path = rust_test_tmp_root().join(format!(
-            "emulebb-rust-{name}-{}-{stamp}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("create test directory");
+        let root = rust_test_tmp_root();
+        assert!(root.is_absolute(), "test scratch must be absolute");
+        std::fs::create_dir_all(&root).expect("create test scratch parent");
+        let id = uuid::Uuid::new_v4().simple();
+        let path = root.join(format!("emulebb-ed2k-{name}-{id}"));
+        std::fs::create_dir(&path).expect("reserve fresh test scratch");
         path
     }
 

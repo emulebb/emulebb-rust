@@ -24,5 +24,5 @@ export function isEd2kFileLink(value: string): boolean {
 }
 
 export function clearEd2kHandoff(): void {
-  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
 }

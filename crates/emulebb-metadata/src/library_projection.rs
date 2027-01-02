@@ -3,6 +3,33 @@
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// Same-session proof for a complete offer projection. Never persist this
+/// value or compare it across MetadataStore connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetadataShareCatalogRevision {
+    durable: i64,
+    session: i64,
+    other_writers: i64,
+}
+
+impl crate::MetadataStore {
+    pub fn share_catalog_revision(&self) -> Result<MetadataShareCatalogRevision> {
+        Ok(self.connection()?.query_row(
+            "SELECT d.revision,s.offer_revision,(SELECT data_version FROM pragma_data_version)
+             FROM library_catalog_revision d CROSS JOIN temp.session_library_revision s
+             WHERE d.id=1 AND s.id=1",
+            [],
+            |row| {
+                Ok(MetadataShareCatalogRevision {
+                    durable: row.get(0)?,
+                    session: row.get(1)?,
+                    other_writers: row.get(2)?,
+                })
+            },
+        )?)
+    }
+}
+
 pub(crate) fn initialize(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TEMP TABLE session_library_catalog (
@@ -17,9 +44,10 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
             known_file_id INTEGER PRIMARY KEY
          ) STRICT;
          CREATE TEMP TABLE session_library_revision (
-            id INTEGER PRIMARY KEY CHECK(id = 1), cached_durable_revision INTEGER NOT NULL
+            id INTEGER PRIMARY KEY CHECK(id = 1), cached_durable_revision INTEGER NOT NULL,
+            offer_revision INTEGER NOT NULL DEFAULT 0
          ) STRICT;
-         INSERT INTO session_library_revision
+         INSERT INTO session_library_revision(id,cached_durable_revision)
             SELECT 1, revision FROM library_catalog_revision WHERE id = 1;",
     )?;
     conn.execute_batch(
@@ -63,6 +91,33 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
                   IS NOT (new.display_name,new.size_bytes,new.sharing_enabled,new.ed2k_hash);
          END;"
     )?;
+    // The durable library clock covers physical eligibility, not all fields
+    // used to publish a complete or partial offer. Keep the remaining clock
+    // connection-local and transactional. PRAGMA data_version covers commits
+    // made through another SQLite connection, which cannot run TEMP triggers.
+    for (table, updates) in [
+        ("library_files", "UPDATE"),
+        ("verified_local_content", "UPDATE OF part_count,aich_root_verified"),
+        ("known_files", "UPDATE OF size_bytes,display_name,aich_root,upload_priority,comment,rating,
+            media_artist,media_album,media_title,media_length_seconds,
+            media_bitrate_kbps,media_codec,media_extractor_version"),
+        ("download_jobs", "UPDATE OF display_name,expected_size_bytes,payload_complete,final_rehash_pending,
+            md4_hashset_acquired,removed_at_s,finalized_at_s,delete_requested_at_s,execution_generation,
+            aich_root,part_size_bytes,part_count,storage_path_id,storage_directory_identity,
+            storage_directory_marker_id,payload_fingerprint,internal_storage_retired"),
+        ("download_retirements", "UPDATE OF job_id"),
+        ("download_job_verified_ranges", "UPDATE"),
+    ] {
+        for (action, event) in [("insert", "INSERT"), ("delete", "DELETE"), ("update", updates)] {
+            if table == "known_files" && action != "update" {
+                continue;
+            }
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER session_offer_{table}_{action} AFTER {event} ON main.{table}
+                 BEGIN UPDATE session_library_revision SET offer_revision=offer_revision+1; END;"
+            ))?;
+        }
+    }
     // WHY: session evidence belongs to this connection. Durable changes use a
     // per-content clock index so another connection cannot consume our changes.
     for (event, versions) in [
@@ -89,7 +144,8 @@ pub(crate) fn initialize(conn: &Connection) -> Result<()> {
         conn.execute_batch(&format!(
             "CREATE TEMP TRIGGER session_library_verified_{event}
              AFTER {event} ON session_verified_local_paths {changed}
-             BEGIN INSERT INTO session_library_pending
+             BEGIN UPDATE session_library_revision SET offer_revision=offer_revision+1;
+             INSERT INTO session_library_pending
              SELECT known_file_id FROM ({select}) WHERE true
              ON CONFLICT(known_file_id) DO NOTHING; END;"
         ))?;

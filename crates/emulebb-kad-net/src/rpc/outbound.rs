@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use emulebb_kad_proto::{KadPacket, pack_kad_packet};
+use emulebb_kad_proto::{KadPacket, NodeId, opcode, pack_kad_packet};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::debug;
 
+use super::destination::{Limit, Permit};
 use super::packet_info::{
     is_publish_opcode, opcode_name, outbound_transport_reason, targeted_request_reply,
 };
@@ -61,6 +62,9 @@ impl Drop for PendingGuard {
         if !self.removed
             && let Some(entry) = self.inner.pending.lock().remove(&self.id)
         {
+            if is_publish_opcode(entry.request_opcode) {
+                self.inner.destinations.lock().retire_store(&entry);
+            }
             emit_rpc_terminal(self.id, &entry, None, "cancelled", None);
         }
     }
@@ -87,7 +91,95 @@ pub(super) fn emit_rpc_terminal(
     );
 }
 
+type Authorized<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+
+struct Dispatch<'a> {
+    authorized: Authorized<'a>,
+    reserved: Option<&'a mut Option<Permit>>,
+}
+
+impl<'a> Dispatch<'a> {
+    fn single(authorized: Authorized<'a>) -> Self {
+        Self {
+            authorized,
+            reserved: None,
+        }
+    }
+}
+
+/// One keyword datagram's share of an atomic destination reservation.
+/// A cancelled or pruned packet releases its slot. The RPC still owns
+/// global and class pacing, correlation, and final dispatch authorization.
+pub struct KeywordSlot {
+    rpc: RpcManager,
+    addr: SocketAddr,
+    target: NodeId,
+    class: RpcWorkClass,
+    permit: Option<Permit>,
+}
+
+impl KeywordSlot {
+    /// Retry a smaller surviving chunk only while the transport has not accepted it.
+    pub async fn request_when(
+        &mut self,
+        packet: &KadPacket,
+        timeout_duration: Duration,
+        authorized: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<ReceivedKadPacket, NetError> {
+        if self.permit.is_none()
+            || !matches!(packet, KadPacket::PublishKeyReq(req) if req.target == self.target)
+        {
+            return Err(NetError::RequestCancelled);
+        }
+        self.rpc
+            .request_when(
+                self.addr,
+                packet,
+                opcode::PUBLISH_RES,
+                timeout_duration,
+                self.class,
+                Dispatch {
+                    authorized,
+                    reserved: Some(&mut self.permit),
+                },
+            )
+            .await
+    }
+}
+
 impl RpcManager {
+    /// Check and claim all packets for a single STOREKEYWORD destination
+    /// before any one of them can consume the remaining rolling allowance.
+    pub fn reserve_keyword_group(
+        &self,
+        addr: SocketAddr,
+        target: NodeId,
+        class: RpcWorkClass,
+        packets: usize,
+    ) -> Result<Vec<KeywordSlot>, NetError> {
+        let limit = Limit::for_request(addr.ip(), opcode::PUBLISH_KEY_REQ, class)
+            .ok_or(NetError::RateLimited)?
+            .with_response(Some((opcode::PUBLISH_RES, target)));
+        let count = u8::try_from(packets).map_err(|_| NetError::RateLimited)?;
+        let permits =
+            Permit::reserve_group(&self.inner.destinations, limit, count).inspect_err(|_| {
+                let mut metrics = self.inner.observability.lock();
+                for _ in 0..count {
+                    metrics.record_destination_deferral(class);
+                }
+            })?;
+        Ok(permits
+            .into_iter()
+            .map(|permit| KeywordSlot {
+                rpc: self.clone(),
+                addr,
+                target,
+                class,
+                permit: Some(permit),
+            })
+            .collect())
+    }
+
     /// Send a packet to addr and wait for a response matching expected_opcode.
     /// Respects the rate limiter.
     pub async fn request(
@@ -159,6 +251,26 @@ impl RpcManager {
         work_class: RpcWorkClass,
         may_dispatch: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ReceivedKadPacket, NetError> {
+        self.request_when(
+            addr,
+            packet,
+            expected_opcode,
+            timeout_duration,
+            work_class,
+            Dispatch::single(may_dispatch),
+        )
+        .await
+    }
+
+    async fn request_when(
+        &self,
+        addr: SocketAddr,
+        packet: &KadPacket,
+        expected_opcode: u8,
+        timeout_duration: Duration,
+        work_class: RpcWorkClass,
+        dispatch: Dispatch<'_>,
+    ) -> Result<ReceivedKadPacket, NetError> {
         if !self.kad_enabled() {
             return Err(NetError::KadStopped);
         }
@@ -212,18 +324,43 @@ impl RpcManager {
             );
         }
 
+        let epoch = self.udp_probe_epoch();
         if let Err(e) = self
-            .send_with_class_for_request(addr, packet, work_class, Some(id), None, may_dispatch)
+            .send_with_class_for_request(addr, packet, work_class, Some(id), None, dispatch)
             .await
         {
             if let Some(entry) = guard.take() {
-                emit_rpc_terminal(id, &entry, None, "transport_failed", Some(&e.to_string()));
+                let outcome = if matches!(e, NetError::RateLimited) {
+                    "rate_limited"
+                } else {
+                    "transport_failed"
+                };
+                emit_rpc_terminal(id, &entry, None, outcome, Some(&e.to_string()));
             }
             return Err(e);
         }
 
+        // The pending map starts correlation before handoff. Measure only a
+        // successful dispatch, excluding permit waits, socket queueing and
+        // requester wake-up time. A response racing the send is not a sample.
+        let dispatched = tokio::time::Instant::now();
         match timeout(timeout_duration, rx).await {
-            Ok(Ok(pkt)) => {
+            Ok(Ok((pkt, received))) => {
+                if matches!(
+                    work_class,
+                    RpcWorkClass::Interactive | RpcWorkClass::Harvest
+                ) && matches!(packet, KadPacket::Req(_))
+                    && matches!(pkt.packet, KadPacket::Res(_))
+                    && addr == pkt.from
+                    && let IpAddr::V4(ip) = addr.ip()
+                    && let Some(elapsed) = received.checked_duration_since(dispatched)
+                    && elapsed <= timeout_duration
+                {
+                    let mut progress = self.inner.progress.lock();
+                    if self.udp_probe_epoch() == epoch && self.kad_enabled() {
+                        progress.observe(epoch, ip, received, elapsed);
+                    }
+                }
                 // The receive loop already removed the entry on match; mark the
                 // guard satisfied so its Drop does not re-lock the map.
                 guard.take();
@@ -287,8 +424,15 @@ impl RpcManager {
         work_class: RpcWorkClass,
         may_dispatch: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), NetError> {
-        self.send_with_class_for_request(addr, packet, work_class, None, None, may_dispatch)
-            .await
+        self.send_with_class_for_request(
+            addr,
+            packet,
+            work_class,
+            None,
+            None,
+            Dispatch::single(may_dispatch),
+        )
+        .await
     }
 
     /// Acknowledge a keyed publish reply at its observed endpoint, using the
@@ -318,13 +462,26 @@ impl RpcManager {
         packet: &KadPacket,
         work_class: RpcWorkClass,
     ) -> Result<(), NetError> {
+        self.send_reply_when(target, packet, work_class, &|| true)
+            .await
+    }
+
+    /// Retain the request's receiver key and recheck the caller's reservation
+    /// after any wait for the outbound work or bandwidth budget.
+    pub async fn send_reply_when(
+        &self,
+        target: KadReplyTarget,
+        packet: &KadPacket,
+        work_class: RpcWorkClass,
+        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), NetError> {
         self.send_with_class_for_request(
             target.addr,
             packet,
             work_class,
             None,
             Some(target),
-            &|| true,
+            Dispatch::single(may_dispatch),
         )
         .await
     }
@@ -336,9 +493,16 @@ impl RpcManager {
         work_class: RpcWorkClass,
         request_id: Option<u64>,
         reply: Option<KadReplyTarget>,
-        may_dispatch: &(dyn Fn() -> bool + Send + Sync),
+        dispatch: Dispatch<'_>,
     ) -> Result<(), NetError> {
-        if !self.kad_enabled() {
+        let rejection = if !self.kad_enabled() {
+            Some(("kad_stopped", NetError::KadStopped))
+        } else if self.bound_endpoint() == Some(addr) {
+            Some(("local_endpoint", NetError::LocalEndpoint))
+        } else {
+            None
+        };
+        if let Some((reason, error)) = rejection {
             dump_kad_udp_packet(
                 "send",
                 addr,
@@ -348,22 +512,57 @@ impl RpcManager {
                     request_id,
                     opcode: Some(packet.opcode()),
                     opcode_name: Some(opcode_name(packet.opcode())),
-                    drop_reason: Some("kad_stopped"),
-                    detail: Some(NetError::KadStopped.to_string()),
+                    drop_reason: Some(reason),
+                    detail: Some(error.to_string()),
                     outcome: KadUdpOutcome::SendRejected,
                     ..KadUdpDumpSummary::default()
                 },
             );
-            return Err(NetError::KadStopped);
+            return Err(error);
         }
-        let budget_started = std::time::Instant::now();
-        self.rate_limiter_for_class(work_class).acquire().await;
-        self.inner.global_rate_limiter.acquire().await;
+        // WHY: a saturated peer must not consume global or work-class slots
+        // while other contacts are ready. Recheck atomically after the wait.
+        let targeted_reply = targeted_request_reply(packet);
+        let limit = Limit::for_request(addr.ip(), packet.opcode(), work_class)
+            .map(|limit| limit.with_response(targeted_reply));
+        let deferred = |_: &NetError| {
+            self.inner
+                .observability
+                .lock()
+                .record_destination_deferral(work_class)
+        };
+        let has_reservation = dispatch.reserved.is_some();
+        let check = || {
+            let Some(limit) = limit else {
+                return Ok(());
+            };
+            let mut ledger = self.inner.destinations.lock();
+            if !has_reservation {
+                return ledger.check(limit);
+            }
+            // The slot already owns its destination credit. A previous
+            // generation can still retire this target while we wait.
+            if targeted_reply.is_some_and(|(op, target)| ledger.is_retired(addr.ip(), op, target)) {
+                return Err(NetError::RateLimited);
+            }
+            Ok(())
+        };
+        check().inspect_err(deferred)?;
+        let budget_started = tokio::time::Instant::now();
+        let class_credit = self.rate_limiter_for_class(work_class).reserve().await;
+        let global_credit = self.inner.global_rate_limiter.reserve().await;
+        let mut single;
+        let permit = if let Some(reserved) = dispatch.reserved {
+            check().inspect_err(deferred)?;
+            reserved
+        } else {
+            single = limit
+                .map(|limit| Permit::reserve(&self.inner.destinations, limit))
+                .transpose()
+                .inspect_err(deferred)?;
+            &mut single
+        };
         let wait_millis = budget_started.elapsed().as_millis() as u64;
-        self.inner
-            .observability
-            .lock()
-            .record_work_class_send(work_class, wait_millis);
         // eMule packs any Kad datagram whose cleartext exceeds 200 bytes
         // (0xE4 -> 0xE5, zlib body); a stock node always does, so pack before
         // obfuscation to stay wire-identical (the header byte rides inside the
@@ -418,6 +617,15 @@ impl RpcManager {
         } else {
             obfuscation.inspect_outbound(addr, packet.opcode())
         };
+        // WHY: a receiver key can disappear while waiting for send permits.
+        // A modern firewall helper discards a request without proof. Reject
+        // that dispatch before it consumes a probe slot or enters tracking.
+        if matches!(packet, KadPacket::Firewalled2Req(_))
+            && (outbound.mode == OutboundKadEncryptionMode::Plaintext
+                || outbound.receiver_verify_key.is_none_or(|key| key == 0))
+        {
+            return Err(NetError::RequestCancelled);
+        }
         debug!(
             "kad send opcode={} to={} mode={} reason={} peer_version={} receiver_verify_key={} sender_verify_key={} peer_node_id={}",
             opcode_name(packet.opcode()),
@@ -436,7 +644,6 @@ impl RpcManager {
         );
         let wire = ObfuscationLayer::encrypt_outbound(outbound, &encoded);
         self.inner.recent_udp.lock().record_send(addr.ip())?;
-        let targeted_reply = targeted_request_reply(packet);
         let mut detached_guard = None;
         {
             let mut pending = self.inner.pending.lock();
@@ -494,11 +701,25 @@ impl RpcManager {
                 crypt_target,
             );
         }
-        let send_result = if may_dispatch() {
+        let send_result = if (dispatch.authorized)() {
+            // After handoff a cancelled future cannot prove the datagram
+            // was unsent. Spend both rate tokens at this boundary.
+            class_credit.commit();
+            global_credit.commit();
             self.inner.transport.send_raw(addr, &wire).await
         } else {
             Err(NetError::RequestCancelled)
         };
+        if send_result.is_ok() {
+            if let Some(permit) = permit.take() {
+                permit.sent();
+            }
+            self.inner.observability.lock().record_work_class_send(
+                work_class,
+                packet.opcode(),
+                wait_millis,
+            );
+        }
         let (outcome, drop_reason, detail) = match &send_result {
             Ok(()) => (KadUdpOutcome::SendSucceeded, None, None),
             Err(error) => (

@@ -12,6 +12,7 @@ pub(super) enum ClientUdpSendRole {
     ReciprocityReply,
     BuddyRelayReply,
     DirectCallbackRequest,
+    BuddyRendezvous,
 }
 
 impl ClientUdpSendRole {
@@ -22,13 +23,16 @@ impl ClientUdpSendRole {
             Self::ReciprocityReply => "reciprocity_reply",
             Self::BuddyRelayReply => "buddy_relay_reply",
             Self::DirectCallbackRequest => "direct_callback_request",
+            Self::BuddyRendezvous => "buddy_rendezvous",
         }
     }
 
     pub(super) const fn state_id(self) -> &'static str {
         match self {
             Self::ReaskRequest | Self::ReciprocityReply => "client_udp.reask",
-            Self::BuddyRelayRequest | Self::BuddyRelayReply => "client_udp.buddy_relay",
+            Self::BuddyRelayRequest | Self::BuddyRelayReply | Self::BuddyRendezvous => {
+                "client_udp.buddy_relay"
+            }
             Self::DirectCallbackRequest => "client_udp.direct_callback",
         }
     }
@@ -36,7 +40,9 @@ impl ClientUdpSendRole {
     pub(super) const fn state_label(self) -> &'static str {
         match self {
             Self::ReaskRequest | Self::ReciprocityReply => "reask",
-            Self::BuddyRelayRequest | Self::BuddyRelayReply => "buddy_relay",
+            Self::BuddyRelayRequest | Self::BuddyRelayReply | Self::BuddyRendezvous => {
+                "buddy_relay"
+            }
             Self::DirectCallbackRequest => "direct_callback",
         }
     }
@@ -48,6 +54,7 @@ impl ClientUdpSendRole {
             Self::ReciprocityReply => "reciprocity_reply",
             Self::BuddyRelayReply => "buddy_relay_reply",
             Self::DirectCallbackRequest => "direct_callback_request",
+            Self::BuddyRendezvous => "buddy_rendezvous",
         }
     }
 }

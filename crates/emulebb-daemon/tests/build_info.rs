@@ -43,6 +43,9 @@ fn import_prepare_profile_upgrades_schema_149_before_audit_without_starting_serv
     drop(daemon);
     let database = rusqlite::Connection::open(&database_path).unwrap();
     database
+        .execute_batch(include_str!("fixtures/pre_153_sources.sql"))
+        .unwrap();
+    database
         .execute_batch(
             "DROP TABLE profile_compatibility;
          UPDATE metadata_schema SET schema_version = 149;",

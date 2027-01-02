@@ -176,6 +176,9 @@ pub(super) fn leaf_schema<T: SettingType>(rule: Rule) -> Value {
         Rule::WireIdentity => {
             json!({"type":"string","enum":[WireIdentity::EmulebbRust, WireIdentity::StockEmule072a]})
         }
+        Rule::ForwardedPortSource => json!({"type":"string","enum":[
+            ForwardedPortSource::Configured, ForwardedPortSource::Gluetun, ForwardedPortSource::LeaseFile
+        ]}),
         Rule::DnsServers | Rule::NatBackends | Rule::Ipv4Cidrs => {
             let (min, max) = rule.list_bounds().expect("list rule has bounds");
             let items = match rule {

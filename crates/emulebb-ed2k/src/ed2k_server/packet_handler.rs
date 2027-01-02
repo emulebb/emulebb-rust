@@ -9,7 +9,7 @@ use crate::reachability::ServerReachabilityWriter;
 
 use super::offer_policy::{OfferFilesCapabilityAdvertisement, OfferFilesPolicy};
 use super::server_description::valid_dynamic_host;
-use super::server_events::{Ed2kServerListEvent, Ed2kServerListEventSender};
+use super::server_events::Ed2kServerListEvent;
 use super::tag_codec::{DecodedTag, DecodedTagName, DecodedTagValue, decode_tag_details};
 use super::types::{CallbackRequest, ServerSessionContext};
 use super::{
@@ -49,24 +49,72 @@ pub(super) fn decode_callback_refusal(payload: &[u8]) -> Option<CallbackRefusal>
     }
 }
 
+#[derive(Debug)]
+struct TcpServerStatus {
+    users: u32,
+    files: u32,
+}
+
+impl TcpServerStatus {
+    fn decode(payload: &[u8]) -> Option<Self> {
+        let (users, rest) = payload.split_first_chunk::<4>()?;
+        Some(Self {
+            users: u32::from_le_bytes(*users),
+            files: u32::from_le_bytes(*rest.first_chunk()?),
+        })
+    }
+
+    async fn apply(self, session: &ServerSession, context: &ServerSessionContext) -> Result<()> {
+        let Self { users, files } = self;
+        {
+            let mut guard = session.state.write().await;
+            if !context.activation.is_active()
+                || context.session_cancel.is_cancelled()
+                || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+            {
+                bail!("ED2K server route retired during status update");
+            }
+            guard.server_users = Some(users);
+            guard.server_files = Some(files);
+        }
+        dump_ed2k_server_status_applied(session, users, files);
+        debug!(
+            "ED2K server status from {}: users={} files={}",
+            session.endpoint, users, files
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
-pub(super) struct PendingServerMetadata(Vec<Ed2kPacket>);
+pub(super) struct PendingServerMetadata {
+    frames: Vec<Ed2kPacket>,
+    status: Option<TcpServerStatus>,
+}
 
 impl PendingServerMetadata {
     fn retain(&mut self, packet: Ed2kPacket) {
         const MAX_FRAMES: usize = 8;
         const MAX_BYTES: usize = 64 * 1024;
+        // WHY: Some servers send status before IDCHANGE. Keep the latest
+        // complete pair private until activation, independent of banner limits.
+        if packet.opcode == OP_SERVERSTATUS {
+            if let Some(status) = TcpServerStatus::decode(&packet.payload) {
+                self.status = Some(status);
+            }
+            return;
+        }
         if matches!(packet.opcode, OP_SERVERIDENT | OP_SERVERMESSAGE)
-            && self.0.len() < MAX_FRAMES
+            && self.frames.len() < MAX_FRAMES
             && self
-                .0
+                .frames
                 .iter()
                 .map(|saved| saved.payload.len())
                 .sum::<usize>()
                 + packet.payload.len()
                 <= MAX_BYTES
         {
-            self.0.push(packet);
+            self.frames.push(packet);
         }
     }
 }
@@ -89,6 +137,7 @@ pub(super) async fn handle_server_packet(
     match packet.opcode {
         OP_IDCHANGE => {
             let id_change = decode_id_change_payload(&packet.payload)?;
+            session.inbound_probe = None;
             if id_change.client_id == 0 {
                 // WHY: Stock leaves an established assignment intact. Its login
                 // deadline is already retired, so returning to pending would
@@ -105,6 +154,7 @@ pub(super) async fn handle_server_packet(
                     // `last_client_id` is successful-login history. A zero ID
                     // rejects this login attempt but cannot erase that history.
                     reachability_writer.clear_server_public_ip();
+                    reachability_writer.publish_peer_assignment(session.trace_id, None);
                 }
                 {
                     let mut guard = session.state.write().await;
@@ -125,14 +175,16 @@ pub(super) async fn handle_server_packet(
                 return Ok(());
             }
             let server_flags = session.accepted_server_flags(id_change.server_flags);
+            let first_login = !session.login_accepted;
+            let previous = session.assigned_client_id;
+            let selected = session.firewall_recheck.is_some();
+            let mut listener_updated = false;
             let crypt_port = session
                 .receive_cipher
                 .is_some()
                 .then_some(session.endpoint.port());
             {
                 let mut guard = session.state.write().await;
-                guard.connecting = false;
-                guard.connected = true;
                 if !session.login_accepted {
                     // `trace_id` is allocated from the process-global server
                     // session counter. Do not increment the attempt-local state:
@@ -140,21 +192,54 @@ pub(super) async fn handle_server_packet(
                     // snapshots and could otherwise reuse generation 1.
                     guard.session_generation = session.trace_id;
                     guard.offer_files_publication.reset();
+                } else if let (Some(check), Some(previous)) =
+                    (&mut session.firewall_recheck, previous)
+                {
+                    // Assignment and callback admission share the same writer
+                    // lock. A stale listener cannot inherit a new server ID.
+                    let Some(observed) =
+                        reachability_writer.tcp_recheck_observation(check.assigned().bound_port())
+                    else {
+                        bail!("ED2K server route retired during ID update");
+                    };
+                    if guard.session_generation != session.trace_id
+                        || !context.activation.is_active()
+                        || context.session_cancel.is_cancelled()
+                    {
+                        bail!("ED2K server session superseded during ID update");
+                    }
+                    listener_updated = check.assignment(
+                        previous,
+                        id_change.client_id,
+                        &observed,
+                        tokio::time::Instant::now(),
+                    );
+                    if listener_updated {
+                        guard.login_callback = Some(check.assigned().clone());
+                    }
+                    tracing::debug!(
+                        generation = session.trace_id,
+                        listener_generation = observed.endpoint.tcp_revision(),
+                        independently_verified = observed.confirmed,
+                        recheck_count = check.requests(),
+                        was_low_id = is_low_id(previous),
+                        low_id = is_low_id(id_change.client_id),
+                        listener_updated,
+                        "ED2K selected server assignment"
+                    );
                 }
+                guard.connecting = false;
+                guard.connected = true;
                 guard.client_id = Some(id_change.client_id);
                 guard.server_flags = server_flags;
                 if crypt_port.is_some() {
                     guard.server_obfuscation_port_tcp = crypt_port;
                 }
             }
-            // Stock eMule runs the connected-server startup exactly once per
-            // assigned client ID (ServerSocket.cpp OP_IDCHANGE). A server that
-            // echoes IDCHANGE, or re-sends it after the callback test, must only
-            // refresh flags/public-IP state. Only a real client-ID reassignment
-            // (for example LowID-to-HighID) re-emits ConnectSucceeded and
-            // republishes the offer-file catalog.
+            // A selected background socket stays connected across ID changes.
+            // Keep the one-shot path independent of the background publisher.
             let connected_transition =
-                !session.login_accepted || session.assigned_client_id != Some(id_change.client_id);
+                first_login || (!selected && previous != Some(id_change.client_id));
             info!(
                 "ED2K server assigned client_id={} high_id={} server_flags={} reported_client_ip={}",
                 id_change.client_id,
@@ -172,48 +257,113 @@ pub(super) async fn handle_server_packet(
             if !context.activation.wait_until_active().await {
                 bail!("ED2K server attempt retired before session activation");
             }
-            context
-                .last_client_id
-                .store(id_change.client_id, std::sync::atomic::Ordering::Relaxed);
-            context.smart_id.record_assignment(id_change.client_id);
-            // eMule `CServerList::ServerStats`: a successful connect resets the
-            // server's fail-count. Report the login so the core clears it.
-            if connected_transition && let Some(sender) = context.server_list_events.as_ref() {
-                let _ = sender.send(Ed2kServerListEvent::ConnectSucceeded {
-                    endpoint: session.directory_key.clone(),
-                    obfuscation_tcp_port: crypt_port,
-                });
-            }
+            // Take the state lock before checking route ownership. The
+            // selected session must not yield between that check and publishing
+            // a newly advertised listener. A proven transport always wins.
+            let advertised =
+                match id_change.advertised_tcp_listener(context.hello_identity.connect_options) {
+                    Some(port) if crypt_port.is_none() => Some((port, session.state.write().await)),
+                    _ => None,
+                };
             // Learn our public IP exactly as eMule does (theApp.SetPublicIP).
             // HighID: the OP_IDCHANGE client_id IS our public IPv4. LowID: we are
             // firewalled, but the server may still report our real external IP
             // (ServerSocket.cpp: `if IsLowID(clientid) && reportedIP != 0
             // SetPublicIP(reportedIP)`), used only when it is itself non-LowID.
-            if is_low_id(id_change.client_id) {
-                match id_change
+            let reported = if is_low_id(id_change.client_id) {
+                id_change
                     .reported_client_ip
                     .filter(|ip| !is_low_id(u32::from_le_bytes(ip.octets())))
-                {
-                    Some(reported_ip) => {
-                        reachability_writer.set_server_public_ip(reported_ip);
-                    }
-                    None => {
-                        reachability_writer.clear_server_public_ip();
-                    }
-                }
             } else {
-                reachability_writer.set_server_public_ip(ipv4_from_client_id(id_change.client_id));
+                Some(ipv4_from_client_id(id_change.client_id))
+            };
+            let update = match reported {
+                Some(ip) => reachability_writer.set_server_public_ip(ip),
+                None => reachability_writer.clear_server_public_ip(),
+            };
+            // WHY: Reporting our exit can synchronously revoke VPN Guard.
+            // Task abort takes effect only after yielding, so stop this poll
+            // before login side effects, server-list requests or queued work.
+            if update == crate::reachability::ReachabilityUpdate::RejectedStale
+                || !context.activation.is_active()
+                || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                || context.session_cancel.is_cancelled()
+            {
+                bail!("ED2K server route retired during login");
+            }
+            if let (Some(check), Some(ip)) = (&mut session.firewall_recheck, reported) {
+                check.accepted_server_address(ip);
+            }
+            let learned_port = advertised.and_then(|(port, mut state)| {
+                if state.server_obfuscation_port_tcp.is_some()
+                    || !context
+                        .tcp_history
+                        .record_advertised(&session.directory_key, port)
+                {
+                    return None;
+                }
+                state.server_obfuscation_port_tcp = Some(port);
+                Some(port)
+            });
+            if first_login {
+                session.enable_dead_peer_detection();
+            }
+            let was_low = previous.is_some_and(is_low_id);
+            let now_low = is_low_id(id_change.client_id);
+            // The server can revise an assignment without attributing it to
+            // the current listener. Only a winning login or a matched recheck
+            // can authorize a new HighID on a separate established peer.
+            if first_login || listener_updated || previous != Some(id_change.client_id) {
+                let authorized = first_login || listener_updated || now_low;
+                reachability_writer.publish_peer_assignment(
+                    session.trace_id,
+                    authorized.then_some(id_change.client_id),
+                );
+            }
+            if selected
+                && (was_low != now_low
+                    || (!now_low && (listener_updated || previous != Some(id_change.client_id))))
+                && session
+                    .firewall_recheck
+                    .as_ref()
+                    .is_some_and(|check| check.assigned().tcp_assignment_current())
+            {
+                session.refresh_listener_offers();
+            }
+            context
+                .last_client_id
+                .store(id_change.client_id, std::sync::atomic::Ordering::Relaxed);
+            context.smart_id.record_assignment(id_change.client_id);
+            if connected_transition && let Some(port) = crypt_port {
+                // Retired parallel attempts must not promote a port.
+                context
+                    .tcp_history
+                    .record_accepted(&session.directory_key, port);
+            }
+            // eMule `CServerList::ServerStats`: a successful connect resets the
+            // server's fail-count. Report the login so the core clears it.
+            if let Some(sender) = context.server_list_events.as_ref() {
+                if connected_transition {
+                    let _ = sender.send(Ed2kServerListEvent::ConnectSucceeded {
+                        endpoint: session.directory_key.clone(),
+                        obfuscation_tcp_port: crypt_port,
+                    });
+                }
+                if let Some(port) = learned_port {
+                    let _ = sender.send(Ed2kServerListEvent::TcpListenerAdvertised {
+                        endpoint: session.directory_key.clone(),
+                        port,
+                    });
+                }
             }
             if connected_transition {
-                for saved in std::mem::take(&mut session.pending_metadata).0 {
+                let pending = std::mem::take(&mut session.pending_metadata);
+                if let Some(status) = pending.status {
+                    status.apply(session, context).await?;
+                }
+                for saved in pending.frames {
                     if saved.opcode == OP_SERVERIDENT {
-                        apply_server_ident(
-                            session,
-                            &saved.payload,
-                            false,
-                            context.server_list_events.as_ref(),
-                        )
-                        .await;
+                        apply_server_ident(session, &saved.payload, false, context).await;
                     } else if let Err(error) =
                         apply_server_message(session, context, &saved.payload).await
                     {
@@ -229,7 +379,7 @@ pub(super) async fn handle_server_packet(
                 )
                 .await?;
             }
-            if allow_probe_search {
+            if allow_probe_search && !selected {
                 maybe_send_probe_search(session, context).await?;
             }
         }
@@ -254,6 +404,7 @@ pub(super) async fn handle_server_packet(
                     return Ok(());
                 }
             };
+            session.note_keyword_page();
             log_search_result_page(session.endpoint, &page.files);
             let received_pages = received_pages + 1;
             if page.should_request_more(received_pages) {
@@ -269,29 +420,13 @@ pub(super) async fn handle_server_packet(
             }
         }
         OP_SERVERSTATUS => {
-            if packet.payload.len() >= 8 {
-                let users = u32::from_le_bytes(packet.payload[..4].try_into().unwrap());
-                let files = u32::from_le_bytes(packet.payload[4..8].try_into().unwrap());
-                {
-                    let mut guard = session.state.write().await;
-                    guard.server_users = Some(users);
-                    guard.server_files = Some(files);
-                }
-                dump_ed2k_server_status_applied(session, users, files);
-                debug!(
-                    "ED2K server status from {}: users={} files={}",
-                    session.endpoint, users, files
-                );
+            if let Some(status) = TcpServerStatus::decode(&packet.payload) {
+                status.apply(session, context).await?;
             }
         }
         OP_SERVERIDENT => {
-            apply_server_ident(
-                session,
-                &packet.payload,
-                true,
-                context.server_list_events.as_ref(),
-            )
-            .await;
+            let post_login = session.login_accepted;
+            apply_server_ident(session, &packet.payload, post_login, context).await;
             if allow_probe_search {
                 maybe_send_probe_search(session, context).await?;
             }
@@ -461,7 +596,7 @@ async fn apply_server_ident(
     session: &mut ServerSession,
     payload: &[u8],
     post_login: bool,
-    events: Option<&Ed2kServerListEventSender>,
+    context: &ServerSessionContext,
 ) {
     if post_login && session.has_server_ident_snapshot() {
         debug!(
@@ -484,9 +619,8 @@ async fn apply_server_ident(
     // Pre-login identity may describe the server. Negotiation still belongs
     // to the first eligible post-login advertisement.
     if post_login {
-        session.apply_legacy_server_offer_limits(ident.soft_files, ident.hard_files);
         session
-            .observe_offer_files_capability(ident.offer_files_capability.clone())
+            .observe_offer_files_ident(&ident, &context.shared_catalog)
             .await;
     }
     debug!(
@@ -497,7 +631,7 @@ async fn apply_server_ident(
         ident.offer_files_capability,
     );
     if (ident.name.is_some() || ident.description.is_some())
-        && let Some(sender) = events
+        && let Some(sender) = context.server_list_events.as_ref()
     {
         let _ = sender.send(Ed2kServerListEvent::MetadataUpdated {
             endpoint: session.directory_key.clone(),
@@ -582,6 +716,17 @@ pub(super) struct IdChangePayload {
     pub(super) client_id: u32,
     pub(super) server_flags: Option<u32>,
     pub(super) reported_client_ip: Option<Ipv4Addr>,
+    pub(super) obfuscation_tcp_port: Option<u16>,
+}
+
+impl IdChangePayload {
+    fn advertised_tcp_listener(self, connect_options: u8) -> Option<u16> {
+        self.obfuscation_tcp_port.filter(|_| {
+            connect_options & crate::ed2k_tcp::EMULE_CRYPT_SUPPORTS != 0
+                && self.server_flags.unwrap_or_default() & super::SERVER_TCP_FLAG_TCPOBFUSCATION
+                    != 0
+        })
+    }
 }
 
 pub(super) fn decode_id_change_payload(payload: &[u8]) -> Result<IdChangePayload> {
@@ -596,10 +741,20 @@ pub(super) fn decode_id_change_payload(payload: &[u8]) -> Result<IdChangePayload
         .filter(|client_id| !is_low_id(*client_id))
         .map(ipv4_from_client_id);
 
+    // The fifth word is the server's TCP listener. The sixth, when
+    // present, describes the client and must never become a dial target.
+    let obfuscation_tcp_port = payload
+        .get(16..20)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0);
+
     Ok(IdChangePayload {
         client_id,
         server_flags,
         reported_client_ip,
+        obfuscation_tcp_port,
     })
 }
 
@@ -607,7 +762,10 @@ async fn maybe_send_probe_search(
     session: &mut ServerSession,
     context: &ServerSessionContext,
 ) -> Result<()> {
-    if !session.login_accepted || session.probe_search_state != ProbeSearchState::NotStarted {
+    if !session.login_accepted
+        || session.probe_search_state != ProbeSearchState::NotStarted
+        || session.keyword_wait_until().is_some()
+    {
         return Ok(());
     }
     let Some(term) = context.probe_search_term.as_deref() else {
@@ -660,14 +818,14 @@ pub(super) struct DecodedServerIdent {
 }
 
 pub(super) fn decode_server_ident_snapshot(payload: &[u8]) -> DecodedServerIdent {
-    decode_server_ident_details(payload).unwrap_or_else(|error| DecodedServerIdent {
+    decode_server_ident_details(payload).unwrap_or_else(|_| DecodedServerIdent {
         name: None,
         description: None,
         soft_files: None,
         hard_files: None,
-        offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(format!(
-            "malformed OP_SERVERIDENT: {error:#}"
-        )),
+        offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(
+            "malformed OP_SERVERIDENT".to_string(),
+        ),
     })
 }
 
@@ -685,44 +843,56 @@ fn set_capability_value(
     slot: &mut Option<u32>,
     tag: &DecodedTag,
     label: &str,
-    errors: &mut Vec<String>,
+    error: &mut Option<String>,
 ) {
-    if slot.is_some() {
-        errors.push(format!("duplicate {label}"));
+    // Keep one fixed-size diagnostic per group, even for a long run of duplicate tags.
+    if error.is_some() {
         return;
     }
-    match exact_u32_tag(tag) {
-        Some(value) => *slot = Some(value),
-        None => errors.push(format!("{label} is not TAGTYPE_UINT32")),
+    if slot.is_some() {
+        *error = Some(format!("duplicate {label}"));
+    } else if let Some(value) = exact_u32_tag(tag) {
+        *slot = Some(value);
+    } else {
+        *error = Some(format!("{label} is not TAGTYPE_UINT32"));
     }
 }
 
 pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServerIdent> {
     if payload.len() < 26 {
-        return Ok(DecodedServerIdent {
-            name: None,
-            description: None,
-            soft_files: None,
-            hard_files: None,
-            offer_files_capability: OfferFilesCapabilityAdvertisement::Absent,
-        });
+        bail!("truncated OP_SERVERIDENT header");
     }
     let tag_count = u32::from_le_bytes(payload[22..26].try_into().unwrap());
     let mut cursor = &payload[26..];
     let mut name = None;
     let mut description = None;
     let mut capability_seen = false;
-    let mut capability_errors = Vec::new();
+    let mut capability_error = None;
     let mut version = None;
     let mut batch_max = None;
     let mut min_interval_ms = None;
     let mut soft_files = None;
     let mut hard_files = None;
-    let mut limit_errors = Vec::new();
+    let mut limit_error = None;
     for _ in 0..tag_count {
         // WHY: servers can send UTF-8 identity tags before advertising Unicode.
         // Match server.met and tagged UDP, with the same fallback for legacy bytes.
-        let (tag, rest) = decode_tag_details(cursor, Ed2kStringEncoding::Utf8)?;
+        let (tag, rest) = match decode_tag_details(cursor, Ed2kStringEncoding::Utf8) {
+            Ok(value) => value,
+            Err(error) if name.is_none() && description.is_none() => return Err(error),
+            Err(_) => {
+                // An ordinary identity tag remains useful. Never install partial limits.
+                return Ok(DecodedServerIdent {
+                    name,
+                    description,
+                    soft_files: None,
+                    hard_files: None,
+                    offer_files_capability: OfferFilesCapabilityAdvertisement::Invalid(
+                        "malformed OP_SERVERIDENT tag".to_string(),
+                    ),
+                });
+            }
+        };
         cursor = rest;
         match &tag.name {
             DecodedTagName::Numeric(ST_SERVERNAME) => {
@@ -736,14 +906,14 @@ pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServe
                 }
             }
             DecodedTagName::Numeric(ST_SOFTFILES) => {
-                set_capability_value(&mut soft_files, &tag, "ST_SOFTFILES", &mut limit_errors)
+                set_capability_value(&mut soft_files, &tag, "ST_SOFTFILES", &mut limit_error)
             }
             DecodedTagName::Numeric(ST_HARDFILES) => {
-                set_capability_value(&mut hard_files, &tag, "ST_HARDFILES", &mut limit_errors)
+                set_capability_value(&mut hard_files, &tag, "ST_HARDFILES", &mut limit_error)
             }
             DecodedTagName::Text(tag_name) if tag_name == "offerfiles_v" => {
                 capability_seen = true;
-                set_capability_value(&mut version, &tag, "offerfiles_v", &mut capability_errors);
+                set_capability_value(&mut version, &tag, "offerfiles_v", &mut capability_error);
             }
             DecodedTagName::Text(tag_name) if tag_name == "offerfiles_batch_max" => {
                 capability_seen = true;
@@ -751,7 +921,7 @@ pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServe
                     &mut batch_max,
                     &tag,
                     "offerfiles_batch_max",
-                    &mut capability_errors,
+                    &mut capability_error,
                 );
             }
             DecodedTagName::Text(tag_name) if tag_name == "offerfiles_min_interval_ms" => {
@@ -760,18 +930,19 @@ pub(super) fn decode_server_ident_details(payload: &[u8]) -> Result<DecodedServe
                     &mut min_interval_ms,
                     &tag,
                     "offerfiles_min_interval_ms",
-                    &mut capability_errors,
+                    &mut capability_error,
                 );
             }
             _ => {}
         }
     }
-    let valid_limits = limit_errors.is_empty();
-    capability_errors.extend(limit_errors);
-    let offer_files_capability = if !capability_seen {
+    let valid_limits = limit_error.is_none() && cursor.is_empty();
+    let offer_files_capability = if !cursor.is_empty() {
+        OfferFilesCapabilityAdvertisement::Invalid("trailing OP_SERVERIDENT data".to_string())
+    } else if !capability_seen {
         OfferFilesCapabilityAdvertisement::Absent
-    } else if !capability_errors.is_empty() {
-        OfferFilesCapabilityAdvertisement::Invalid(capability_errors.join("; "))
+    } else if let Some(error) = capability_error.or(limit_error) {
+        OfferFilesCapabilityAdvertisement::Invalid(error)
     } else {
         match (version, batch_max, min_interval_ms, soft_files, hard_files) {
             (Some(version), Some(batch_max), Some(min_interval_ms), Some(soft), Some(hard)) => {
@@ -808,6 +979,30 @@ fn server_string_encoding(server_flags: Option<u32>) -> Ed2kStringEncoding {
 #[cfg(test)]
 mod server_message_tests {
     use super::*;
+
+    #[test]
+    fn pending_status_and_text_have_independent_capacity() {
+        let mut pending = PendingServerMetadata::default();
+        for _ in 0..8 {
+            pending.retain(Ed2kPacket {
+                opcode: OP_SERVERSTATUS,
+                payload: vec![1; 8],
+            });
+            pending.retain(Ed2kPacket {
+                opcode: OP_SERVERMESSAGE,
+                payload: vec![0; 8 * 1024],
+            });
+        }
+        // A full text buffer still admits a complete status, including zero
+        // counts and the same trailing data accepted on an active session.
+        pending.retain(Ed2kPacket {
+            opcode: OP_SERVERSTATUS,
+            payload: vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+        });
+        assert_eq!(pending.frames.len(), 8);
+        let status = pending.status.unwrap();
+        assert_eq!((status.users, status.files), (0, 0));
+    }
 
     #[test]
     fn decodes_stock_server_message_semantics() {

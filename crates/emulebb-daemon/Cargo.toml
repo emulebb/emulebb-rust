@@ -18,15 +18,8 @@ path = "src/bin/emulebb-rust.rs"
 name = "emulebb-profile-init"
 path = "src/bin/emulebb-profile-init.rs"
 
-# Diagnostics flavor: the SAME binary built under a distinct name so it is never
-# confused with the plain release exe (mirrors the MFC emulebb.exe vs
-# emulebb-diagnostics.exe split). The target points at a thin shim that
-# `include!`s `emulebb-rust.rs`; pointing two [[bin]] targets at one source file
-# directly trips cargo's "present in multiple build targets" warning, so the shim
-# gives this target its own source path. `required-features` ties the name to the
-# packet-diagnostics feature, so `cargo build --bin emulebb-rust-diagnostics
-# --features packet-diagnostics` emits `emulebb-rust-diagnostics.exe` directly, and
-# a plain `cargo build` simply skips this target (feature off).
+# Keep diagnostics builds under a distinct name. The shim imports the same
+# entry point without assigning two Cargo targets to a single source path.
 [[bin]]
 name = "emulebb-rust-diagnostics"
 path = "src/bin/emulebb-rust-diagnostics.rs"
@@ -52,6 +45,7 @@ emulebb-core = { path = "../emulebb-core" }
 emulebb-ed2k = { path = "../emulebb-ed2k" }
 emulebb-index = { path = "../emulebb-index" }
 emulebb-kad-dht = { path = "../emulebb-kad-dht" }
+emulebb-kad-proto = { path = "../emulebb-kad-proto" }
 emulebb-metadata = { path = "../emulebb-metadata" }
 emulebb-rest = { path = "../emulebb-rest" }
 emulebb-settings = { path = "../emulebb-settings" }
@@ -69,6 +63,12 @@ tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true

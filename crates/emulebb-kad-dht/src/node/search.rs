@@ -20,7 +20,7 @@ use emulebb_kad_proto::{
 };
 use emulebb_kad_routing::Contact;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -231,41 +231,139 @@ impl DhtNode {
     /// up to `SEARCHFINDBUDDY_TOTAL` answers, all inside the oracle search
     /// lifetime minus its stop grace. `FINDBUDDY_RES` replies are consumed by
     /// the caller's unsolicited-packet dispatch, not collected here.
-    pub async fn find_buddy_search(
+    ///
+    /// Reserve the target before the caller starts the Buddy retry clock. The
+    /// returned walk owns the slot, even if cancelled before its first poll.
+    pub fn try_find_buddy_search(
         &self,
         request: FindBuddyReq,
         work_class: RpcWorkClass,
         refused_buddy_ips: HashSet<Ipv4Addr>,
-    ) {
-        let target = request.buddy_id;
-        // Oracle CSearchManager::StartSearch drops a duplicate same-target
-        // search (AlreadySearchingFor); the permit also caps concurrency.
-        let Ok(_permit) = self.try_acquire_search_permit(target) else {
-            return;
-        };
-        // A cooled IP can still answer routing queries. Include enough seed
-        // contacts to leave room for replacement buddies beyond the closest K.
-        let initial = self
-            .closest_search_contacts(target, K.saturating_add(refused_buddy_ips.len()))
-            .await;
-        let config = TraversalConfig {
-            target,
-            search_kind: TraversalKind::FindBuddy {
-                request,
-                refused_buddy_ips,
-            },
-            timeout: FIND_BUDDY_LOOKUP_TIMEOUT,
-            response_grace: Duration::ZERO,
-            query_timeout: Duration::from_secs(10),
-            phase2_fanout: SEARCHFINDBUDDY_TOTAL,
-            more_results: MoreResultsMode::RecoveryOnly,
-            cancel: CancellationToken::new(),
-            result_tx: None,
+    ) -> Result<impl Future<Output = ()> + Send + use<>, KadSearchStartError> {
+        let walk = self.try_find_buddy_search_with_hints(
+            request,
             work_class,
-            ip_filter: self.ip_filter(),
-            res_contact_sink: Some(self.res_contact_sink()),
-        };
-        let _ = run_traversal(&self.inner.rpc, initial, config).await;
+            refused_buddy_ips,
+            Vec::new(),
+            |_| false,
+        )?;
+        Ok(async move {
+            let _ = walk.await;
+        })
+    }
+
+    /// Keep half of the ordinary FINDBUDDY budget available to fresh contacts.
+    pub const MAX_BUDDY_HINT_PROBES: usize = SEARCHFINDBUDDY_TOTAL / 2;
+
+    /// A previous verified link may give an existing routing seed an early
+    /// FINDBUDDY turn. The caller owns its identity and current route checks.
+    /// Only actual sends consume turns or count toward unanswered history.
+    pub fn try_find_buddy_search_with_hints<F>(
+        &self,
+        request: FindBuddyReq,
+        work_class: RpcWorkClass,
+        mut refused_buddy_ips: HashSet<Ipv4Addr>,
+        hints: Vec<(SocketAddrV4, u16)>,
+        may_dispatch: F,
+    ) -> Result<impl Future<Output = Vec<SocketAddrV4>> + Send + use<F>, KadSearchStartError>
+    where
+        F: Fn(SocketAddrV4) -> bool + Send + Sync + 'static,
+    {
+        let target = request.buddy_id;
+        let permit = self
+            .try_acquire_search_permit(target)
+            .map_err(|error| match error {
+                SearchAcquireError::Duplicate => KadSearchStartError::DuplicateTarget,
+                SearchAcquireError::Busy => KadSearchStartError::SearchCapacityBusy,
+                SearchAcquireError::Closed => KadSearchStartError::SearchSemaphoreClosed,
+            })?;
+        let node = self.clone();
+        Ok(async move {
+            let _permit = permit;
+            // A cooled IP can still answer routing queries. Include enough seed
+            // contacts to leave room for replacement buddies beyond the closest K.
+            let initial = node
+                .closest_search_contacts(target, K.saturating_add(refused_buddy_ips.len()))
+                .await;
+            let started = tokio::time::Instant::now();
+            let mut sent = Vec::new();
+            if !hints.is_empty() {
+                let deadline = started + Duration::from_secs(1);
+                let filter = node.ip_filter();
+                let packet = emulebb_kad_proto::KadPacket::FindBuddyReq(request.clone());
+                for (endpoint, tcp_port) in hints {
+                    if sent.len() >= Self::MAX_BUDDY_HINT_PROBES
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    let Some(contact) = initial.iter().find(|contact| {
+                        contact.addr == std::net::SocketAddr::V4(endpoint)
+                            && contact.tcp_port == tcp_port
+                            && contact.id != NodeId::ZERO
+                    }) else {
+                        continue;
+                    };
+                    let ip = *endpoint.ip();
+                    let allowed = || {
+                        node.is_running()
+                            && crate::traversal::contact_endpoint_allowed(
+                                ip,
+                                endpoint.port(),
+                                contact.version,
+                                filter.as_ref(),
+                            )
+                            && may_dispatch(endpoint)
+                    };
+                    if refused_buddy_ips.contains(&ip)
+                        || !crate::traversal::passes_search_tolerance(target, contact)
+                        || !allowed()
+                    {
+                        continue;
+                    }
+                    crate::traversal::register_traversal_identity(&node.inner.rpc, contact);
+                    let send = node.inner.rpc.send_with_class_when(
+                        contact.addr,
+                        &packet,
+                        work_class,
+                        &allowed,
+                    );
+                    match tokio::time::timeout_at(deadline, send).await {
+                        Ok(Ok(())) => {
+                            refused_buddy_ips.insert(ip);
+                            sent.push(endpoint);
+                        }
+                        Ok(Err(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                tracing::debug!(sent = sent.len(), "Kad Buddy early candidate requests");
+                if !sent.is_empty() {
+                    // A prompt verified connection cancels the search. Silent
+                    // candidates must never consume the normal lookup window.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+            let config = TraversalConfig {
+                target,
+                search_kind: TraversalKind::FindBuddy {
+                    request,
+                    refused_buddy_ips,
+                },
+                timeout: FIND_BUDDY_LOOKUP_TIMEOUT.saturating_sub(started.elapsed()),
+                response_grace: Duration::ZERO,
+                query_timeout: Duration::from_secs(10),
+                phase2_fanout: SEARCHFINDBUDDY_TOTAL - sent.len(),
+                more_results: MoreResultsMode::RecoveryOnly,
+                cancel: CancellationToken::new(),
+                result_tx: None,
+                work_class,
+                ip_filter: node.ip_filter(),
+                res_contact_sink: Some(node.res_contact_sink()),
+            };
+            let _ = run_traversal(&node.inner.rpc, initial, config).await;
+            sent
+        })
     }
 
     /// Locate an unknown buddy endpoint and send the source callback request to
@@ -316,7 +414,9 @@ impl DhtNode {
                 return KadCallbackSearchDispatchOutcome::NotDispatched { reason };
             }
         };
-        let initial = self.closest_traversal_seed(&target).await;
+        let initial = self
+            .closest_search_contacts(target, SEARCHFINDSOURCE_TOTAL)
+            .await;
         if cancel.is_cancelled() {
             return KadCallbackSearchDispatchOutcome::NotDispatched {
                 reason: KadCallbackSearchNotDispatchedReason::Cancelled,
@@ -360,19 +460,10 @@ impl DhtNode {
         KadCallbackSearchDispatchOutcome::NotDispatched { reason }
     }
 
-    /// Routing-table contacts closest to `target`, mapped into the traversal
-    /// seed shape shared by every search walk.
+    /// Maintenance and direct node lookups retain their K-entry seed.
     async fn closest_traversal_seed(&self, target: &NodeId) -> Vec<TraversalContact> {
         let rt = self.inner.routing_table.lock().await;
-        rt.get_closest(target, K)
-            .into_iter()
-            .map(|c| TraversalContact {
-                id: c.id,
-                addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
-                tcp_port: c.tcp_port,
-                version: c.kad_version,
-            })
-            .collect::<Vec<_>>()
+        crate::traversal::routing_seeds(&rt, target, K)
     }
 
     /// Search by keyword hash. Returns a Stream of results.
@@ -478,6 +569,37 @@ impl DhtNode {
         cancel: CancellationToken,
         work_class: RpcWorkClass,
     ) -> Result<KeywordSearchStream, KadSearchStartError> {
+        self.start_keyword_search(request, None, phase2_fanout, cancel, work_class)
+            .await
+    }
+
+    /// Interactive searches know their primary filename word. Keep it off the
+    /// wire and check it before allocating a result slot. A replay knows only
+    /// the target hash and must not invent a primary word.
+    pub async fn search_keyword_request_with_primary(
+        &self,
+        request: SearchKeyReq,
+        primary: String,
+        cancel: CancellationToken,
+    ) -> Result<KeywordSearchStream, KadSearchStartError> {
+        self.start_keyword_search(
+            request,
+            Some(primary),
+            self.inner.config.search_phase2_fanout,
+            cancel,
+            RpcWorkClass::Interactive,
+        )
+        .await
+    }
+
+    async fn start_keyword_search(
+        &self,
+        request: SearchKeyReq,
+        primary: Option<String>,
+        phase2_fanout: usize,
+        cancel: CancellationToken,
+        work_class: RpcWorkClass,
+    ) -> Result<KeywordSearchStream, KadSearchStartError> {
         let target = request.target;
         let (initial, permit) = self
             .prepare_search_start(target, phase2_fanout, &cancel)
@@ -486,6 +608,7 @@ impl DhtNode {
             self.inner.rpc.clone(),
             initial,
             request,
+            primary,
             self.inner.config.keyword_search_timeout,
             self.inner.config.keyword_result_cap,
             phase2_fanout,
@@ -773,15 +896,11 @@ impl DhtNode {
         phase2_fanout: usize,
     ) -> Vec<TraversalContact> {
         let rt = self.inner.routing_table.lock().await;
-        rt.get_closest(&target, phase2_fanout.max(K))
-            .into_iter()
-            .map(|c| TraversalContact {
-                id: c.id,
-                addr: SocketAddr::new(IpAddr::V4(c.ip), c.udp_port),
-                tcp_port: c.tcp_port,
-                version: c.kad_version,
-            })
-            .collect()
+        crate::traversal::routing_seeds(
+            &rt,
+            &target,
+            phase2_fanout.max(crate::traversal::SEARCH_SEEDS),
+        )
     }
 }
 
@@ -830,6 +949,7 @@ mod tests {
             buddy_id: target,
             file_hash: Ed2kHash::from_bytes([0x44; 16]),
             tcp_port: 4662,
+            crypt: None,
         }
     }
 

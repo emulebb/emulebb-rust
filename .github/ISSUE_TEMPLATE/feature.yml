@@ -1,0 +1,36 @@
+name: Feature or improvement
+description: Describe a task the client should support or make easier.
+type: Feature
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search existing issues](https://github.com/emulebb/emulebb-rust/issues) first. A short title is enough.
+        [Report suspected vulnerabilities privately](https://github.com/emulebb/emulebb-rust/security/advisories/new).
+        Redact API keys, addresses, personal paths and filenames. Never attach a raw diagnostic bundle.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Who needs this, on which platform, and how do they handle it today?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: Describe the smallest useful outcome. Mention any expected change to eD2K or Kad compatibility.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Validation and evidence
+      description: Give an example with sample data, the steps to try and the result to check. Include measurements if available.
+    validations:
+      required: true
+  - type: input
+    id: references
+    attributes:
+      label: Related issue or specification
+      description: Link the original report, design or reference implementation and credit its author if applicable.

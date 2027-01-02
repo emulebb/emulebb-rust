@@ -54,6 +54,16 @@ impl MetadataStore {
         }
     }
 
+    /// Remember an intentionally empty local import without deleting any
+    /// existing rows or replacing a live routing snapshot.
+    pub fn initialize_empty_discovery(&self, domain: DiscoveryDomain) -> Result<()> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        Self::mark_discovery_initialized(&transaction, domain)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Mark a domain initialized within the transaction that commits its data.
     ///
     /// An intentionally empty collection can also be initialized. Callers must

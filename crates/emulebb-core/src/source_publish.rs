@@ -15,8 +15,6 @@
 //! Re-exported `pub(crate)` from the crate root so the publish loop and the
 //! test module reach them by their bare names.
 
-use std::net::Ipv4Addr;
-
 use emulebb_ed2k::ed2k_tcp::emule_connect_options;
 use emulebb_kad_proto::{NodeId, Tag, TagValue, tag_name};
 
@@ -33,25 +31,7 @@ pub(crate) struct SourcePublishSettings {
     pub(crate) obfuscation_enabled: bool,
 }
 
-/// How remote downloaders can reach us, selecting the oracle STOREFILE publish
-/// branch. Derived once per publish cycle from the live firewall/buddy state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SourcePublishReachability {
-    /// Not TCP-firewalled: direct-connect source (`SOURCETYPE` 1, or 4 for
-    /// large files).
-    Open,
-    /// TCP-firewalled but Kad UDP verified-open: direct-UDP-callback source
-    /// (`SOURCETYPE` 6, connect options carry the direct-callback bit).
-    DirectUdpCallback,
-    /// TCP-firewalled with an outgoing buddy: buddy-relayed source
-    /// (`SOURCETYPE` 3, or 5 for large files). The relay endpoint is the
-    /// buddy's Kad UDP address (`FINDBUDDY_RES` source), published as
-    /// `SERVERIP`/`SERVERPORT`.
-    BuddyRelay {
-        buddy_ip: Ipv4Addr,
-        buddy_kad_port: u16,
-    },
-}
+pub(crate) use emulebb_metadata::MetadataKadSourceReachability as SourcePublishReachability;
 
 pub(crate) fn emule_high_id_source_type(file_size: u64) -> u32 {
     if file_size > ED2K_LEGACY_FILE_SIZE_MAX {

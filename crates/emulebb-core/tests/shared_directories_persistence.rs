@@ -1,8 +1,8 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use std::{fs, path::Path, time::SystemTime};
+use test_dir::unique_test_dir;
 
 use emulebb_core::{EmulebbCore, LocalShare};
 use emulebb_ed2k::long_path::normal_path_display;
@@ -45,6 +45,71 @@ async fn shared_directory_roots_survive_core_restart() {
     assert_eq!(directories.roots.len(), 1);
     assert_eq!(directories.roots[0].path, expected_path);
     assert!(directories.roots[0].watch_enabled);
+}
+
+#[tokio::test]
+async fn deleting_an_offline_root_keeps_its_tree_unshared_after_restart_and_reattachment() {
+    let dir = unique_test_dir("removed-offline-root");
+    let transfer_root = dir.join("transfers");
+    let metadata = dir.join("metadata.sqlite");
+    let removable = dir.join("removable");
+    let detached = dir.join("detached");
+    let keep = dir.join("keep");
+    fs::create_dir_all(removable.join("nested")).unwrap();
+    fs::create_dir(&keep).unwrap();
+    fs::write(removable.join("top.bin"), b"top-level file").unwrap();
+    fs::write(removable.join("nested/private.bin"), b"removable file").unwrap();
+    fs::write(keep.join("public.bin"), b"available file").unwrap();
+
+    let open =
+        || EmulebbCore::new("test", FileIndex::open(&metadata).unwrap(), &transfer_root).unwrap();
+    let (removed_id, private_hash, public_hash) = {
+        let core = open();
+        let id = core
+            .create_library_root(&removable.display().to_string(), true)
+            .await
+            .unwrap()
+            .unwrap()
+            .value()
+            .id;
+        core.create_library_root(&keep.display().to_string(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let shared = core.reload_shared_directories().await.unwrap();
+        require_share_by_name(&shared, "top.bin");
+        let private = require_share_by_name(&shared, "private.bin").hash;
+        let public = require_share_by_name(&shared, "public.bin").hash;
+
+        fs::rename(&removable, &detached).unwrap();
+        let available = core.reload_shared_directories().await.unwrap();
+        assert_eq!(shared_file_names(available), ["public.bin"]);
+        assert!(matches!(
+            core.delete_library_root(id).await.unwrap(),
+            emulebb_metadata::MetadataLibraryRootDelete::Deleted(_)
+        ));
+        (id, private, public)
+    };
+
+    let reloaded = open();
+    assert!(
+        reloaded
+            .library_root(removed_id)
+            .await
+            .unwrap()
+            .value()
+            .is_none()
+    );
+    assert!(reloaded.share(&private_hash).await.is_none());
+    fs::rename(&detached, &removable).unwrap();
+    let shares = reloaded.reload_shared_directories().await.unwrap();
+    assert_eq!(shared_file_names(shares), ["public.bin"]);
+    assert!(reloaded.share(&private_hash).await.is_none());
+    assert!(reloaded.share(&public_hash).await.is_some());
+    let roots = reloaded.shared_directories().await.roots;
+    assert_eq!(roots.len(), 1);
+    let expected = keep.canonicalize().unwrap().display().to_string();
+    assert_eq!(roots[0].path, normal_path_display(&expected));
 }
 
 #[tokio::test]
@@ -559,26 +624,4 @@ fn assert_no_piece_store_copy(transfer_root: &Path, share: &LocalShare) {
         "shared complete file must NOT be copied into the piece store ({})",
         piece_store.display(),
     );
-}
-
-fn unique_test_dir(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let root = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-                .map(PathBuf::from)
-                .map(|path| path.join("tmp"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let path = root.join(format!(
-        "emulebb-core-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("create test dir");
-    path
 }

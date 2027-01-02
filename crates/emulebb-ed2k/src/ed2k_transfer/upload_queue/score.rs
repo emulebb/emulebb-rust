@@ -50,7 +50,7 @@ pub(super) const DEFAULT_LOW_RATIO_THRESHOLD_PERMILLE: i128 = 500;
 pub(super) struct UploadScoreModifiers {
     /// Peer is a LowID client (`HasLowID()`): apply the LowID divisor.
     pub(super) low_id: bool,
-    /// Peer's secure-ident signature failed verification (`IS_IDBADGUY`): zero.
+    /// A conflict with the pinned identity zeroes the score (`IS_IDBADGUY`).
     pub(super) ident_bad_guy: bool,
     /// Peer is a known GPL-breaker mod (`m_bGPLEvildoer`): zero.
     pub(super) gpl_evildoer: bool,

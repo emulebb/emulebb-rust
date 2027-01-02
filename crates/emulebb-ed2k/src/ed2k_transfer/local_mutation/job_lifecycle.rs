@@ -8,17 +8,17 @@ use std::sync::atomic::Ordering;
 
 // One exact content projection plus its selected native path/conversions.
 const LIFECYCLE_WORKSPACE: usize = PUBLICATION_WORKSPACE + 512 * 1024;
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum LifecycleChange {
-    Complete(JobToken),
+    Complete(JobToken, Option<Arc<transfer::DisplacedDelivery>>),
     Stop(JobToken),
     Remove(JobId, bool),
 }
 impl LifecycleChange {
-    fn id(self) -> JobId {
+    fn id(&self) -> JobId {
         match self {
-            Self::Complete(token) | Self::Stop(token) => token.job_id,
-            Self::Remove(id, _) => id,
+            Self::Complete(token, _) | Self::Stop(token) => token.job_id,
+            Self::Remove(id, _) => *id,
         }
     }
 }
@@ -81,10 +81,16 @@ impl LocalMutationRegistry {
                 };
                 let mut observe_commit = true;
                 let changed = match change {
-                    LifecycleChange::Complete(token) => {
-                        let outcome = metadata
-                            .request_transfer_retirement(token)
-                            .inspect_err(invalidate_uncertain_commit)?;
+                    LifecycleChange::Complete(token, ref displaced) => {
+                        let outcome = match displaced {
+                            Some(proof) => metadata.request_displaced_delivery_retirement(
+                                token,
+                                &proof.registered_path,
+                                &proof.recorded,
+                            ),
+                            None => metadata.request_transfer_retirement(token),
+                        }
+                        .inspect_err(invalidate_uncertain_commit)?;
                         observe_commit = outcome == TransferRetirementRequestOutcome::Finalized;
                         outcome.accepted()
                     }
@@ -272,9 +278,24 @@ impl transfer::Ed2kTransferRuntime {
         token: JobToken,
         finalized: Option<transfer::DownloadJobChangeObserver>,
     ) -> Result<bool> {
-        self.publish_lifecycle(LifecycleChange::Complete(token), finalized)
+        self.publish_lifecycle(LifecycleChange::Complete(token, None), finalized)
             .await
     }
+
+    /// Complete a durable delivery whose former output is no longer eligible
+    /// for promotion. Only the recorded-output reconciler creates this proof.
+    pub async fn complete_displaced_download(
+        &self,
+        proof: transfer::DisplacedDelivery,
+        finalized: Option<transfer::DownloadJobChangeObserver>,
+    ) -> Result<bool> {
+        self.publish_lifecycle(
+            LifecycleChange::Complete(proof.token, Some(Arc::new(proof))),
+            finalized,
+        )
+        .await
+    }
+
     /// Both removal choices retire internal pieces; only true authorizes the
     /// separately fingerprint-checked delivered-output deletion workflow.
     /// A supplied observer runs only when the job first becomes removed.
@@ -297,7 +318,7 @@ impl transfer::Ed2kTransferRuntime {
             let capacity_revision = self.local_mutations.capacity_revision();
             match self
                 .local_mutations
-                .submit_lifecycle(self, change, observer.as_ref())
+                .submit_lifecycle(self, change.clone(), observer.as_ref())
             {
                 Err(error)
                     if matches!(

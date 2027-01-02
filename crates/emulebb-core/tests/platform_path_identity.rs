@@ -1,10 +1,10 @@
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
-use std::{
-    fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
+use std::fs;
+use test_dir::unique_test_dir;
 
 #[cfg(windows)]
 use std::path::Path;
@@ -16,6 +16,21 @@ use emulebb_core::LocalShareCreate;
 use emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime;
 use emulebb_index::FileIndex;
 
+#[tokio::test]
+async fn in_memory_clients_share_only_their_own_incoming_files() {
+    let client = || EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
+    let publisher = client();
+    let other = client();
+    assert_ne!(publisher.incoming_dir(), other.incoming_dir());
+
+    fs::create_dir_all(publisher.incoming_dir()).unwrap();
+    fs::write(publisher.incoming_dir().join("private.bin"), b"completed").unwrap();
+    let published = publisher.reload_shared_directories().await.unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].name, "private.bin");
+    assert!(other.reload_shared_directories().await.unwrap().is_empty());
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn case_distinct_library_roots_keep_independent_memberships() {
@@ -23,7 +38,6 @@ async fn case_distinct_library_roots_keep_independent_memberships() {
     #[cfg(windows)]
     if !enable_windows_case_sensitive_directory(&runtime_dir) {
         eprintln!("skipping Windows case-sensitive root test: volume capability unavailable");
-        fs::remove_dir_all(&runtime_dir).unwrap();
         return;
     }
     let upper = runtime_dir.join("Library");
@@ -67,7 +81,6 @@ async fn case_distinct_library_roots_keep_independent_memberships() {
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0].name, "lower.bin");
     core.stop_shared_directory_monitor().await.unwrap();
-    fs::remove_dir_all(&runtime_dir).unwrap();
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -79,7 +92,6 @@ async fn native_case_alias_is_admitted_only_once() {
     fs::create_dir(&root).unwrap();
     if !alias.is_dir() {
         eprintln!("skipping native root alias test: fixture filesystem is case-sensitive");
-        fs::remove_dir_all(&runtime_dir).unwrap();
         return;
     }
     let core = EmulebbCore::new_in_memory("test", FileIndex::in_memory().unwrap()).unwrap();
@@ -96,7 +108,6 @@ async fn native_case_alias_is_admitted_only_once() {
             .is_none()
     );
     core.stop_shared_directory_monitor().await.unwrap();
-    fs::remove_dir_all(&runtime_dir).unwrap();
 }
 
 #[cfg(windows)]
@@ -109,7 +120,6 @@ async fn case_sensitive_windows_directory_preserves_case_variant_files() {
     fs::create_dir_all(&shared_root).unwrap();
     if !enable_windows_case_sensitive_directory(&shared_root) {
         eprintln!("skipping Windows case-sensitive path test: volume capability unavailable");
-        let _ = fs::remove_dir_all(&runtime_dir);
         return;
     }
 
@@ -126,7 +136,6 @@ async fn case_sensitive_windows_directory_preserves_case_variant_files() {
             eprintln!(
                 "skipping Windows case-sensitive path test: directory remained case-insensitive"
             );
-            let _ = fs::remove_dir_all(&runtime_dir);
             return;
         }
         Err(error) => panic!("create case-variant file: {error}"),
@@ -165,8 +174,6 @@ async fn case_sensitive_windows_directory_preserves_case_variant_files() {
         vec!["Case.bin", "case.bin"],
     );
     assert_ne!(shares[0].hash, shares[1].hash);
-
-    let _ = fs::remove_dir_all(&runtime_dir);
 }
 
 #[cfg(windows)]
@@ -229,7 +236,6 @@ async fn case_insensitive_macos_alias_keeps_one_native_file_identity() {
     {
         Ok(_) => {
             eprintln!("skipping macOS case-insensitive alias test: volume is case-sensitive");
-            let _ = fs::remove_dir_all(&runtime_dir);
             return;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -288,28 +294,4 @@ async fn case_insensitive_macos_alias_keeps_one_native_file_identity() {
     let shares = reloaded.shares().await;
     assert_eq!(shares.len(), 1);
     assert_eq!(shares[0].hash, first_hash);
-
-    let _ = fs::remove_dir_all(&runtime_dir);
-}
-
-fn unique_test_dir(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let root = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-                .map(PathBuf::from)
-                .map(|path| path.join("tmp"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let path = root.join(format!(
-        "emulebb-core-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).expect("create test dir");
-    path
 }

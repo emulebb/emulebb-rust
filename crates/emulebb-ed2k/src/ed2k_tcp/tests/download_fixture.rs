@@ -1,5 +1,39 @@
 use super::*;
 
+pub(super) fn test_download_source(
+    file_hash: emulebb_kad_proto::Ed2kHash,
+    peer_port: u16,
+) -> Ed2kFoundSource {
+    Ed2kFoundSource {
+        file_hash,
+        ip: test_bind_ip(),
+        tcp_port: peer_port,
+        client_id: u32::from_le_bytes(test_bind_ip().octets()),
+        low_id: false,
+        obfuscated: false,
+        obfuscation_options: None,
+        user_hash: None,
+        source_server: None,
+        buddy_id: None,
+        buddy_endpoint: None,
+        source_udp_port: None,
+    }
+}
+
+pub(super) fn test_download_identity() -> Ed2kHelloIdentity {
+    Ed2kHelloIdentity {
+        advertisement: Default::default(),
+        user_hash: [0x11; 16],
+        client_id: 0,
+        tcp_port: 41001,
+        udp_port: 41000,
+        server_ip: 0,
+        server_port: 0,
+        connect_options: emule_connect_options(false),
+        direct_udp_callback: false,
+    }
+}
+
 pub(super) fn test_peer_secure_ident() -> Arc<Ed2kSecureIdent> {
     Arc::new(
         Ed2kSecureIdent::from_private_key(generate_stock_ed2k_ident_keypair().unwrap()).unwrap(),
@@ -171,7 +205,14 @@ pub(super) async fn accept_upload_and_read_parts_request(
     } else {
         OP_REQUESTPARTS
     };
-    assert_eq!(request_parts[0], OP_EDONKEYPROT);
+    assert_eq!(
+        request_parts[0],
+        if use_i64 {
+            OP_EMULEPROT
+        } else {
+            OP_EDONKEYPROT
+        }
+    );
     assert_eq!(request_parts[5], expected_opcode);
     decode_request_parts_payload(&request_parts[6..], use_i64).unwrap()
 }

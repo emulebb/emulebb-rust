@@ -20,6 +20,7 @@ use crate::{
 
 use super::{Ed2kHelloIdentity, Ed2kSecureIdent};
 
+mod accept;
 mod callback;
 pub(in crate::ed2k_tcp) mod session;
 
@@ -100,9 +101,9 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         tcp_error_flooder_interval,
         tcp_error_flooder_threshold,
     ));
-    let bind_ip = match listener.local_addr() {
+    let (bind_ip, bound_port) = match listener.local_addr() {
         Ok(addr) => match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V4(v4) => (v4, addr.port()),
             _ => {
                 warn!("eD2K listener disabled: non-IPv4 listener addresses are not supported");
                 return;
@@ -117,6 +118,14 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     // were opened by this listener, including its outbound helpers.
     let cancel = cancel.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
+    let probes = server_search.probes.listener(
+        crate::networking::EgressBinding::new(bind_ip, egress_route.clone()),
+        bound_port,
+        reachability.clone(),
+    );
+    transfer_runtime
+        .attach_upload_listener(cancel.clone())
+        .await;
     let mut children = JoinSet::new();
     children.spawn(callback::run_callback_session_supervisor(
         callback_session_inbox,
@@ -144,6 +153,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     children.spawn(
         super::upload_promote::UploadPromoteDriver {
             dht: dht.clone(),
+            ip_filter: ip_filter.clone(),
             server_state: Arc::clone(&server_state),
             server_search,
             kad_firewall: Arc::clone(&kad_firewall),
@@ -161,6 +171,10 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         }
         .run(),
     );
+    let mut retry = accept::Retry::default();
+    let mut descriptor_ceiling = accept::inbound_ceiling();
+    let mut local_descriptor_refusals = 0_u64;
+    let mut local_connection_refusals = 0_u64;
     loop {
         let accepted = tokio::select! {
             biased;
@@ -171,10 +185,16 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 }
                 continue;
             }
-            accepted = listener.accept() => accepted,
+            accepted = probes.accept(
+                &transfer_runtime,
+                descriptor_ceiling,
+                retry.accept(|| listener.accept()),
+            ) => accepted,
         };
         match accepted {
             Ok((stream, peer_addr)) => {
+                // Stamp the socket before queuing a handler or awaiting HELLO.
+                let accepted_at = tokio::time::Instant::now();
                 if let std::net::IpAddr::V4(ip) = peer_addr.ip() {
                     if ip_filter.is_filtered(ip) {
                         debug!(
@@ -198,8 +218,26 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 // inbound count is at/over the concurrent-connection cap. The
                 // returned guard decrements the counter on every handler exit
                 // path; close (drop) the just-accepted socket when over the cap.
+                if let Some(limit) = descriptor_ceiling
+                    && transfer_runtime.inbound_connection_count() >= limit
+                {
+                    // Recheck at the boundary if an operator changed the soft limit.
+                    descriptor_ceiling = accept::inbound_ceiling();
+                    if descriptor_ceiling
+                        .is_some_and(|limit| transfer_runtime.inbound_connection_count() >= limit)
+                    {
+                        local_descriptor_refusals = local_descriptor_refusals.saturating_add(1);
+                        debug!(
+                            local_descriptor_refusals,
+                            "refusing inbound eD2k connection from {peer_addr}: at descriptor ceiling"
+                        );
+                        continue;
+                    }
+                }
                 let Some(inbound_guard) = transfer_runtime.try_admit_inbound_connection() else {
+                    local_connection_refusals = local_connection_refusals.saturating_add(1);
                     debug!(
+                        local_connection_refusals,
                         "refusing inbound eD2k connection from {peer_addr}: at concurrent-connection cap"
                     );
                     drop(stream);
@@ -243,7 +281,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                     // inbound slot is released on every exit path (Drop).
                     let _inbound_guard = inbound_guard;
                     if let Err(error) = session::handle_connection(
-                        session::Ed2kSessionSource::Inbound(stream),
+                        session::Ed2kSessionSource::Inbound(stream, accepted_at),
                         peer_addr,
                         session::Ed2kConnectionContext {
                             dht: &dht,
@@ -283,6 +321,7 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     }
     cancel.cancel();
     drop(listener);
+    transfer_runtime.detach_cancelled_upload_listener().await;
     while let Some(result) = children.join_next().await {
         if let Err(error) = result {
             debug!("eD2k listener child failed during retirement: {error}");

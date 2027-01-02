@@ -1,5 +1,5 @@
 //! Live connection evidence owned by an admitted download session.
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use emulebb_metadata::JobToken;
 use parking_lot::Mutex;
@@ -20,12 +20,7 @@ pub enum DownloadConnectionRoute {
     DirectUdpCallback,
 }
 
-/// A direct endpoint or a server-local LowID, scoped separately by job token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DownloadRouteSource {
-    Endpoint(SocketAddr),
-    ServerLowId { server: SocketAddr, client_id: u32 },
-}
+pub use emulebb_metadata::DownloadRouteSource;
 
 type RouteKey = (JobToken, DownloadRouteSource);
 type ActiveRoutes = HashMap<RouteKey, Vec<(Arc<()>, DownloadConnectionRoute)>>;

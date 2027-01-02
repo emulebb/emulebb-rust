@@ -4,7 +4,8 @@ use anyhow::Result;
 use flate2::Decompress;
 
 use crate::ed2k_transfer::{
-    Ed2kTransferRuntime, PeerCreditIdentity, PieceWriteOutcome, ResidentManifest,
+    DownloadActivityPeer, Ed2kTransferRuntime, PeerCreditIdentity, PieceWriteOutcome,
+    ResidentManifest,
 };
 
 use super::super::{Ed2kFileIdentifier, Ed2kTransportMode, dump_ed2k_tcp_download_meta};
@@ -39,6 +40,7 @@ pub(in crate::ed2k_tcp) struct ReadyDownloadBlocks<'a> {
     pub(in crate::ed2k_tcp) active_piece_request: &'a mut Option<ActiveDownloadPiece>,
     pub(in crate::ed2k_tcp) manifest: &'a mut ResidentManifest,
     pub(in crate::ed2k_tcp) peer_addr: SocketAddr,
+    pub(in crate::ed2k_tcp) source: DownloadActivityPeer,
     pub(in crate::ed2k_tcp) transport_mode: Ed2kTransportMode,
     pub(in crate::ed2k_tcp) completed_block_count: &'a mut usize,
     pub(in crate::ed2k_tcp) session_payload_down: &'a mut u64,
@@ -60,6 +62,7 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         active_piece_request,
         manifest,
         peer_addr,
+        source,
         transport_mode,
         completed_block_count,
         session_payload_down,
@@ -119,6 +122,17 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         if outcome.verification_failed_part().is_some() {
             *active_piece_request = None;
         }
+        if outcome.is_completed() {
+            transfer_runtime
+                .note_verified_direct_part(
+                    manifest.token,
+                    source,
+                    credit_identity,
+                    peer_user_hash,
+                    peer_connect_options,
+                )
+                .await;
+        }
         note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
         dump_ed2k_tcp_download_meta(
             peer_addr,
@@ -140,7 +154,7 @@ pub(in crate::ed2k_tcp) async fn flush_ready_download_blocks(
         transfer_runtime.note_download_payload_bytes(manifest.token, downloaded_bytes);
         transfer_runtime.note_download_source_bytes(
             manifest.token,
-            peer_addr,
+            source,
             peer_user_hash,
             peer_connect_options,
             downloaded_bytes,
@@ -240,6 +254,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
     active_piece_request: &mut Option<ActiveDownloadPiece>,
     manifest: &mut ResidentManifest,
     peer_addr: SocketAddr,
+    source: DownloadActivityPeer,
     transport_mode: Ed2kTransportMode,
     peer_user_hash: Option<[u8; 16]>,
     peer_connect_options: Option<u8>,
@@ -313,6 +328,17 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
         if outcome.verification_failed_part().is_some() {
             *active_piece_request = None;
         }
+        if outcome.is_completed() {
+            transfer_runtime
+                .note_verified_direct_part(
+                    manifest.token,
+                    source,
+                    credit_identity,
+                    peer_user_hash,
+                    peer_connect_options,
+                )
+                .await;
+        }
         note_ich_outcome(outcome, peer_addr, transport_mode, file_hash_hex);
         if let Some(identity) = credit_identity {
             transfer_runtime.add_peer_credit_delta(identity, 0, credit_bytes)?;
@@ -320,7 +346,7 @@ pub(in crate::ed2k_tcp) async fn flush_buffered_download_prefixes(
         transfer_runtime.note_download_payload_bytes(manifest.token, end.saturating_sub(start));
         transfer_runtime.note_download_source_bytes(
             manifest.token,
-            peer_addr,
+            source,
             peer_user_hash,
             peer_connect_options,
             end.saturating_sub(start),

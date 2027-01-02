@@ -1,4 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 use crate::{
     bound_dns::{BoundDnsHandle, resolve_ipv4_endpoint, resolve_ipv4_endpoints},
@@ -19,6 +22,8 @@ pub(super) struct ConfiguredServerEntry {
     pub(super) udp_flags: u32,
     pub(super) udp_key: u32,
     pub(super) udp_key_ip: u32,
+    /// Loop-local evidence, never written to the server profile.
+    pub(super) tried_tcp_obfuscation: bool,
     pub(super) obfuscation_port_tcp: u16,
     pub(super) obfuscation_port_udp: u16,
     pub(super) soft_files: u32,
@@ -42,27 +47,13 @@ pub(super) fn server_offer_file_packet_limit(hard_files: u32) -> usize {
     }
 }
 
-/// Connection-scoped distinct-file budget from a server's advertised limits.
-///
-/// Stock falls back to one 200-record offer when `ST_SOFTFILES` is unknown.
-/// A known soft limit is cumulative rather than a per-packet cap. The hard
-/// limit is deliberately absent here because it constrains each packet, not
-/// the number of distinct files offered over the connection.
-pub(super) fn server_offer_file_candidate_limit(soft_files: u32) -> usize {
-    if soft_files == 0 {
-        server_offer_file_packet_limit(0)
-    } else {
-        usize::try_from(soft_files).unwrap_or(usize::MAX)
-    }
+/// Only positive soft limits impose a cumulative distinct-file ceiling.
+/// Missing and zero values still use the per-packet limit on every tick.
+pub(super) fn server_offer_file_candidate_limit(soft_files: u32) -> Option<usize> {
+    (soft_files > 0).then(|| usize::try_from(soft_files).unwrap_or(usize::MAX))
 }
 
 impl ConfiguredServerEntry {
-    /// eMule connection-scoped distinct-file publication budget for this
-    /// server, including the unknown-soft fallback.
-    pub(super) fn offer_file_candidate_limit(&self) -> usize {
-        server_offer_file_candidate_limit(self.soft_files)
-    }
-
     pub(super) fn from_endpoint_text(endpoint_text: &str) -> Result<Self> {
         let (host, port) = parse_server_endpoint(endpoint_text)
             .with_context(|| format!("invalid ED2K server endpoint {endpoint_text}"))?;
@@ -75,6 +66,7 @@ impl ConfiguredServerEntry {
             udp_flags: 0,
             udp_key: 0,
             udp_key_ip: 0,
+            tried_tcp_obfuscation: false,
             obfuscation_port_tcp: 0,
             obfuscation_port_udp: 0,
             soft_files: 0,
@@ -99,6 +91,7 @@ impl ConfiguredServerEntry {
             udp_flags: entry.udp_flags,
             udp_key: entry.udp_key,
             udp_key_ip: entry.udp_key_ip,
+            tried_tcp_obfuscation: false,
             obfuscation_port_tcp: entry.obfuscation_port_tcp,
             obfuscation_port_udp: entry.obfuscation_port_udp,
             soft_files: entry.soft_files,
@@ -116,16 +109,14 @@ impl ConfiguredServerEntry {
         format!("{}:{}", self.host, self.port)
     }
 
-    pub(super) fn supports_obfuscation_tcp(&self) -> bool {
-        self.obfuscation_port_tcp != 0
+    pub(super) fn endpoint_key(&self) -> String {
+        let mut key = self.base_endpoint_text();
+        key.make_ascii_lowercase();
+        key
     }
 
-    pub(super) fn has_obfuscation_metadata(&self) -> bool {
+    pub(super) fn supports_obfuscation_tcp(&self) -> bool {
         self.obfuscation_port_tcp != 0
-            || self.obfuscation_port_udp != 0
-            || self.udp_key != 0
-            || self.udp_key_ip != 0
-            || self.udp_flags != 0
     }
 
     pub(super) fn supports_obfuscation_udp(&self) -> bool {
@@ -182,24 +173,33 @@ pub(super) fn configured_server_entries(
         .collect::<Result<Vec<_>>>()?;
     let mut ordered = Vec::with_capacity(config.server_endpoints.len() + metadata_entries.len());
 
-    for endpoint_text in &config.server_endpoints {
-        if let Some(entry) = metadata_entries.iter().find(|entry| {
-            entry
-                .base_endpoint_text()
-                .eq_ignore_ascii_case(endpoint_text)
-        }) {
-            ordered.push(entry.clone());
-        } else {
-            ordered.push(ConfiguredServerEntry::from_endpoint_text(endpoint_text)?);
+    if metadata_entries.is_empty() {
+        for text in &config.server_endpoints {
+            ordered.push(ConfiguredServerEntry::from_endpoint_text(text)?);
         }
-    }
-    for entry in metadata_entries {
-        if !ordered.iter().any(|existing| {
-            existing
-                .base_endpoint_text()
-                .eq_ignore_ascii_case(&entry.base_endpoint_text())
-        }) {
-            ordered.push(entry);
+    } else {
+        if !config.server_endpoints.is_empty() {
+            // Match the first persisted row for each configured endpoint.
+            let mut by_endpoint = HashMap::with_capacity(metadata_entries.len());
+            for entry in &metadata_entries {
+                by_endpoint.entry(entry.endpoint_key()).or_insert(entry);
+            }
+            for text in &config.server_endpoints {
+                ordered.push(match by_endpoint.get(&text.to_ascii_lowercase()) {
+                    Some(&entry) => entry.clone(),
+                    None => ConfiguredServerEntry::from_endpoint_text(text)?,
+                });
+            }
+        }
+
+        // Keep explicit repetitions. Only appended directory entries are
+        // deduplicated, using the parsed host and canonical port.
+        let mut present = HashSet::with_capacity(ordered.len() + metadata_entries.len());
+        present.extend(ordered.iter().map(ConfiguredServerEntry::endpoint_key));
+        for entry in metadata_entries {
+            if present.insert(entry.endpoint_key()) {
+                ordered.push(entry);
+            }
         }
     }
 
@@ -335,6 +335,36 @@ mod tests {
             name: Some(name.to_string()),
             ..Ed2kServerEntry::default()
         }
+    }
+
+    #[test]
+    fn configured_directory_preserves_explicit_order_and_first_case_insensitive_record() {
+        let mut config = Ed2kRuntimeConfig {
+            server_endpoints: vec![
+                "A.example:4661".into(),
+                "a.EXAMPLE:4661".into(),
+                "b.example:4661".into(),
+            ],
+            server_entries: vec![
+                metadata_entry("a.example", 4661, "first"),
+                metadata_entry("A.example", 4661, "later"),
+                metadata_entry("a.example", 4662, "other port"),
+                metadata_entry("C.example", 4661, "extra"),
+                metadata_entry("c.example", 4661, "duplicate"),
+            ],
+            use_server_priorities: false,
+            ..Ed2kRuntimeConfig::default()
+        };
+        let entries = configured_server_entries(&config).unwrap();
+        let names = entries
+            .iter()
+            .map(ConfiguredServerEntry::display_name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["first", "first", "-", "other port", "extra"]);
+        config
+            .server_entries
+            .push(metadata_entry("", 4661, "invalid"));
+        assert!(configured_server_entries(&config).is_err());
     }
 
     #[test]

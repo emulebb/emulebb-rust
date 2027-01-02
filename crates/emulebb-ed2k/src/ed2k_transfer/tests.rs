@@ -73,6 +73,7 @@ mod ich_salvage;
 mod inbound_admission;
 mod local_admission;
 mod local_ingest;
+mod partial_reader;
 mod progressive_catalog;
 mod reask_reciprocity;
 mod salvage;
@@ -139,8 +140,8 @@ async fn source_diagnostic_stats_borrow_software_and_keep_execution_identity() {
     let software = String::from("Sample Client");
     let original = software.as_ptr();
     runtime.note_download_source_software(job.token, peer, software);
-    let endpoint = peer.to_string();
-    runtime.with_live_download_source_stats(job.token, &endpoint, |source| {
+    let owner = peer.into();
+    runtime.with_live_download_source_stats(job.token, owner, |source| {
         let source = source.unwrap();
         assert_eq!(source.available_parts, 1);
         assert_eq!(source.client_software, Some("Sample Client"));
@@ -148,11 +149,12 @@ async fn source_diagnostic_stats_borrow_software_and_keep_execution_identity() {
     });
     let mut other = job.token;
     other.generation += 1;
-    assert!(runtime.with_live_download_source_stats(other, &endpoint, |source| source.is_none()));
-    assert!(
-        runtime.with_live_download_source_stats(job.token, "192.0.2.38:4662", |source| source
-            .is_none())
-    );
+    assert!(runtime.with_live_download_source_stats(other, owner, |source| source.is_none()));
+    assert!(runtime.with_live_download_source_stats(
+        job.token,
+        "192.0.2.38:4662".parse::<SocketAddr>().unwrap().into(),
+        |source| source.is_none()
+    ));
     runtime.drain_local_mutations().await.unwrap();
 }
 
@@ -217,6 +219,63 @@ async fn download_connection_route_tracks_exact_job_and_latest_active_socket() {
         DownloadConnectionRoute::Idle
     );
     runtime.drain_local_mutations().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_file_contention_requires_saturation_and_a_live_complete_backup() {
+    let runtime =
+        Ed2kTransferRuntime::load_or_create(&unique_test_dir("late-file-backup")).unwrap();
+    let size = ED2K_PART_SIZE + 1024;
+    let job = admit_download_job(&runtime, Ed2kHash([0x41; 16]), "covered.bin".into(), size);
+    runtime.ensure_job(&job).await.unwrap();
+    let token = job.token;
+    let shared = SocketAddr::from((Ipv4Addr::LOCALHOST, 4662));
+    let backup = SocketAddr::from((Ipv4Addr::LOCALHOST, 4663));
+    let identity = [0x71; 16];
+    let other = [0x72; 16];
+    runtime.apply_download_coordinator_config(super::Ed2kDownloadCoordinatorConfig {
+        max_connections: 2,
+        ..Default::default()
+    });
+    let admit = || {
+        let super::Ed2kSourceConnectionAdmission::Admitted { permit, .. } =
+            runtime.try_admit_source_connection()
+        else {
+            panic!("two connections required")
+        };
+        runtime.mark_connection_established();
+        permit
+    };
+    let _first = admit();
+    let second = admit();
+    let covered = || runtime.has_saturated_download_backup(token, size, shared, identity);
+    assert!(!covered(), "sole useful peer");
+    let route = runtime.register_download_connection_route(
+        token,
+        backup.into(),
+        DownloadConnectionRoute::DirectTcp,
+    );
+    let status = |parts| {
+        runtime.note_download_source_part_bitmap(token, backup, Some(other), None, parts);
+    };
+    status(vec![true, true]);
+    assert!(!covered(), "new peer has not delivered");
+    runtime.note_download_source_bytes(token, backup, Some(other), None, 65_536);
+    assert!(covered());
+    assert!(!runtime.has_saturated_download_backup(token, size, shared, other));
+    status(vec![true, false]);
+    assert!(!covered(), "complementary sources have unique work");
+    status(vec![true, true]);
+    assert!(covered());
+    drop(route);
+    assert!(!covered(), "a disconnected source has no live coverage");
+    let _route = runtime.register_download_connection_route(
+        token,
+        backup.into(),
+        DownloadConnectionRoute::DirectTcp,
+    );
+    drop(second);
+    assert!(!covered(), "normal selection has capacity");
 }
 
 #[tokio::test]
@@ -318,17 +377,17 @@ async fn source_protocol_state_outlives_activity_and_is_eventually_evicted() {
             "protocol state must survive activity expiry"
         );
         assert!(
-            peers.contains_key(&fresh_peer.to_string()),
+            peers.contains_key(&fresh_peer.into()),
             "fresh peer retained"
         );
         assert!(
-            peers.contains_key(&stale_peer.to_string()),
+            peers.contains_key(&stale_peer.into()),
             "inactive peer protocol state retained"
         );
     }
     let live = runtime.live_download_sources_at(file_hash, later);
     assert_eq!(live.len(), 1);
-    assert_eq!(live[0].endpoint, fresh_peer);
+    assert_eq!(live[0].owner, fresh_peer.into());
 
     let newest_peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 3), 4662));
     let after_protocol_expiry = now + Duration::from_secs(40 * 60 + 1);
@@ -342,9 +401,9 @@ async fn source_protocol_state_outlives_activity_and_is_eventually_evicted() {
     );
     let sources = runtime.download_sources.lock().unwrap();
     let peers = sources.get(&file_hash).expect("file entry present");
-    assert!(!peers.contains_key(&stale_peer.to_string()));
-    assert!(peers.contains_key(&fresh_peer.to_string()));
-    assert!(peers.contains_key(&newest_peer.to_string()));
+    assert!(!peers.contains_key(&stale_peer.into()));
+    assert!(peers.contains_key(&fresh_peer.into()));
+    assert!(peers.contains_key(&newest_peer.into()));
 }
 
 #[tokio::test]
@@ -410,12 +469,12 @@ async fn a_new_useful_reask_bitmap_only_wakes_its_selected_generation_once() {
         ED2K_PART_SIZE + 1,
     );
     runtime.ensure_job(&job).await.unwrap();
-    let peer = "192.0.2.1:4662".parse().unwrap();
+    let peer: SocketAddr = "192.0.2.1:4662".parse().unwrap();
     let start = Instant::now();
     let note = |seconds, bitmap: Vec<bool>| {
         runtime.note_download_source_reask_bitmap(
             job.token,
-            peer,
+            peer.into(),
             bitmap,
             start + Duration::from_secs(seconds),
             Some(&[true, false]),
@@ -912,7 +971,13 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
     assert!(complete.completed);
 
     // A recheck of the intact file leaves it complete (both parts re-verify).
-    assert!(runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::Full
+    );
     let after_clean = runtime.manifest(job.token).await.unwrap();
     assert!(after_clean.completed);
 
@@ -930,7 +995,13 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
 
     // Recheck must now detect the corruption: not complete, part 1 demoted to
     // Missing (re-download), part 0 still Verified.
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::Damaged
+    );
     let after = runtime.manifest(job.token).await.unwrap();
     assert!(!after.completed);
     assert_eq!(after.pieces[0].state, Ed2kTransferState::Verified);
@@ -941,15 +1012,34 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
     assert_eq!(after.verified_ranges[0].start, 0);
     assert_eq!(after.verified_ranges[0].end, ED2K_PART_SIZE);
 
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::Partial
+    );
     let intact_partial = runtime.manifest(job.token).await.unwrap();
     assert_eq!(intact_partial.pieces[0].state, Ed2kTransferState::Verified);
 
     fs::remove_file(&payload_path).unwrap();
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::PartialDamaged
+    );
     let missing_partial = runtime.manifest(job.token).await.unwrap();
     assert_eq!(missing_partial.pieces[0].state, Ed2kTransferState::Missing);
     assert!(!missing_partial.pieces[0].ich_corrupted);
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::NoVerifiedParts
+    );
 
     runtime
         .store_piece_data(job.token, 0, &first_piece)
@@ -966,7 +1056,13 @@ async fn recheck_transfer_detects_corruption_and_marks_part_for_redownload() {
         file.flush().unwrap();
     }
 
-    assert!(!runtime.recheck_transfer(job.token).await.unwrap());
+    assert_eq!(
+        runtime
+            .recheck_transfer_with_evidence(job.token)
+            .await
+            .unwrap(),
+        super::PayloadRecheck::PartialDamaged
+    );
     let fully_damaged = runtime.manifest(job.token).await.unwrap();
     assert!(fully_damaged.verified_ranges.is_empty());
     assert!(
@@ -1212,6 +1308,277 @@ async fn stale_missing_payload_failure_preserves_restored_verified_parts() {
     assert_eq!(runtime.shared_catalog_count().await, 1);
 }
 
+async fn partial_payload_fixture(
+    runtime: &Ed2kTransferRuntime,
+) -> (Ed2kHash, super::Ed2kTransferJob, Vec<u8>) {
+    let bytes = vec![0x5a; ED2K_PART_SIZE as usize];
+    let (hash, job) = partial_payload_pair(runtime, &bytes, &bytes).await;
+    (hash, job, bytes)
+}
+
+async fn partial_payload_pair(
+    runtime: &Ed2kTransferRuntime,
+    first: &[u8],
+    second: &[u8],
+) -> (Ed2kHash, super::Ed2kTransferJob) {
+    let hashes: Vec<[u8; 16]> = vec![
+        Md4::digest(first).into(),
+        Md4::digest(second).into(),
+        Md4::digest(b"tail").into(),
+    ];
+    let hash = Ed2kHash::from_bytes(Md4::digest(hashes.concat()).into());
+    let job = admit_download_job(runtime, hash, "partial.bin".into(), 2 * ED2K_PART_SIZE + 4);
+    drop(runtime.ensure_job(&job).await.unwrap());
+    drop(runtime.store_md4_hashset(job.token, hashes).await.unwrap());
+    for (index, bytes) in [(0, first), (1, second)] {
+        runtime
+            .store_piece_data(job.token, index, bytes)
+            .await
+            .unwrap();
+    }
+    runtime.invalidate_payload_handle(job.token);
+    (hash, job)
+}
+
+#[tokio::test]
+async fn partial_upload_reader_tracks_retired_and_reverified_parts() {
+    let root = unique_test_dir("partial-reader-freshness");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let (hash, job, bytes) = partial_payload_fixture(&runtime).await;
+    let start = ED2K_PART_SIZE;
+    let end = start + 16;
+    let (_, mut cached) = runtime
+        .admit_upload_reader(&hash, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cached.read_range(start, end).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+
+    // An unchanged admission can reuse the verified part without another read.
+    let (_, mut cached) = runtime
+        .admit_upload_reader(&hash, Some(cached))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cached.read_range(start, end).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+    assert_eq!(cached.cache_hit_count(), 1);
+
+    // The job keeps its token and its first part, but the cached second part
+    // must no longer be visible on the next request.
+    fs::File::options()
+        .write(true)
+        .open(runtime.payload_path(job.token.job_id).unwrap())
+        .unwrap()
+        .set_len(ED2K_PART_SIZE)
+        .unwrap();
+    let (entry, mut clipped) = runtime
+        .admit_upload_reader(&hash, Some(cached))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.encode_part_status_body(), [3, 0, 1]);
+    assert_eq!(clipped.read_range(start, end).await.unwrap(), None);
+    assert_eq!(
+        clipped.read_range(0, 16).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+
+    runtime
+        .store_piece_data(job.token, 1, &bytes)
+        .await
+        .unwrap();
+    let (entry, mut repaired) = runtime
+        .admit_upload_reader(&hash, Some(clipped))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.encode_part_status_body(), [3, 0, 3]);
+    assert_eq!(
+        repaired.read_range(start, end).await.unwrap().unwrap(),
+        bytes[..16]
+    );
+}
+
+#[tokio::test]
+async fn partial_payload_loss_clips_status_before_any_read_and_preserves_owned_progress() {
+    let root = unique_test_dir("partial-payload-status");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let (hash, job, bytes) = partial_payload_fixture(&runtime).await;
+    let path = runtime.payload_path(job.token.job_id).unwrap();
+    let saved = path.with_extension("saved");
+    let expected = runtime.metadata.download_job(job.token.job_id).unwrap();
+    let checkpoint = runtime
+        .metadata
+        .download_job_manifest(job.token.job_id)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .local_entry(&hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .encode_part_status_body(),
+        [3, 0, 3]
+    );
+    // A non-regular occupant or inaccessible allocation is not proof of
+    // lost bytes. Keep all authority until we can inspect owned storage.
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        runtime
+            .local_entry(&hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .encode_part_status_body(),
+        [3, 0, 0]
+    );
+    assert!(
+        !runtime
+            .partial_source_storage_available(&job.file_hash)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        runtime.metadata.download_job(job.token.job_id).unwrap(),
+        expected
+    );
+    assert_eq!(
+        runtime
+            .metadata
+            .download_job_manifest(job.token.job_id)
+            .unwrap(),
+        checkpoint
+    );
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
+    assert_eq!(
+        runtime
+            .local_entry(&hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .encode_part_status_body(),
+        [3, 0, 3]
+    );
+
+    let expected = expected.unwrap();
+    let mut runtime = runtime;
+    for (scenario, cutoff, surviving) in [
+        ("prefix", Some(2 * ED2K_PART_SIZE - 1), 1_u8),
+        ("short", Some(ED2K_PART_SIZE - 1), 0),
+        ("missing", None, 0),
+    ] {
+        runtime.invalidate_payload_handle(job.token);
+        if let Some(len) = cutoff {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        let expected_bits = [3, 0, surviving];
+        let entry = runtime.local_entry(&hash).await.unwrap().unwrap();
+        assert_eq!(entry.encode_part_status_body(), expected_bits, "{scenario}");
+        assert_eq!(entry.verified_ranges.len(), usize::from(surviving));
+        if surviving != 0 {
+            assert_eq!(entry.verified_ranges[0].end, ED2K_PART_SIZE);
+        }
+
+        // Filling a sparse hole restores the length, never the lost bytes.
+        fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap()
+            .set_len(2 * ED2K_PART_SIZE)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .local_entry(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .encode_part_status_body(),
+            expected_bits
+        );
+        drop(runtime);
+        runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let current = runtime
+            .metadata
+            .download_job(job.token.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.token, expected.token);
+        assert_eq!(current.storage, expected.storage);
+        assert_eq!(current.intent, expected.intent);
+        assert_eq!(
+            current.checkpointed_bytes,
+            u64::from(surviving) * ED2K_PART_SIZE
+        );
+        assert_eq!(
+            runtime
+                .local_entry(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .encode_part_status_body(),
+            expected_bits
+        );
+        let request = runtime.local_file_request_entry(&hash).await.unwrap();
+        if let Some(request) = request {
+            assert_eq!(request.encode_part_status_body(), expected_bits);
+        } else {
+            assert_eq!(surviving, 0);
+        }
+        assert_eq!(
+            runtime.local_servable_entry(&hash).await.unwrap().is_some(),
+            surviving != 0
+        );
+        assert_eq!(
+            runtime
+                .partial_source_storage_available(&job.file_hash)
+                .await
+                .unwrap(),
+            surviving != 0
+        );
+        assert!(
+            runtime
+                .download_storage_ready_for_retry(job.token)
+                .await
+                .unwrap()
+        );
+        assert!(!runtime.download_storage_unavailable(job.token));
+        // A new download attempt must reclaim its resident writer after reopen.
+        drop(runtime.ensure_job(&job).await.unwrap());
+        for index in u32::from(surviving)..2 {
+            runtime
+                .store_piece_data(job.token, index, &bytes)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            runtime
+                .local_entry(&hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .encode_part_status_body(),
+            [3, 0, 3]
+        );
+    }
+}
+
 #[tokio::test]
 async fn unavailable_incomplete_allocation_preserves_durable_verified_progress() {
     check_unavailable_incomplete_allocation(false).await;
@@ -1266,6 +1633,12 @@ async fn check_unavailable_incomplete_allocation(stop_while_unavailable: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(offered.encode_part_status_body(), [2, 0, 1]);
+    assert!(
+        runtime
+            .partial_source_storage_available(&file_hash.to_string())
+            .await
+            .unwrap()
+    );
     // Losing the marker must also reject the next request on an open reader.
     let marker = super::metadata::transfer_directory_authority_marker_path(
         &allocation.path,
@@ -1319,8 +1692,19 @@ async fn check_unavailable_incomplete_allocation(stop_while_unavailable: bool) {
                 allocation.marker_id,
             );
             fs::copy(&marker, allocation.path.join(marker.file_name().unwrap())).unwrap();
+            if !stop_while_unavailable {
+                assert!(runtime.take_payload_handle(job.token).await.is_err());
+                assert!(!allocation.path.join(PAYLOAD_FILE_NAME).exists());
+                assert!(runtime.download_yield_requested(job.token));
+            }
             fs::write(allocation.path.join(PAYLOAD_FILE_NAME), &first_piece).unwrap();
         }
+        assert!(
+            !runtime
+                .partial_source_storage_available(&file_hash.to_string())
+                .await
+                .unwrap()
+        );
         let entry = runtime.local_entry(&file_hash).await.unwrap().unwrap();
         assert!(!entry.is_servable());
         assert!(entry.verified_ranges.is_empty());
@@ -1389,6 +1773,12 @@ async fn check_unavailable_incomplete_allocation(stop_while_unavailable: bool) {
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        runtime
+            .partial_source_storage_available(&file_hash.to_string())
+            .await
+            .unwrap()
+    );
     assert_eq!(restored.encode_part_status_body(), [2, 0, 1]);
     assert_eq!(restored.verified_ranges, offered.verified_ranges);
     assert_eq!(
@@ -2010,6 +2400,7 @@ async fn dropping_block_lease_preserves_partial_piece_progress() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert_eq!(lease.piece_index(), 0);
     assert_eq!(lease.start(), 0);
@@ -2039,6 +2430,7 @@ async fn dropping_block_lease_preserves_partial_piece_progress() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert_eq!(reclaimed.piece_index(), 0);
     assert_eq!(reclaimed.start(), split as u64);
@@ -2067,6 +2459,7 @@ async fn two_peers_lease_distinct_blocks_from_the_same_part() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     let second = runtime
         .lease_next_download_block(
@@ -2079,6 +2472,7 @@ async fn two_peers_lease_distinct_blocks_from_the_same_part() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
 
     assert_eq!(first.piece_index(), 0);
@@ -2095,6 +2489,135 @@ async fn two_peers_lease_distinct_blocks_from_the_same_part() {
     );
     let manifest = runtime.manifest(job.token).await.unwrap();
     assert_eq!(manifest.pieces[0].state, Ed2kTransferState::Missing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_loss_retires_cached_writer_without_losing_flushed_blocks_or_stalling_other_jobs() {
+    for cached in [true, false] {
+        let root = unique_test_dir("ed2k-transfer-storage-wait");
+        let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+        let [offline, healthy] = [0x35, 0x36].map(|tag| {
+            admit_download_job(
+                &runtime,
+                Ed2kHash::from_bytes([tag; 16]),
+                format!("resume-{tag}.bin"),
+                32_768,
+            )
+        });
+        for job in [&offline, &healthy] {
+            drop(runtime.ensure_job(job).await.unwrap());
+            runtime
+                .append_piece_block(job.token, 0, 0, 8192, &[0x5a; 8192])
+                .await
+                .unwrap();
+            assert!(
+                runtime
+                    .payload_handles
+                    .lock()
+                    .unwrap()
+                    .contains_key(&job.token)
+            );
+            assert_eq!(
+                runtime
+                    .metadata
+                    .download_job(job.token.job_id)
+                    .unwrap()
+                    .unwrap()
+                    .checkpointed_bytes,
+                0
+            );
+        }
+        let storage = runtime
+            .metadata
+            .download_job(offline.token.job_id)
+            .unwrap()
+            .unwrap()
+            .storage
+            .unwrap();
+        let marker = super::metadata::transfer_directory_authority_marker_path(
+            &storage.path,
+            storage.marker_id,
+        );
+        let hidden = marker.with_extension("offline");
+        fs::rename(&marker, &hidden).unwrap();
+        if cached {
+            tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        } else {
+            runtime.invalidate_payload_handle(offline.token);
+        }
+        let refused = runtime
+            .append_piece_block(offline.token, 0, 8192, 16384, &[0x6b; 8192])
+            .await;
+        assert!(
+            refused.is_err(),
+            "a hot writer must notice lost storage without another upload"
+        );
+        assert!(runtime.download_yield_requested(offline.token));
+        assert!(!runtime.download_yield_requested(healthy.token));
+        assert!(
+            !runtime
+                .payload_handles
+                .lock()
+                .unwrap()
+                .contains_key(&offline.token)
+        );
+        let payload = storage.path.join(PAYLOAD_FILE_NAME);
+        assert_eq!(fs::read(&payload).unwrap(), vec![0x5a; 8192]);
+        let next = runtime
+            .release_download_job_execution(offline.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(next, offline.token);
+        assert_eq!(
+            runtime
+                .metadata
+                .download_job(next.job_id)
+                .unwrap()
+                .unwrap()
+                .checkpointed_bytes,
+            8192
+        );
+        runtime
+            .append_piece_block(healthy.token, 0, 8192, 16384, &[0x6b; 8192])
+            .await
+            .unwrap();
+        runtime
+            .release_download_job_execution(healthy.token)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .metadata
+                .download_job(healthy.token.job_id)
+                .unwrap()
+                .unwrap()
+                .checkpointed_bytes,
+            16384
+        );
+        fs::rename(&hidden, &marker).unwrap();
+        let resumed = runtime
+            .begin_download_job_execution(next, Some(&root))
+            .await
+            .unwrap();
+        let mut descriptor = offline;
+        descriptor.token = resumed.as_ref().unwrap().token;
+        drop(resumed);
+        drop(runtime.ensure_job(&descriptor).await.unwrap());
+        runtime
+            .append_piece_block(descriptor.token, 0, 8192, 16384, &[0x7c; 8192])
+            .await
+            .unwrap();
+        runtime
+            .release_download_job_execution(descriptor.token)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(&payload).unwrap(),
+            [vec![0x5a; 8192], vec![0x7c; 8192]].concat()
+        );
+        runtime.drain_local_mutations().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2213,6 +2736,67 @@ async fn final_shutdown_checkpoint_persists_acknowledged_progress_for_restart() 
     assert_eq!(
         runtime.checkpoint_dirty_download_progress().await.unwrap(),
         0
+    );
+}
+
+#[tokio::test]
+async fn final_shutdown_checkpoint_persists_healthy_job_after_unavailable_jobs() {
+    let root = unique_test_dir("ed2k-transfer-shutdown-isolation");
+    let runtime = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    let [first, second, healthy] = [0x41, 0x42, 0x43].map(|tag| {
+        admit_download_job(
+            &runtime,
+            Ed2kHash::from_bytes([tag; 16]),
+            format!("sample-{tag}.bin"),
+            ED2K_EMBLOCK_SIZE * 2,
+        )
+    });
+    let block = vec![0xA5; usize::try_from(ED2K_EMBLOCK_SIZE).unwrap()];
+    for job in [&first, &second, &healthy] {
+        runtime.ensure_job(job).await.unwrap();
+        runtime
+            .append_piece_block(job.token, 0, 0, ED2K_EMBLOCK_SIZE, &block)
+            .await
+            .unwrap();
+    }
+
+    // The resident table visits exact tokens in order. Force both earlier
+    // jobs to reopen their payload while their backing directory is absent.
+    assert!(first.token < second.token && second.token < healthy.token);
+    let unavailable = [first.token, second.token].map(|token| {
+        runtime.invalidate_payload_handle(token);
+        let directory = runtime.transfer_dir(token.job_id).unwrap();
+        let parked = directory.with_extension("unavailable");
+        fs::rename(&directory, &parked).unwrap();
+        (directory, parked)
+    });
+    let error = runtime
+        .checkpoint_dirty_download_progress()
+        .await
+        .unwrap_err();
+    let failures = error
+        .downcast_ref::<super::DownloadCheckpointFailures>()
+        .unwrap();
+    assert_eq!(failures.checkpointed, 1);
+    assert_eq!(failures.failed, 2);
+    assert_eq!(failures.first_token, first.token);
+    assert!(error.is::<super::OwnedStorageUnavailable>());
+
+    for (directory, parked) in unavailable {
+        fs::rename(parked, directory).unwrap();
+    }
+    runtime.drain_local_mutations().await.unwrap();
+    drop(runtime);
+    let restarted = Ed2kTransferRuntime::load_or_create(&root).unwrap();
+    for token in [first.token, second.token] {
+        assert_eq!(
+            restarted.manifest(token).await.unwrap().pieces[0].bytes_written,
+            0
+        );
+    }
+    assert_eq!(
+        restarted.manifest(healthy.token).await.unwrap().pieces[0].bytes_written,
+        ED2K_EMBLOCK_SIZE
     );
 }
 

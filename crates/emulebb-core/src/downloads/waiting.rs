@@ -1,6 +1,9 @@
 //! Closed public reasons derive from live controls, never retained source hints.
 use super::*;
-use crate::{core_state::CoreState, download_attempts::DownloadAttemptControl};
+use crate::{
+    core_state::CoreState,
+    download_attempts::{DownloadAttemptControl, ResourceWait},
+};
 
 /// Why a queued download is not currently executing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -11,9 +14,41 @@ pub enum DownloadWaitingReason {
     Resources,
 }
 
+/// Current cause for a queued job. A missing deadline is not a permanent failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadWaitingDetail {
+    pub code: DownloadWaitingCode,
+    /// Earliest retry in Unix seconds, rounded up. Capacity can defer it further.
+    pub next_eligible_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DownloadWaitingCode {
+    NetworkUnavailable,
+    AwaitingSources,
+    StorageUnavailable,
+    SchedulerCapacity,
+}
+
+// WHY: the scheduler owns a monotonic deadline. Project only its remaining
+// time at read time, never persist a wall-clock deadline or schedule a wake.
+fn next_eligible_at(deadline: tokio::time::Instant) -> Option<u64> {
+    let left = deadline.checked_duration_since(tokio::time::Instant::now())?;
+    if left.is_zero() {
+        return None;
+    }
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .checked_add(left)?;
+    at.as_secs().checked_add(u64::from(at.subsec_nanos() != 0))
+}
+
 pub(crate) struct WaitingObservation {
     network_available: bool,
-    resource_waits: Vec<JobToken>,
+    resource_waits: std::collections::HashMap<JobToken, ResourceWait>,
 }
 
 impl WaitingObservation {
@@ -26,17 +61,38 @@ impl WaitingObservation {
         Self {
             network_available: transport_available
                 && (settings.ed2k_enabled || settings.kad_enabled),
-            resource_waits: attempts.resource_waiting_jobs(),
+            resource_waits: attempts.resource_waits(),
+        }
+    }
+
+    fn cause(&self, token: JobToken) -> (DownloadWaitingCode, Option<tokio::time::Instant>) {
+        use DownloadWaitingCode as Code;
+        if !self.network_available {
+            return (Code::NetworkUnavailable, None);
+        }
+        match self.resource_waits.get(&token) {
+            Some(ResourceWait::Storage { eligible_at }) => {
+                (Code::StorageUnavailable, Some(*eligible_at))
+            }
+            Some(ResourceWait::Capacity) => (Code::SchedulerCapacity, None),
+            None => (Code::AwaitingSources, None),
         }
     }
 
     pub(super) fn reason(&self, token: JobToken) -> DownloadWaitingReason {
-        if !self.network_available {
-            DownloadWaitingReason::Network
-        } else if self.resource_waits.contains(&token) {
-            DownloadWaitingReason::Resources
-        } else {
-            DownloadWaitingReason::Sources
+        use DownloadWaitingCode as Code;
+        match self.cause(token).0 {
+            Code::NetworkUnavailable => DownloadWaitingReason::Network,
+            Code::AwaitingSources => DownloadWaitingReason::Sources,
+            Code::StorageUnavailable | Code::SchedulerCapacity => DownloadWaitingReason::Resources,
+        }
+    }
+
+    pub(super) fn detail(&self, token: JobToken) -> DownloadWaitingDetail {
+        let (code, deadline) = self.cause(token);
+        DownloadWaitingDetail {
+            code,
+            next_eligible_at: deadline.and_then(next_eligible_at),
         }
     }
 }
@@ -68,6 +124,62 @@ impl EmulebbCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_detail_projects_only_live_evidence_for_the_observed_generation() {
+        use DownloadWaitingCode as Code;
+        let core =
+            EmulebbCore::new_in_memory("test", crate::FileIndex::in_memory().unwrap()).unwrap();
+        let job = super::super::tests::admit(&core, 303, Some(16), DownloadIntent::Started);
+        let guard = core
+            .download_attempts
+            .try_prepare(job.token, job.file_hash.parse().unwrap())
+            .unwrap();
+        let state = core.state.lock().await;
+        let observe =
+            |transport| WaitingObservation::capture(transport, &state, &core.download_attempts);
+        guard.mark_ready(Some(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        ));
+        assert_eq!(
+            observe(true).detail(job.token),
+            DownloadWaitingDetail {
+                code: Code::SchedulerCapacity,
+                next_eligible_at: None,
+            }
+        );
+        assert!(guard.defer_for_storage(None));
+        drop(guard);
+        let waiting = observe(true);
+        let detail = waiting.detail(job.token);
+        assert_eq!(waiting.reason(job.token), DownloadWaitingReason::Resources);
+        assert_eq!(detail.code, Code::StorageUnavailable);
+        assert!(detail.next_eligible_at.is_some());
+        assert_eq!(
+            observe(false).detail(job.token),
+            DownloadWaitingDetail {
+                code: Code::NetworkUnavailable,
+                next_eligible_at: None,
+            }
+        );
+        let mut successor = job.token;
+        successor.generation += 1;
+        let unknown = DownloadWaitingDetail {
+            code: Code::AwaitingSources,
+            next_eligible_at: None,
+        };
+        assert_eq!(waiting.detail(successor), unknown);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert_eq!(
+            observe(true).detail(job.token),
+            DownloadWaitingDetail {
+                code: Code::StorageUnavailable,
+                next_eligible_at: None,
+            }
+        );
+        tokio::time::advance(std::time::Duration::from_secs(25)).await;
+        assert_eq!(observe(true).detail(job.token), unknown);
+    }
 
     #[tokio::test]
     async fn explicit_missing_interface_is_network_wait_without_a_vpn_fault() {

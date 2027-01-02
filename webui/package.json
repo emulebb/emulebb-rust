@@ -1,7 +1,7 @@
 {
   "name": "emulebb-rust-webui",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,8 +14,8 @@
   },
   "dependencies": {
     "@preact/signals": "^2.12.0",
-    "@tabler/core": "^1.8.4",
-    "lucide-preact": "^1.94.0",
+    "@tabler/core": "^1.8.6",
+    "lucide-preact": "^1.96.0",
     "preact": "^11.3.0"
   },
   "devDependencies": {
@@ -26,12 +26,12 @@
     "@types/node": "^26.6.12",
     "jsdom": "^31.3.0",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "css-select@5": {
-      "css-what": "^8.1.0"
+    "vite-prerender-plugin": {
+      "node-html-parser": "9.0.22"
     }
   }
 }

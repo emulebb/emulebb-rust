@@ -9,7 +9,30 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use emulebb_metadata::ProfileLeaseGuard;
 
-const PROFILE_LEASE_FILE: &str = ".emulebb-profile.lock";
+pub(super) const PROFILE_LEASE_FILE: &str = ".emulebb-profile.lock";
+
+enum LockAccess {
+    Writable,
+    Inspect,
+}
+
+/// Reject links before traversing a native backup or taking its profile lock.
+/// Windows junctions and other reparse points may look like directories.
+pub(super) fn direct_entry(path: &Path) -> std::io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other("unexpected reparse point"));
+        }
+    }
+    if metadata.is_symlink() {
+        return Err(std::io::Error::other("unexpected symbolic link"));
+    }
+    Ok(metadata)
+}
 
 /// An opaque, cloneable lease for one physical profile directory.
 ///
@@ -28,6 +51,15 @@ impl ProfileLease {
         if create_if_missing {
             super::create_private_profile_dir(profile)?;
         }
+        Self::open(profile, LockAccess::Writable)
+    }
+
+    /// Inspect a stopped profile without initializing any part of its layout.
+    pub(super) fn inspect(profile: &Path) -> Result<Self> {
+        Self::open(profile, LockAccess::Inspect)
+    }
+
+    fn open(profile: &Path, access: LockAccess) -> Result<Self> {
         let canonical_profile = fs::canonicalize(profile)
             .with_context(|| format!("failed to resolve writable profile {}", profile.display()))?;
         ensure!(
@@ -44,7 +76,26 @@ impl ProfileLease {
         })?;
         let lock_path = canonical_profile.join(PROFILE_LEASE_FILE);
         let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+        options.read(true);
+        match access {
+            LockAccess::Writable => {
+                options.write(true).create(true).truncate(false);
+            }
+            LockAccess::Inspect => {
+                let metadata = match direct_entry(&lock_path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!(
+                        "missing {PROFILE_LEASE_FILE}. Cannot verify exclusive profile ownership. Select the original stopped profile. No lock was created."
+                    ),
+                    other => other.context("cannot inspect the existing profile lock")?,
+                };
+                ensure!(metadata.is_file(), "profile lock must be a regular file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

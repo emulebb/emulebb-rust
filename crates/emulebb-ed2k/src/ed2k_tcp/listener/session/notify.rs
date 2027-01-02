@@ -90,12 +90,12 @@ pub(super) fn handle_public_ip_answer(
     transport: &Ed2kTransport,
     peer_addr: SocketAddr,
     payload: &[u8],
-) -> Result<()> {
+) -> Result<std::net::Ipv4Addr> {
     let public_ip = decode_public_ip_answer_payload(payload)?;
     dump_ed2k_tcp_listener_meta(peer_addr, Some(transport.mode), "public_ip_answer", || {
         format!("public_ip={public_ip}")
     });
-    Ok(())
+    Ok(public_ip)
 }
 
 /// OP_REASKCALLBACKTCP: a TCP-relayed reask callback.

@@ -17,6 +17,10 @@ pub(crate) mod prelude {
 }
 
 pub(crate) mod app;
+mod bans;
+pub(crate) use bans::{
+    client_bans, revoke_client_ban, upload_ban, upload_queue_ban, upload_queue_unban, upload_unban,
+};
 pub(crate) mod categories;
 pub(crate) mod downloads;
 pub(crate) mod friends;
@@ -54,7 +58,7 @@ pub(crate) mod uploads;
 
 pub(crate) use app::{
     app, capabilities, capture_diagnostic_bundle, diagnostics, event_status, events, nat, network,
-    probe_vpn_guard, refresh_nat, shutdown_app, snapshot, stats, status,
+    probe_vpn_guard, refresh_nat, shutdown_app, snapshot, stats, status, support_report,
     trigger_diagnostic_crash_test, vpn_guard,
 };
 pub(crate) use categories::{
@@ -70,7 +74,8 @@ pub(crate) use downloads::{
 pub(crate) use friends::{create_friend, delete_friend, friends};
 pub(crate) use ip_filter::{ip_filter, reload_ip_filter};
 pub(crate) use kad::{
-    kad, kad_bootstrap, kad_import_nodes_url, kad_nodes, kad_recheck_firewall, kad_start, kad_stop,
+    kad, kad_bootstrap, kad_import_nodes_file, kad_import_nodes_url, kad_nodes,
+    kad_recheck_firewall, kad_start, kad_stop,
 };
 pub(crate) use logs::{clear_logs, logs};
 pub(crate) use searches::{
@@ -79,13 +84,26 @@ pub(crate) use searches::{
 };
 pub(crate) use servers::{
     connect_server, create_server, delete_server, server, servers, servers_connect,
-    servers_disconnect, servers_import_met_url, update_server,
+    servers_disconnect, servers_import_met_file, servers_import_met_url, update_server,
 };
 pub(crate) use shared_files::{
     add_shared_file_ignore_pattern, remove_shared_file_ignore_pattern, shared_file_ignores,
     update_shared_file_ignore_rule,
 };
 pub(crate) use uploads::{
-    upload, upload_add_friend, upload_ban, upload_queue, upload_queue_client, upload_release_slot,
-    upload_remove, upload_remove_friend, upload_unban, uploads,
+    upload, upload_add_friend, upload_queue, upload_queue_client, upload_release_slot,
+    upload_remove, upload_remove_friend, uploads,
 };
+
+fn discovery_import_response(
+    report: emulebb_core::DiscoveryImportReport,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    crate::envelope::api_ok(serde_json::json!({
+        "ok": true,
+        "recordsRead": report.records_read,
+        "recordsAccepted": report.records_accepted,
+        "bootstrapOnly": report.bootstrap_only,
+    }))
+    .into_response()
+}

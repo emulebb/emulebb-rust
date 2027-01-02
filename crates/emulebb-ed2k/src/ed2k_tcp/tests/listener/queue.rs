@@ -165,6 +165,55 @@ async fn listener_merges_info_and_infoanswer_into_the_live_reask_identity() {
 }
 
 #[tokio::test]
+async fn listener_retirement_preserves_the_waiter_behind_a_short_upload() {
+    let mut runtime = ListenerTestRuntime::new(
+        "ed2k-upload-listener-local-retirement",
+        listener_test_identity(0x22, 0x1234_5678, 41001, 41000),
+        [0x3D; 16],
+        0x1122_3344,
+    )
+    .await;
+    runtime.use_one_slot_upload_queue().await;
+    let file = runtime
+        .seed_verified_upload_file("waiting.bin", vec![0x51; 4096])
+        .await;
+    let (cancel, listener) = runtime.spawn_owned_listener();
+    let uploader = connect_peer_until_upload_accepted(
+        runtime.peer_addr,
+        listener_test_identity(0x31, 0x0102_0304, 4661, 4665),
+        &file.file_hash,
+    )
+    .await;
+    let waiter = connect_peer_until_queue_rank(
+        runtime.peer_addr,
+        listener_test_identity(0x32, 0x0506_0708, 4662, 4666),
+        &file.file_hash,
+        1,
+    )
+    .await;
+    let before = runtime.transfer_runtime.upload_queue_snapshot().await;
+    let id = before.iter().find(|e| e.queue_rank == Some(1)).unwrap().id;
+    // Let the real one-second slot-opening pacer admit a replacement.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), listener)
+        .await
+        .unwrap()
+        .unwrap();
+    let after = runtime.transfer_runtime.upload_queue_snapshot().await;
+    assert_eq!(
+        after.len(),
+        1,
+        "lost the remaining waiter on local stop: {after:?}"
+    );
+    assert_eq!(after[0].id, id);
+    assert_eq!(after[0].queue_rank, Some(1));
+    assert!(after[0].wait_time_ms >= 1000);
+    assert!(!after[0].connected);
+    drop((uploader, waiter));
+}
+
+#[tokio::test]
 async fn listener_upload_queue_promotes_waiter_after_disconnect() {
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-upload-listener-queue-disconnect",
@@ -501,20 +550,83 @@ async fn listener_upload_queue_dials_disconnected_waiter_for_slot_grant() {
     server.abort();
 }
 
+#[cfg(feature = "packet-diagnostics")]
+mod packet_pressure;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackPath {
+    Direct,
+    Reflected,
+    Buddy,
+    PendingDirect,
+    ServerDownload,
+    ChangedPort,
+    Cooldown,
+    FailedDownload,
+    SentDownload,
+    UncertainDownload,
+    ClaimedDownload,
+}
+
+#[tokio::test]
+async fn suppressed_low_id_callback_requires_an_ordinary_reask_without_a_live_ticket() {
+    check_low_id_upload_callback(0, 0, CallbackPath::Cooldown).await;
+}
+
+#[tokio::test]
+async fn upload_owned_hello_settles_server_silence_without_consuming_download() {
+    check_low_id_upload_callback(0, 0, CallbackPath::ServerDownload).await;
+}
+
+#[tokio::test]
+async fn shared_low_id_callback_follows_the_actual_download_send() {
+    check_low_id_upload_callback(0, 0, CallbackPath::FailedDownload).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::SentDownload).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::UncertainDownload).await;
+}
+
+#[tokio::test]
+async fn shared_low_id_callback_cannot_reuse_a_download_hello_already_claimed() {
+    check_low_id_upload_callback(0, 0, CallbackPath::ClaimedDownload).await;
+}
+
+#[tokio::test]
+async fn direct_callback_for_download_also_promotes_only_the_matching_waiter() {
+    check_low_id_upload_callback(0, 0, CallbackPath::PendingDirect).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::ChangedPort).await;
+}
+
 #[tokio::test]
 async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
-    check_low_id_callback_after_address_loss(0, 0).await;
+    check_low_id_upload_callback(0, 0, CallbackPath::Direct).await;
+}
+
+#[tokio::test]
+async fn reflected_callback_preserves_the_upload_waiters_shared_server_route() {
+    check_low_id_upload_callback(0, 0, CallbackPath::Reflected).await;
 }
 
 #[tokio::test]
 async fn required_low_id_callback_uses_shared_server_after_address_loss() {
     use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
 
-    check_low_id_callback_after_address_loss(EMULE_CRYPT_REQUIRES, 0).await;
-    check_low_id_callback_after_address_loss(0, EMULE_CRYPT_REQUIRES).await;
+    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, CallbackPath::Direct).await;
+    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, CallbackPath::Direct).await;
 }
 
-async fn check_low_id_callback_after_address_loss(local_required: u8, peer_required: u8) {
+#[tokio::test]
+async fn kad_buddy_callback_requests_the_source_file_and_grants_the_original_upload() {
+    check_low_id_upload_callback(0, 0, CallbackPath::Buddy).await;
+}
+
+#[tokio::test]
+async fn kad_buddy_callback_sends_companion_first_only_when_crypt_is_required() {
+    use crate::ed2k_tcp::EMULE_CRYPT_REQUIRES;
+    check_low_id_upload_callback(0, EMULE_CRYPT_REQUIRES, CallbackPath::Buddy).await;
+    check_low_id_upload_callback(EMULE_CRYPT_REQUIRES, 0, CallbackPath::Buddy).await;
+}
+
+async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, path: CallbackPath) {
     use crate::{
         ed2k_client_udp::{InboundReaskMessage, parse_inbound_reask_datagram},
         ed2k_server::{Ed2kServerState, new_ed2k_server_search_channel},
@@ -522,6 +634,7 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         reachability::ReachabilityRuntimeAuthority,
     };
 
+    let via_buddy = path == CallbackPath::Buddy;
     let mut runtime = ListenerTestRuntime::new(
         "ed2k-upload-listener-lowid-callback-hello",
         with_obfuscation(listener_test_identity(0x74, 0x4455_6677, 41002, 41003)),
@@ -545,6 +658,7 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         user_hash: Some([0x84; 16]),
         client_id: Some(0x0A00_0084),
         server_endpoint: None,
+        buddy_endpoint: None,
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,
@@ -563,7 +677,7 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         .unwrap();
     let callback_hello = with_obfuscation(Ed2kHelloIdentity {
         advertisement: Default::default(),
-        direct_udp_callback: true,
+        direct_udp_callback: !via_buddy,
         ..listener_test_identity(
             0x85,
             0x0000_0085,
@@ -582,7 +696,8 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         connect_options: callback_hello.connect_options | peer_required,
         user_hash: Some(callback_hello.user_hash),
         client_id: Some(callback_hello.client_id),
-        server_endpoint: Some(shared_server),
+        server_endpoint: (!via_buddy).then_some(shared_server),
+        buddy_endpoint: via_buddy.then(|| callback_udp.local_addr().unwrap()),
         friend_slot: false,
         ident_verified: false,
         ident_bad_guy: false,
@@ -591,10 +706,109 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         emule_version: 0x99,
         is_emule_client: true,
         kad_port: 0,
-        supports_direct_udp_callback: true,
+        supports_direct_udp_callback: !via_buddy,
         firewall_context: Default::default(),
         client_software: None,
         stock_software: Default::default(),
+    };
+
+    let source_file = Ed2kHash::from_bytes(*b"ABCDEFGHIJKLMNOP");
+    let kad_receiver = if via_buddy {
+        let receiver = runtime.bootstrap_promotion_kad(&callback_udp).await;
+        let token = if local_required | peer_required == 0 {
+            // The production scheduler discovers sources before a usable
+            // route earns the download any execution or payload allocation.
+            let admission = runtime
+                .transfer_runtime
+                .admit_download_job(
+                    &emulebb_metadata::DownloadJobRequest {
+                        file_hash: source_file.to_string(),
+                        display_name: "from-waiter.bin".into(),
+                        expected_size_bytes: Some(4096),
+                        category_id: None,
+                        intent: emulebb_metadata::DownloadIntent::Started,
+                        piece_size: crate::ed2k_transfer::ED2K_PART_SIZE,
+                    },
+                    false,
+                    &Default::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(admission.job.storage.is_none());
+            admission.job.token
+        } else {
+            let job = crate::ed2k_transfer::test_support::admit_download_job(
+                &runtime.transfer_runtime,
+                source_file,
+                "from-waiter.bin".into(),
+                4096,
+            );
+            drop(runtime.transfer_runtime.ensure_job(&job).await.unwrap());
+            job.token
+        };
+        let source = crate::ed2k_server::Ed2kFoundSource {
+            file_hash: source_file,
+            ip: test_bind_ip(),
+            tcp_port: callback_hello.tcp_port,
+            client_id: u32::from(test_bind_ip()),
+            low_id: true,
+            obfuscated: false,
+            obfuscation_options: None,
+            user_hash: callback_peer.user_hash,
+            source_server: None,
+            buddy_id: Some(*b"0123456789ABCDEF"),
+            buddy_endpoint: Some((test_bind_ip(), callback_hello.udp_port)),
+            source_udp_port: None,
+        };
+        let runtime = &runtime.transfer_runtime;
+        let filter = crate::ipfilter::IpFilter::default();
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .await
+                .is_none()
+        );
+        runtime
+            .remember_discovered_source(
+                token,
+                &source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad),
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .await
+                .is_some()
+        );
+        let busy = runtime.track_peer_endpoint((test_bind_ip(), callback_peer.tcp_port).into());
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .await
+                .is_none()
+        );
+        drop(busy);
+        runtime.retire_callback_tickets();
+        assert!(
+            runtime
+                .upload_buddy_source(&callback_peer, &filter)
+                .await
+                .is_none()
+        );
+        runtime
+            .remember_discovered_source(
+                token,
+                &source,
+                Some(emulebb_metadata::DownloadDiscoverySource::Kad),
+            )
+            .await
+            .unwrap();
+        Some(receiver)
+    } else {
+        None
     };
 
     let reachability = ReachabilityRuntimeAuthority::new();
@@ -614,6 +828,13 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         connected: true,
         session_generation: 7,
         ..Ed2kServerState::default()
+    };
+    // Another ordinary peer will request the free slot while the relay is silent.
+    let next_waiter = Ed2kUploadPeerIdentity {
+        ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)),
+        user_hash: Some([0x66; 16]),
+        client_id: Some(0x0a00_0066),
+        ..active_peer.clone()
     };
     let (active, active_status) = runtime
         .transfer_runtime
@@ -635,22 +856,216 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         .transfer_runtime
         .release_upload_session(&waiting)
         .await;
-    reachability_lease.retire();
+    let endpoint = SocketAddr::new(callback_peer.ip, callback_peer.tcp_port);
+    assert_eq!(
+        runtime
+            .transfer_runtime
+            .known_callback_identity(endpoint)
+            .await,
+        Some((callback_hello.user_hash, callback_peer.connect_options))
+    );
+    assert_eq!(
+        runtime
+            .transfer_runtime
+            .known_callback_identity(SocketAddr::new(
+                callback_peer.ip,
+                callback_peer.tcp_port + 1
+            ))
+            .await,
+        None
+    );
+    let mut pending_guard = None;
+    let mut server_return = None;
+    let mut _active_download = None;
+    if matches!(
+        path,
+        CallbackPath::PendingDirect
+            | CallbackPath::ServerDownload
+            | CallbackPath::ChangedPort
+            | CallbackPath::FailedDownload
+            | CallbackPath::SentDownload
+            | CallbackPath::UncertainDownload
+            | CallbackPath::ClaimedDownload
+    ) {
+        let mut udp = callback_udp.local_addr().unwrap();
+        if path == CallbackPath::ChangedPort {
+            udp.set_port(if udp.port() == 4665 { 4666 } else { 4665 });
+        }
+        let job = crate::ed2k_transfer::test_support::admit_download_job(
+            &runtime.transfer_runtime,
+            source_file,
+            "from-waiter.bin".into(),
+            4096,
+        );
+        let download = Ed2kCallbackDownload {
+            preparation_id: None,
+            job_token: job.token,
+            file_hash: source_file,
+            display_name: "from-waiter.bin".into(),
+            file_size: 4096,
+            source: Ed2kSourceHint {
+                ip: callback_peer.ip.to_string(),
+                tcp_port: callback_peer.tcp_port,
+                user_hash: Some(hex::encode(callback_hello.user_hash)),
+                connect_options: Some(callback_peer.connect_options),
+                file_comment: String::new(),
+                file_rating: 0,
+            },
+        };
+        let request = if path == CallbackPath::ServerDownload {
+            Ed2kCallbackTicketRequest::server(
+                shared_server,
+                callback_hello.client_id,
+                Some(callback_hello.user_hash),
+                callback_hello.tcp_port,
+                download,
+                Duration::from_secs(45),
+            )
+        } else {
+            Ed2kCallbackTicketRequest::direct_udp(
+                udp,
+                callback_hello.client_id,
+                callback_hello.user_hash,
+                callback_hello.tcp_port,
+                download,
+                Duration::from_secs(45),
+            )
+        }
+        .unwrap();
+        let reservation = runtime
+            .transfer_runtime
+            .reserve_callback_ticket(request)
+            .await
+            .unwrap();
+        let Ed2kCallbackReservation::Dispatch(permit) = reservation else {
+            panic!("missing download dispatch")
+        };
+        if path == CallbackPath::ServerDownload {
+            let receipt = permit.server_receipt().unwrap();
+            let guard = runtime
+                .transfer_runtime
+                .begin_callback_ticket_dispatch(permit)
+                .unwrap();
+            server_return = Some((guard.ticket_id(), receipt));
+            assert_eq!(guard.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed);
+        } else if matches!(
+            path,
+            CallbackPath::SentDownload
+                | CallbackPath::FailedDownload
+                | CallbackPath::UncertainDownload
+        ) {
+            pending_guard = Some(
+                runtime
+                    .transfer_runtime
+                    .begin_callback_ticket_dispatch(permit)
+                    .unwrap(),
+            );
+        } else {
+            assert_eq!(
+                runtime
+                    .transfer_runtime
+                    .mark_callback_ticket_dispatched(permit)
+                    .await,
+                Ed2kCallbackDispatchOutcome::Armed
+            );
+        }
+        if path == CallbackPath::ClaimedDownload {
+            _active_download = Some(
+                runtime
+                    .transfer_runtime
+                    .claim_callback_session(crate::ed2k_transfer::Ed2kCallbackHelloIdentity {
+                        user_hash: callback_hello.user_hash,
+                        client_id: callback_hello.client_id,
+                        server_endpoint: None,
+                        peer_ip: Some(test_bind_ip()),
+                        tcp_port: callback_hello.tcp_port,
+                    })
+                    .unwrap()
+                    .expect("the download must already own this HELLO"),
+            );
+        }
+    }
+    if path == CallbackPath::Cooldown {
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(callback_udp.local_addr().unwrap(), callback_hello.user_hash)
+                .unwrap()
+                .commit()
+        );
+    }
+    if path == CallbackPath::Reflected {
+        let writer = reachability_lease.writer();
+        writer.set_fallback_public_ip(test_bind_ip());
+        writer.set_peer_confirmed_udp_port(callback_hello.udp_port);
+    } else {
+        reachability_lease.retire();
+    }
     runtime
         .transfer_runtime
         .release_upload_session(&active)
         .await;
     let mut workers = tokio::task::JoinSet::new();
     driver.promote_pending_once(&mut workers).await;
-    let mut datagram = [0; 64];
-    if local_required != 0 || peer_required != 0 {
+    let mut datagram = [0; 96];
+    let required = local_required != 0 || peer_required != 0;
+    if let Some(guard) = pending_guard {
+        match path {
+            CallbackPath::FailedDownload => assert!(guard.cancel()),
+            CallbackPath::SentDownload => {
+                assert_eq!(guard.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed)
+            }
+            CallbackPath::UncertainDownload => drop(guard),
+            _ => unreachable!(),
+        }
+    }
+    if matches!(
+        path,
+        CallbackPath::Cooldown | CallbackPath::FailedDownload | CallbackPath::ClaimedDownload
+    ) {
+        assert!(workers.is_empty());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                callback_udp.recv_from(&mut datagram)
+            )
+            .await
+            .is_err(),
+            "a peer still in cooldown must not receive a second promotion"
+        );
+        let id = runtime.transfer_runtime.upload_queue_snapshot().await[0].id;
+        assert!(
+            matches!(
+                runtime
+                    .transfer_runtime
+                    .claim_upload_callback_promotion(callback_peer.clone())
+                    .await,
+                crate::ed2k_transfer::Ed2kUploadCallbackClaim::NotMatched
+            ),
+            "known unsent or suppressed callback cannot claim a HELLO"
+        );
+        let (_, status) = runtime
+            .transfer_runtime
+            .begin_upload_session(callback_peer, &file.file_hash)
+            .await;
+        assert_eq!(
+            status,
+            crate::ed2k_transfer::Ed2kUploadSessionStatus::Granted
+        );
+        assert_eq!(
+            runtime.transfer_runtime.upload_queue_snapshot().await[0].id,
+            id
+        );
+        return;
+    }
+    if path == CallbackPath::Reflected || (required && !via_buddy) {
         assert_eq!(workers.len(), 1);
         let command = tokio::time::timeout(
             Duration::from_secs(5),
             server_inbox.confirm_callback_for_test(),
         )
         .await
-        .expect("required UDP obfuscation unavailable, expected shared server callback");
+        .expect("unusable direct route, expected shared server callback");
         assert_eq!(command, (shared_server, 7, callback_hello.client_id));
         workers.join_next().await.unwrap().unwrap();
         assert_eq!(
@@ -669,21 +1084,191 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         ));
         return;
     }
-    assert!(workers.is_empty());
-    let (len, _) = tokio::time::timeout(
-        Duration::from_secs(5),
-        callback_udp.recv_from(&mut datagram),
-    )
-    .await
-    .expect("the optional callback must be sent after address loss")
-    .unwrap();
-    assert_eq!(datagram[0], OP_EMULEPROT);
-    assert!(matches!(
-        parse_inbound_reask_datagram(&datagram[..len], [0; 4], &callback_hello.user_hash, 4),
-        Some(InboundReaskMessage::DirectCallbackReq(request)) if request.tcp_port == 41002
-    ));
+    if let Some(receiver) = kad_receiver {
+        assert_eq!(workers.len(), 1);
+        workers.join_next().await.unwrap().unwrap();
+        if required {
+            let (len, from) = tokio::time::timeout(
+                Duration::from_secs(5),
+                callback_udp.recv_from(&mut datagram),
+            )
+            .await
+            .expect("missing companion")
+            .unwrap();
+            assert_eq!(from, driver.dht.bind_addr().unwrap());
+            assert_eq!(len, 74);
+            assert_eq!(&datagram[..2], &[0xc5, 0x94]);
+            assert_eq!(&datagram[2..18], b"32107654BA98FEDC");
+            assert_eq!(&datagram[18..34], &[0; 16]);
+            assert_eq!(datagram[34], 0xad);
+            assert_eq!(&datagram[35..51], &driver.hello_identity.user_hash);
+            assert_eq!(datagram[51], 3 | local_required);
+            assert_eq!(&datagram[52..68], b"ABCDEFGHIJKLMNOP");
+            assert_eq!(&datagram[68..72], &[0; 4]);
+            assert_eq!(&datagram[72..74], &41002u16.to_le_bytes());
+        }
+        let (len, from) = tokio::time::timeout(
+            Duration::from_secs(5),
+            callback_udp.recv_from(&mut datagram),
+        )
+        .await
+        .expect("a queued LowID source must receive a Kad callback")
+        .unwrap();
+        assert_eq!(from, driver.dht.bind_addr().unwrap());
+        assert_eq!(&datagram[..2], &[0xe4, 0x52]);
+        assert_eq!(len, 57);
+        assert_eq!(&datagram[2..18], b"0123456789ABCDEF");
+        assert_eq!(&datagram[18..34], b"DCBAHGFELKJIPONM");
+        assert_eq!(&datagram[36..40], &[0; 4]);
+        assert_eq!(datagram[40], 3 | local_required);
+        assert_eq!(&datagram[41..57], &driver.hello_identity.user_hash);
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .kad_callback_sender()
+                .take_control_reply(test_bind_ip(), std::time::Instant::now()),
+            required
+        );
+        receiver.abort();
+        let KadPacket::CallbackReq(request) = KadPacket::decode(&datagram[..len]).unwrap() else {
+            panic!("expected a callback through the Buddy")
+        };
+        assert_eq!(request.buddy_id, NodeId::from_bytes(*b"0123456789ABCDEF"));
+        assert_eq!(request.file_hash, source_file);
+        assert_ne!(request.file_hash, file.file_hash);
+        assert_eq!(request.tcp_port, 41002);
+        // The initial callback is on the wire. Introduce the other peer
+        // only now, so its score cannot affect the original selection.
+        let (ready, status) = runtime
+            .transfer_runtime
+            .begin_upload_session(next_waiter, &file.file_hash)
+            .await;
+        assert_eq!(
+            status,
+            crate::ed2k_transfer::Ed2kUploadSessionStatus::Granted
+        );
+        assert_eq!(
+            runtime
+                .transfer_runtime
+                .poll_upload_session(&ready, false)
+                .await,
+            crate::ed2k_transfer::Ed2kUploadSessionStatus::Granted
+        );
+        assert!(
+            runtime
+                .transfer_runtime
+                .upload_queue_snapshot()
+                .await
+                .iter()
+                .any(|entry| entry.user_hash == callback_peer.user_hash
+                    && entry.phase == Ed2kUploadSessionPhaseSnapshot::Waiting
+                    && !entry.connected)
+        );
+        // Wrong HELLO evidence must leave the original permit available.
+        for (i, mut foreign) in [callback_peer.clone(), callback_peer.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            if i == 0 {
+                foreign.tcp_port += 1;
+            } else {
+                foreign.user_hash = Some([0x73; 16]);
+            }
+            assert!(matches!(
+                runtime
+                    .transfer_runtime
+                    .claim_upload_callback_promotion(foreign)
+                    .await,
+                crate::ed2k_transfer::Ed2kUploadCallbackClaim::NotMatched
+            ));
+        }
+        driver.promote_pending_once(&mut workers).await;
+        assert!(workers.is_empty());
+        assert_eq!(
+            callback_udp
+                .try_recv_from(&mut datagram)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    } else if matches!(
+        path,
+        CallbackPath::PendingDirect | CallbackPath::SentDownload | CallbackPath::UncertainDownload
+    ) {
+        assert!(workers.is_empty());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                callback_udp.recv_from(&mut datagram)
+            )
+            .await
+            .is_err(),
+            "the existing download callback already solicited this peer"
+        );
+    } else {
+        assert!(workers.is_empty());
+        let (len, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            callback_udp.recv_from(&mut datagram),
+        )
+        .await
+        .expect("the optional callback must be sent after address loss")
+        .unwrap();
+        assert_eq!(datagram[0], OP_EMULEPROT);
+        assert!(matches!(
+            parse_inbound_reask_datagram(&datagram[..len], [0; 4], &callback_hello.user_hash, 4),
+            Some(InboundReaskMessage::DirectCallbackReq(request)) if request.tcp_port == 41002
+        ));
+        // The upload went first. A download for this route must leave
+        // the peer's single callback opportunity alone, even across files.
+        let udp = callback_udp.local_addr().unwrap();
+        let hash = callback_hello.user_hash;
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(udp, hash)
+                .is_none(),
+            "upload dispatch must cover the next matching download callback"
+        );
+        let changed = SocketAddr::new(udp.ip(), if udp.port() == 4665 { 4666 } else { 4665 });
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(changed, hash)
+                .unwrap()
+                .cancel()
+        );
+        let mut other_hash = hash;
+        other_hash[0] ^= 1;
+        assert!(
+            runtime
+                .transfer_runtime
+                .claim_direct_callback(udp, other_hash)
+                .unwrap()
+                .cancel()
+        );
+    }
 
     let server = runtime.spawn_listener_loop();
+    if via_buddy && required {
+        let mut transport = connect_obfuscated_peer_and_exchange_hello(
+            runtime.peer_addr,
+            driver.hello_identity.user_hash,
+            callback_hello,
+        )
+        .await;
+        wait_for_transport_upload_accept_timeout(&mut transport).await;
+        let end = u64::try_from(file.payload.len()).unwrap();
+        request_transport_upload_parts(&mut transport, &file.file_hash, &[(0, end)]).await;
+        assert_eq!(
+            read_transport_upload_bytes(&mut transport, &file.file_hash, 0, end)
+                .await
+                .0,
+            file.payload,
+        );
+        server.abort();
+        return;
+    }
     let mut callback_stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
     callback_stream
         .write_all(&encode_hello_request(&callback_hello))
@@ -698,6 +1283,23 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
         6,
         "callback HELLO must receive OP_ACCEPTUPLOADREQ without OP_STARTUPLOADREQ"
     );
+    if let Some((ticket, receipt)) = server_return {
+        assert!(
+            receipt.peer_returned(),
+            "the upload received the matching HELLO"
+        );
+        assert!(
+            runtime.transfer_runtime.matches_pending_server_callback(
+                ticket,
+                shared_server,
+                callback_hello.client_id,
+                callback_hello.tcp_port,
+                callback_hello.user_hash,
+                std::time::Instant::now(),
+            ),
+            "the upload must not take the queued download"
+        );
+    }
     let snapshot = runtime.transfer_runtime.upload_queue_snapshot().await;
     assert!(snapshot.iter().any(|entry| {
         entry.user_hash == Some(callback_hello.user_hash)
@@ -706,6 +1308,12 @@ async fn check_low_id_callback_after_address_loss(local_required: u8, peer_requi
             && entry.connected
     }));
 
+    let end = u64::try_from(file.payload.len()).unwrap();
+    request_upload_parts(&mut callback_stream, &file.file_hash, &[(0, end)]).await;
+    assert_eq!(
+        read_upload_bytes(&mut callback_stream, &file.file_hash, 0, end).await,
+        file.payload,
+    );
     drop(callback_stream);
     server.abort();
 }
@@ -914,6 +1522,113 @@ async fn listener_file_description_follows_the_current_upload_file() {
     .await
     .expect("filename and upload startup exchange completes");
     server.abort();
+}
+
+#[tokio::test]
+async fn listener_file_description_respects_comment_capability_and_share_withdrawal() {
+    for accepts_comments in [true, false] {
+        let mut runtime = ListenerTestRuntime::new(
+            "ed2k-upload-description-gates",
+            listener_hello_identity(),
+            [0x39; 16],
+            0x1122_3344,
+        )
+        .await;
+        runtime.use_one_slot_upload_queue().await;
+        let hidden = runtime
+            .seed_verified_upload_file("withdrawn.txt", vec![0x75; 4096])
+            .await;
+        let visible = runtime
+            .seed_verified_upload_file("visible.txt", vec![0x82; 4096])
+            .await;
+        // The capable peer asks for a file with no description. The other
+        // peer declines comments even though the visible file has one.
+        let description = if accepts_comments {
+            ("", 0)
+        } else {
+            ("sample", 2)
+        };
+        for (hash, value) in [
+            (hidden.file_hash, ("withdrawn", 3)),
+            (visible.file_hash, description),
+        ] {
+            runtime
+                .transfer_runtime
+                .update_library_file_metadata(&hash.to_string(), None, Some(value))
+                .await
+                .unwrap()
+                .expect("known upload file");
+        }
+        let server = runtime.spawn_listener_connections(1);
+        let mut stream = TcpStream::connect(runtime.peer_addr).await.unwrap();
+        let mut hello = encode_hello_request(&peer_hello_identity());
+        if !accepts_comments {
+            let tag = [TAGTYPE_UINT32, 1, 0, CT_EMULE_MISCOPTIONS1];
+            let offset = hello
+                .windows(tag.len())
+                .position(|part| part == tag)
+                .unwrap()
+                + tag.len();
+            // Clear only the comment version (MiscOptions1 bits 4..7).
+            assert_ne!(hello[offset] & 0xf0, 0);
+            hello[offset] &= 0x0f;
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(&hello).await.unwrap();
+            read_until_opcode(&mut stream, OP_EDONKEYPROT, OP_HELLOANSWER).await;
+            read_until_opcode(&mut stream, OP_EMULEPROT, OP_SECIDENTSTATE).await;
+
+            stream
+                .write_all(&encode_packet(
+                    OP_EDONKEYPROT,
+                    OP_SETREQFILEID,
+                    &hidden.file_hash.0,
+                ))
+                .await
+                .unwrap();
+            let reply = read_packet(&mut stream).await;
+            assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_FILESTATUS));
+            assert_eq!(&reply[6..22], &hidden.file_hash.0);
+            assert_eq!(
+                runtime
+                    .transfer_runtime
+                    .set_library_sharing_enabled(hidden.file_hash, false)
+                    .await
+                    .unwrap(),
+                Some(true)
+            );
+            request_upload_file(&mut stream, &hidden.file_hash).await;
+
+            // Use the next status as a wire barrier. Reading the very next
+            // packet catches both leaked descriptions and stale admissions.
+            stream
+                .write_all(&encode_packet(
+                    OP_EDONKEYPROT,
+                    OP_SETREQFILEID,
+                    &visible.file_hash.0,
+                ))
+                .await
+                .unwrap();
+            let reply = read_packet(&mut stream).await;
+            assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_FILESTATUS));
+            assert_eq!(&reply[6..22], &visible.file_hash.0);
+            request_upload_file(&mut stream, &visible.file_hash).await;
+            let reply = read_packet(&mut stream).await;
+            assert_eq!((reply[0], reply[5]), (OP_EDONKEYPROT, OP_ACCEPTUPLOADREQ));
+
+            let end = visible.payload.len() as u64;
+            request_upload_parts(&mut stream, &visible.file_hash, &[(0, end)]).await;
+            assert_eq!(
+                read_upload_bytes(&mut stream, &visible.file_hash, 0, end).await,
+                visible.payload
+            );
+        })
+        .await
+        .expect("a permitted transfer should follow a withdrawn request");
+        drop(stream);
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

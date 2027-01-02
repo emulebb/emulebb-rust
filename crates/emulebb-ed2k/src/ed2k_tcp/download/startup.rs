@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use emulebb_kad_proto::Ed2kHash;
 
 use crate::ed2k_server::Ed2kFoundSource;
+use crate::ed2k_tcp::peer_upload::{ConnectedPeer, PeerConnectionGuards};
 use crate::ed2k_transfer::{Ed2kSourceHint, Ed2kTransferRuntime, new_transfer_job};
 
 use super::super::{
@@ -16,8 +17,8 @@ use super::super::{
     PeerUploadFacet, dump_ed2k_tcp_download_meta, encode_hello_request_with_share_policy,
 };
 use super::session::{
-    DownloadConnectionState, DownloadSessionOptions, Ed2kPeerDownloadOutcome,
-    drive_download_session,
+    DirectPeerStop, DownloadConnectionState, DownloadSessionOptions, Ed2kPeerDownloadOutcome,
+    drive_download_session_with_stop,
 };
 mod connected;
 pub(super) use connected::{
@@ -78,6 +79,63 @@ pub struct Ed2kPeerDownloadFile {
     pub current_source_count: usize,
 }
 
+/// A clean point at which the existing dispatcher could negotiate one more file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ed2kPeerFileBoundary {
+    Completed,
+    /// All useful gaps are leased elsewhere. The remote grant has been released.
+    Contended,
+}
+
+/// One decision shared by the physical source lease and the dispatcher.
+/// Revocation before the switch consumes neither the loan nor a reask.
+#[derive(Clone, Debug, Default)]
+pub struct Ed2kPeerFileReservation(Arc<std::sync::OnceLock<bool>>);
+
+impl Ed2kPeerFileReservation {
+    /// Only the dispatcher can commit a switch, after its last route check.
+    #[must_use]
+    pub fn commit(&self, loan: &tokio::sync::watch::Sender<bool>) -> bool {
+        let mut admitted = false;
+        self.0.get_or_init(|| {
+            admitted = loan.send(true).is_ok();
+            admitted
+        });
+        admitted
+    }
+
+    /// Seal an abandoned reservation and report whether the switch took place.
+    #[must_use]
+    pub fn close(&self) -> bool {
+        *self.0.get_or_init(|| false)
+    }
+}
+
+/// The target's scheduler owns cancellation and waits for the loan to drop
+/// before closing its storage. No socket or grant is transferred to the target.
+pub struct Ed2kPeerFileChoice {
+    pub file: Ed2kPeerDownloadFile,
+    pub permit: crate::ed2k_transfer::DownloadSourcePermit,
+    pub cancel: [tokio_util::sync::CancellationToken; 2],
+    /// Signal once when switching to the new file. Dropping before that
+    /// point releases the reservation without using either job's switch.
+    pub loan: tokio::sync::watch::Sender<bool>,
+    pub reservation: Ed2kPeerFileReservation,
+}
+
+pub trait Ed2kPeerFileSelector: Send + Sync {
+    /// Recheck the admitted route after releasing the previous grant.
+    fn route_current(&self, peer: SocketAddr, identity: [u8; 16]) -> bool;
+
+    /// Select only a currently admitted transfer for the observed peer.
+    fn select(
+        &self,
+        peer: SocketAddr,
+        identity: [u8; 16],
+        boundary: Ed2kPeerFileBoundary,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Ed2kPeerFileChoice>> + Send + '_>>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ed2kPeerFileDownloadOutcome {
     /// Actual connected endpoint and decoded hello identity, absent when no
@@ -132,6 +190,15 @@ pub async fn download_file_from_peer(
 pub async fn download_files_from_peer(
     options: Ed2kPeerDownloadOptions<'_>,
     alternate_files: Vec<Ed2kPeerDownloadFile>,
+) -> Result<Ed2kPeerDownloadReport> {
+    download_files_from_peer_with_selector(options, alternate_files, None).await
+}
+
+/// Direct downloads retain the scheduler's source lease until this returns.
+pub async fn download_files_from_peer_with_selector(
+    options: Ed2kPeerDownloadOptions<'_>,
+    alternate_files: Vec<Ed2kPeerDownloadFile>,
+    selector: Option<&dyn Ed2kPeerFileSelector>,
 ) -> Result<Ed2kPeerDownloadReport> {
     let Ed2kPeerDownloadOptions {
         job_token,
@@ -189,6 +256,7 @@ pub async fn download_files_from_peer(
         )
     });
     async {
+        let endpoint = transfer_runtime.track_peer_endpoint(peer_addr);
         let transport = Ed2kTransport::connect_outgoing(
             "native_download",
             crate::networking::EgressBinding::new(bind_ip, egress_route),
@@ -205,8 +273,8 @@ pub async fn download_files_from_peer(
             Ed2kPeerConnectionOrigin::OutboundEstablished,
         )
         .with_hello_udp_reachability(hello_udp_reachability);
-        let mut upload_facet = PeerUploadFacet::new(peer_addr);
-        let _peer_connection_guard = transfer_runtime.register_peer_connection(peer_addr.ip());
+
+        let peer_connection = transfer_runtime.register_peer_connection(peer_addr.ip());
         dump_ed2k_tcp_download_meta(peer_addr, Some(transport.mode), "connect_ready", || {
             format!("file_hash={first_file_hash_hex}")
         });
@@ -224,28 +292,33 @@ pub async fn download_files_from_peer(
             .write_all_diagnostic("native_download", peer_addr, "hello", &hello)
             .await
             .with_context(|| format!("failed to send OP_HELLO to {peer_addr}"))?;
-        let result = drive_connected_download_files(
+        drive_connected_download_files(
             ConnectedDownloadOptions {
-                dispatcher: &mut transport,
-                peer_addr,
+                peer: Box::new(ConnectedPeer {
+                    dispatcher: transport,
+                    upload: PeerUploadFacet::new(peer_addr),
+                    connection: DownloadConnectionState::default(),
+                    guards: PeerConnectionGuards {
+                        _peer: peer_connection,
+                        endpoint: Some(endpoint),
+                        _source: None,
+                    },
+                }),
                 hello_identity,
                 secure_ident: secure_ident.as_ref(),
                 transfer_runtime,
                 timeout,
                 peer_user_hash: peer.user_hash,
                 peer_connect_options: peer.obfuscation_options,
-                connection_state: DownloadConnectionState::default(),
                 prepared: None,
-                upload_facet: &mut upload_facet,
+                selector,
                 upload_context: upload_context.as_ref(),
                 established_context: established_context.as_ref(),
                 reask_register,
             },
             files,
         )
-        .await;
-        upload_facet.release(transfer_runtime).await;
-        result
+        .await
     }
     .await
 }

@@ -7,11 +7,13 @@
 //!
 //! Raw native events enter a bounded queue directly. Settling and coalescing
 //! retain at most one bounded batch, without a per-file native identity cache.
+mod fsevents;
+mod path_changes;
 mod recovery;
 
-use anyhow::Context;
 use emulebb_ed2k::ed2k_transfer::{NativeDirectoryScanIdentity, native_directory_scan_identity};
 use emulebb_metadata::NativeFileFingerprint;
+use path_changes::{auto_relocate_monitored_path, auto_share_monitored_path};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -318,7 +320,12 @@ impl MonitorIngress {
                     self.require_scan();
                     return;
                 }
-                self.try_send_actions(actions_for_events(std::slice::from_ref(&event)));
+                let actions = if cfg!(target_os = "macos") {
+                    fsevents::actions(&event)
+                } else {
+                    actions_for_events(std::slice::from_ref(&event))
+                };
+                self.try_send_actions(actions);
             }
             Err(error) => {
                 self.native_faulted.store(true, Ordering::Release);
@@ -395,7 +402,8 @@ pub(crate) struct SharedDirMonitor {
 
 impl SharedDirMonitor {
     fn matches(&self, roots: &[MetadataSharedDirectoryRoot], ids: &[(PathBuf, i64)]) -> bool {
-        if self.watcher.is_none()
+        if self.ingress.is_none()
+            || self.consumer.is_finished()
             || self.native_faulted.load(Ordering::Acquire)
             || self.binding_ids.as_slice() != ids
         {
@@ -507,7 +515,7 @@ impl Drop for SharedDirMonitor {
 ///
 /// `apply` receives each [`MonitorAction`] and applies it (share / remove) on
 /// the async side; it is the bridge back into the core's existing share / unshare
-/// paths. Returns `None` when no accessible root opts into watching. Failed
+/// paths. Returns `None` when no root opts into watching. Offline roots and failed
 /// subscriptions retain an owned consumer so their loss notices are persisted.
 #[cfg(test)]
 fn start_monitor<F, Fut>(
@@ -518,7 +526,7 @@ where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    start_monitor_with_registration(roots, apply, register_recursive_watch)
+    start_monitor_with_registration(roots, None, apply, register_recursive_watch)
 }
 
 fn register_recursive_watch(watcher: &mut RecommendedWatcher, path: &Path) -> notify::Result<()> {
@@ -527,6 +535,7 @@ fn register_recursive_watch(watcher: &mut RecommendedWatcher, path: &Path) -> no
 
 fn start_monitor_with_registration<F, Fut>(
     roots: &[MetadataSharedDirectoryRoot],
+    known_paths: Option<Arc<tokio::sync::Mutex<crate::core_state::CoreState>>>,
     apply: F,
     mut register: impl FnMut(&mut RecommendedWatcher, &Path) -> notify::Result<()>,
 ) -> Option<SharedDirMonitor>
@@ -534,10 +543,7 @@ where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    if roots
-        .iter()
-        .all(|root| !root.watch_enabled || !root.accessible)
-    {
+    if roots.iter().all(|root| !root.watch_enabled) {
         return None;
     }
 
@@ -552,24 +558,37 @@ where
     let error_ingress = ingress.clone();
     let handler = move |result| ingress.handle_event(result);
 
-    let mut watcher = match notify::recommended_watcher(handler) {
-        Ok(watcher) => watcher,
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "native shared-directory watcher unavailable",
-            );
-            error_ingress.try_send_actions([MonitorAction::ScanRequired(Vec::new())]);
-            return Some(SharedDirMonitor {
-                watcher: None,
-                ingress: Some(error_ingress),
-                watched_roots: Vec::new(),
-                binding_ids: Arc::new(Vec::new()),
-                native_faulted,
-                consumer: tokio::spawn(run_consumer(action_rx, scan_required, stop_rx, apply)),
-                stop,
-            });
-        }
+    // Keep the subscription and its bounded consumer available for rearm
+    // when every watched volume is offline. No native thread is needed yet.
+    let watcher = if roots
+        .iter()
+        .any(|root| root.watch_enabled && root.accessible)
+    {
+        notify::recommended_watcher(handler)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "native shared-directory watcher unavailable");
+                error_ingress.try_send_actions([MonitorAction::ScanRequired(Vec::new())]);
+            })
+            .ok()
+    } else {
+        None
+    };
+    let Some(mut watcher) = watcher else {
+        return Some(SharedDirMonitor {
+            watcher: None,
+            ingress: Some(error_ingress),
+            watched_roots: Vec::new(),
+            binding_ids: Arc::new(Vec::new()),
+            native_faulted,
+            consumer: tokio::spawn(run_consumer(
+                action_rx,
+                scan_required,
+                stop_rx,
+                known_paths,
+                apply,
+            )),
+            stop,
+        });
     };
 
     let mut watched_roots = Vec::new();
@@ -604,7 +623,13 @@ where
     // Registration closes the unobserved interval before this subscription.
     // A scan already in flight must not acknowledge that interval accidentally.
     error_ingress.try_send_actions([MonitorAction::ScanRequired(watched_roots.clone())]);
-    let consumer = tokio::spawn(run_consumer(action_rx, scan_required, stop_rx, apply));
+    let consumer = tokio::spawn(run_consumer(
+        action_rx,
+        scan_required,
+        stop_rx,
+        known_paths,
+        apply,
+    ));
     Some(SharedDirMonitor {
         watcher: Some(watcher),
         ingress: Some(error_ingress),
@@ -639,6 +664,7 @@ async fn run_consumer<F, Fut>(
     mut action_rx: Receiver<MonitorAction>,
     scan_required: Arc<AtomicBool>,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    known_paths: Option<Arc<tokio::sync::Mutex<crate::core_state::CoreState>>>,
     apply: F,
 ) where
     F: Fn(MonitorAction) -> Fut + Send + 'static,
@@ -675,7 +701,23 @@ async fn run_consumer<F, Fut>(
             continue;
         }
 
-        for action in coalesce_actions(with_burst_loss(coalesce_actions(pending))) {
+        let mut actions = coalesce_actions(with_burst_loss(coalesce_actions(pending)));
+        if let Some(state) = &known_paths
+            && !*stop.borrow()
+            && actions
+                .windows(2)
+                .any(|pair| matches!(pair, [MonitorAction::Share(_), MonitorAction::Share(_)]))
+            && actions
+                .iter()
+                .any(|action| matches!(action, MonitorAction::ScanRequired(_)))
+        {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {},
+                state = state.lock() => fsevents::order_candidates(&mut actions, &state.monitor_shared_hashes),
+            }
+        }
+        for action in actions {
             if matches!(action, MonitorAction::ScanRequired(_)) {
                 apply(action).await;
             } else if !*stop.borrow() {
@@ -945,6 +987,7 @@ pub(crate) enum RootIoRequest {
         metadata: MetadataStore,
         epoch: u64,
         pending: HashSet<PathBuf>,
+        new_or_returning: HashSet<PathBuf>,
     },
     InspectDelivery(
         Vec<MetadataSharedDirectoryRoot>,
@@ -1042,30 +1085,40 @@ pub(crate) async fn run_root_io(
                 metadata,
                 epoch,
                 pending,
+                new_or_returning,
             } => {
                 let mut observation = RootAvailabilityObservation {
                     epoch,
                     roots: HashMap::new(),
+                    completions: HashMap::new(),
                     watched_rejoins: HashMap::new(),
                 };
                 for root in crate::shared_directories::consolidate_shared_directory_roots(roots) {
                     let native = long_path(&root.path);
                     let observed = native.is_dir();
+                    let pending = pending.contains(&root.path);
+                    let rejoin = root.watch_enabled && (!root.accessible || pending);
+                    // WHY: completion queries can wait for the metadata writer.
+                    // Capture each relevant revision once on this retained worker,
+                    // under the same observation epoch as the native probe.
                     if observed
-                        && root.watch_enabled
-                        && (!root.accessible || pending.contains(&root.path))
+                        && (rejoin || pending || new_or_returning.contains(&root.path))
                         && let Some(completion) =
                             metadata.shared_root_scan_completion(&root.path)?
-                        && let Some(directory) = native_directory_scan_identity(&native)
                     {
-                        observation.watched_rejoins.insert(
-                            root.path.clone(),
-                            WatchRejoin {
-                                completion,
-                                directory,
-                                health_epoch: epoch,
-                            },
-                        );
+                        observation
+                            .completions
+                            .insert(root.path.clone(), completion);
+                        if rejoin && let Some(directory) = native_directory_scan_identity(&native) {
+                            observation.watched_rejoins.insert(
+                                root.path.clone(),
+                                WatchRejoin {
+                                    completion,
+                                    directory,
+                                    health_epoch: epoch,
+                                },
+                            );
+                        }
                     }
                     observation.roots.insert(root.path, observed);
                 }
@@ -1109,6 +1162,7 @@ async fn monitored_file_fingerprint(
 pub(crate) struct RootAvailabilityObservation {
     epoch: u64,
     roots: HashMap<PathBuf, bool>,
+    completions: HashMap<PathBuf, (i64, i64)>,
     watched_rejoins: HashMap<PathBuf, WatchRejoin>,
 }
 
@@ -1116,15 +1170,21 @@ pub(crate) struct RootAvailabilityObservation {
 async fn root_availability_snapshot(
     core: &EmulebbCore,
 ) -> anyhow::Result<RootAvailabilityObservation> {
-    root_availability_snapshot_for(core, HashSet::new()).await
+    root_availability_snapshot_for(core, &HashMap::new(), HashSet::new()).await
 }
 
 async fn root_availability_snapshot_for(
     core: &EmulebbCore,
+    previous: &HashMap<PathBuf, bool>,
     pending: HashSet<PathBuf>,
 ) -> anyhow::Result<RootAvailabilityObservation> {
     let epoch = core.ed2k_transfers.root_observation_epoch().await;
     let roots = crate::shared_directories::root_descriptors(core).await?;
+    let new_or_returning = roots
+        .iter()
+        .filter(|root| previous.get(&root.path) != Some(&true))
+        .map(|root| root.path.clone())
+        .collect();
     let RootIoResult::Availability(observation) = run_root_io(
         core,
         RootIoRequest::Availability {
@@ -1132,6 +1192,7 @@ async fn root_availability_snapshot_for(
             metadata: core.metadata_store.clone(),
             epoch,
             pending,
+            new_or_returning,
         },
     )
     .await?
@@ -1184,7 +1245,8 @@ async fn reconcile_root_availability(
     allow_recovery_scan: bool,
 ) -> anyhow::Result<()> {
     let observation =
-        root_availability_snapshot_for(core, pending_rejoin.keys().cloned().collect()).await?;
+        root_availability_snapshot_for(core, previous, pending_rejoin.keys().cloned().collect())
+            .await?;
     apply_root_availability(
         core,
         observation,
@@ -1205,6 +1267,7 @@ async fn apply_root_availability(
     let RootAvailabilityObservation {
         epoch,
         roots: current,
+        completions,
         watched_rejoins,
     } = observation;
     let changed = current
@@ -1268,10 +1331,7 @@ async fn apply_root_availability(
     let mut next_pending = pending_rejoin.clone();
     for (path, accessible) in &changed {
         if *accessible {
-            next_pending.insert(
-                path.clone(),
-                core.metadata_store.shared_root_scan_completion(path)?,
-            );
+            next_pending.insert(path.clone(), completions.get(path).copied());
         } else {
             next_pending.remove(path);
         }
@@ -1280,7 +1340,7 @@ async fn apply_root_availability(
     if !core.shared_reload_running.load(Ordering::Acquire) {
         let mut scanned = Vec::new();
         for (path, baseline) in &next_pending {
-            let completion = core.metadata_store.shared_root_scan_completion(path)?;
+            let completion = completions.get(path).copied();
             if matches!(completion, Some((_, revision)) if revision > 0) && completion != *baseline
             {
                 scanned.push(path.clone());
@@ -1487,7 +1547,15 @@ async fn reconcile_invalidated_shared_source(
     {
         Ok(share) => {
             if let Some(fingerprint) = source_fingerprint.as_ref() {
-                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
+                match admit_verified_path(
+                    core,
+                    &key,
+                    fingerprint,
+                    &share.hash,
+                    AdmissionSource::Watch,
+                )
+                .await
+                {
                     Ok(VerifiedPathAdmission::Ignored) => {
                         return finish_unavailable_invalidated_source(core, invalidation, &key)
                             .await;
@@ -1585,14 +1653,28 @@ async fn stale_hash_is_still_present(core: &EmulebbCore, file_hash: &str) -> any
         .is_some())
 }
 
-pub(crate) async fn admit_monitored_path(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionSource {
+    Watch,
+    InitialScan,
+    Delivery,
+}
+
+pub(crate) async fn admit_initial_path(
     core: &EmulebbCore,
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
 ) -> anyhow::Result<bool> {
     Ok(matches!(
-        admit_verified_path(core, path, fingerprint, file_hash, false).await?,
+        admit_verified_path(
+            core,
+            path,
+            fingerprint,
+            file_hash,
+            AdmissionSource::InitialScan
+        )
+        .await?,
         VerifiedPathAdmission::Admitted
     ))
 }
@@ -1648,7 +1730,14 @@ pub(crate) async fn admit_delivered_path(
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
 ) -> anyhow::Result<VerifiedPathAdmission> {
-    admit_verified_path(core, path, fingerprint, file_hash, true).await
+    admit_verified_path(
+        core,
+        path,
+        fingerprint,
+        file_hash,
+        AdmissionSource::Delivery,
+    )
+    .await
 }
 
 async fn admit_verified_path(
@@ -1656,9 +1745,20 @@ async fn admit_verified_path(
     path: &Path,
     fingerprint: &NativeFileFingerprint,
     file_hash: &str,
-    is_delivery: bool,
+    source: AdmissionSource,
 ) -> anyhow::Result<VerifiedPathAdmission> {
-    let metadata = tokio::fs::metadata(long_path(path)).await?;
+    let is_delivery = source == AdmissionSource::Delivery;
+    let metadata = match tokio::fs::metadata(long_path(path)).await {
+        Ok(metadata) => metadata,
+        Err(error)
+            if source == AdmissionSource::InitialScan
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            // A vanished candidate must not suppress the exhaustive walk.
+            return Ok(VerifiedPathAdmission::Ineligible);
+        }
+        Err(error) => return Err(error.into()),
+    };
     for _ in 0..16 {
         let policy = load_shared_file_ignore_policy(core)?;
         if policy.should_ignore(path, &metadata) {
@@ -1698,10 +1798,23 @@ async fn admit_verified_path(
         let RootIoResult::Inspected(roots) = run_root_io(core, request).await? else {
             unreachable!()
         };
+        if source == AdmissionSource::InitialScan
+            && !monitored_file_fingerprint(core, path)
+                .await
+                .is_some_and(|fresh| fingerprint.safely_matches(&fresh))
+        {
+            return Ok(VerifiedPathAdmission::Ineligible);
+        }
         let mut admitted = false;
         let mut retry = false;
         for (root, observed) in roots {
-            if !root.shareable || !observed || (!root.accessible && !is_delivery) {
+            // Startup clears cached health. The first cohort can finish before
+            // the first health tick. Require a fresh directory and file probe
+            // plus normal SQL accessibility. Only delivery may restore a root.
+            if !root.shareable
+                || !observed
+                || (!root.accessible && source == AdmissionSource::Watch)
+            {
                 continue;
             }
             let root_path = &root.path;
@@ -1862,9 +1975,11 @@ fn publish_watch_coverage(
     bindings: &[(PathBuf, i64)],
     monitor: Option<&SharedDirMonitor>,
 ) {
+    // An offline subscription still owns its immutable ID. Its first
+    // healthy observation must restore recursive coverage before scanning.
     let eligible = roots
         .iter()
-        .filter(|root| root.watch_enabled && root.accessible)
+        .filter(|root| root.watch_enabled)
         .map(|root| monitor_shared_key(&root.path))
         .collect::<HashSet<_>>();
     let watched = monitor
@@ -1985,9 +2100,11 @@ async fn replace_shared_directory_watch(
 
     let root_ids = Arc::clone(&binding_ids);
     let applier = core.clone();
+    let known_paths = cfg!(target_os = "macos").then(|| Arc::clone(&core.state));
     let registered = tokio::task::spawn_blocking(move || {
         let monitor = start_monitor_with_registration(
             &roots,
+            known_paths,
             move |action| {
                 let applier = applier.clone();
                 let root_ids = Arc::clone(&root_ids);
@@ -2040,12 +2157,11 @@ async fn apply_monitor_action(core: &EmulebbCore, roots: &[(PathBuf, i64)], acti
         Some(core.shared_reload_gate.lock().await)
     };
     let loss = match action {
-        MonitorAction::Share(path) => auto_share_monitored_path(core, &path)
-            .await
-            .then(|| vec![path]),
-        MonitorAction::Remove(path) => {
-            auto_unshare_monitored_path(core, &path).await;
-            None
+        // Removal is a hint. A new file may already be present at this path.
+        MonitorAction::Share(path) | MonitorAction::Remove(path) => {
+            auto_share_monitored_path(core, &path)
+                .await
+                .then(|| vec![path])
         }
         MonitorAction::Rename { from, to } => auto_relocate_monitored_path(core, &from, &to)
             .await
@@ -2059,151 +2175,6 @@ async fn apply_monitor_action(core: &EmulebbCore, roots: &[(PathBuf, i64)], acti
         core.shared_monitor_fault.store(true, Ordering::Release);
         tracing::warn!(%error, "failed to persist watcher loss; explicit scan required");
     }
-}
-
-/// Relocate an already-shared source after a paired filesystem rename.
-///
-/// Renaming a 100k-file library cohort must be metadata-only: unshare + ingest
-/// would reread unchanged payload bytes, churn the catalog, and briefly make the
-/// file unavailable. If the native fingerprint changed during the move, relocate first and
-/// then let the regular share path rehash exactly once from the destination.
-/// Returns true for a directory destination whose descendants require a scan.
-async fn auto_relocate_monitored_path(core: &EmulebbCore, from: &Path, to: &Path) -> bool {
-    // WHY: expanding a paired rename into Remove + Share globally unshares the
-    // hash, rereads unchanged content, and leaves stale source rows when a large
-    // burst outruns the serial consumer. Preserve the source identity atomically.
-    let old_key = monitor_shared_key(from);
-    let new_key = monitor_shared_key(to);
-    let previous = core
-        .state
-        .lock()
-        .await
-        .monitor_shared_hashes
-        .get(&old_key)
-        .cloned();
-    let Some(previous) = previous else {
-        return auto_share_monitored_path(core, to).await;
-    };
-    let metadata = match tokio::fs::metadata(&new_key).await {
-        Ok(metadata) if metadata.is_file() => metadata,
-        Ok(metadata) if metadata.is_dir() => {
-            auto_unshare_monitored_path(core, from).await;
-            return true;
-        }
-        _ => {
-            auto_unshare_monitored_path(core, from).await;
-            return false;
-        }
-    };
-    match load_shared_file_ignore_policy(core) {
-        Ok(policy) if policy.should_ignore(&new_key, &metadata) => {
-            auto_unshare_monitored_path(core, from).await;
-            return false;
-        }
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(
-                path = %to.display(),
-                error = %error,
-                "failed to load shared-file exclusions for monitored rename",
-            );
-            return false;
-        }
-    }
-    let source_fingerprint = monitored_file_fingerprint(core, &new_key).await;
-    let identity_unchanged = previous
-        .source_fingerprint
-        .as_ref()
-        .zip(source_fingerprint.as_ref())
-        .is_some_and(|(stored, current)| stored.safely_matches(current));
-    if !identity_unchanged {
-        auto_unshare_monitored_path(core, from).await;
-        return auto_share_monitored_path(core, to).await;
-    }
-    let Some(fingerprint) = source_fingerprint.as_ref() else {
-        return false;
-    };
-    let metadata = core.metadata_store.clone();
-    let new_path = new_key.clone();
-    let hash = previous.hash.clone();
-    let cached_fingerprint = fingerprint.clone();
-    let cache_result = tokio::task::spawn_blocking(move || {
-        if !emulebb_ed2k::ed2k_transfer::DownloadStorageExclusions::new(&metadata)?
-            .verifies_public_file(&new_path, &cached_fingerprint)?
-        {
-            return Ok(false);
-        }
-        let existing = metadata
-            .reusable_local_file_by_identity(&cached_fingerprint)?
-            .context("renamed source has no matching verified identity evidence")?;
-        anyhow::ensure!(
-            existing.file_hash == hash,
-            "renamed source identity belongs to different content"
-        );
-        let evidence = emulebb_metadata::NativeFileIdentityEvidence::new(
-            cached_fingerprint.identity,
-            existing.secondary_identity,
-        )?;
-        metadata.upsert_local_file_instance(&new_path, &hash, &cached_fingerprint, evidence)?;
-        Ok::<_, anyhow::Error>(true)
-    })
-    .await;
-    match cache_result {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => {
-            auto_unshare_monitored_path(core, from).await;
-            return false;
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(from = %from.display(), to = %to.display(), %error, "failed to cache renamed shared path");
-            return false;
-        }
-        Err(error) => {
-            tracing::warn!(from = %from.display(), to = %to.display(), %error, "renamed shared path cache task panicked");
-            return false;
-        }
-    }
-    match admit_verified_path(core, &new_key, fingerprint, &previous.hash, false).await {
-        Ok(VerifiedPathAdmission::Admitted) => {
-            if let Err(error) = core
-                .ed2k_transfers
-                .withdraw_monitored_shared_path(&previous.hash, &old_key)
-                .await
-            {
-                tracing::warn!(from = %from.display(), %error, "failed to withdraw renamed old path");
-                return false;
-            }
-            let current_hash = previous.hash.clone();
-            let mut state = core.state.lock().await;
-            state.monitor_shared_hashes.remove(&old_key);
-            state.monitor_shared_hashes.insert(
-                new_key,
-                crate::core_state::MonitoredSharedFile {
-                    hash: previous.hash,
-                    source_fingerprint,
-                },
-            );
-            drop(state);
-            if let Err(error) = core
-                .ed2k_transfers
-                .refresh_shared_catalog_entry(&current_hash)
-                .await
-            {
-                tracing::warn!(%error, "failed to refresh catalog after monitored rename");
-            }
-        }
-        Ok(
-            VerifiedPathAdmission::Ignored
-            | VerifiedPathAdmission::OutsideRoots
-            | VerifiedPathAdmission::Ineligible,
-        ) => {
-            auto_unshare_monitored_path(core, from).await;
-        }
-        Err(error) => {
-            tracing::warn!(from = %from.display(), to = %to.display(), %error, "failed to admit renamed shared path")
-        }
-    }
-    false
 }
 
 /// Stop the live shared-directory monitor (if running). Idempotent.
@@ -2263,224 +2234,6 @@ async fn stop_monitor_locked(core: &EmulebbCore) -> anyhow::Result<()> {
         anyhow::bail!("shared monitor consumer failed during a prior rebuild");
     }
     Ok(())
-}
-
-/// Auto-share a file picked up by the live monitor. Goes through the same ingest
-/// path as a manual share (MD4/AICH/catalog consistent), then records the
-/// source-path -> hash mapping so a later remove can resolve it. Re-sharing an
-/// already-shared identical file is cheap/idempotent. A vanished/unreadable file
-/// (settled then disappeared) is logged and skipped, not propagated.
-/// Returns true when the existing metadata read discovers a directory event.
-async fn auto_share_monitored_path(core: &EmulebbCore, path: &Path) -> bool {
-    let key = monitor_shared_key(path);
-    match tokio::fs::metadata(&key).await {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(metadata) if metadata.is_dir() => {
-            auto_unshare_monitored_path(core, path).await;
-            return true;
-        }
-        // Windows can report an ambiguous rename/modify event for a path that
-        // has already disappeared. Reconcile it as a removal so the old hash is
-        // not left offered until a manual reload. Other non-file types cannot
-        // contribute a verified file entry.
-        Ok(_) => {
-            auto_unshare_monitored_path(core, path).await;
-            return false;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            auto_unshare_monitored_path(core, path).await;
-            return false;
-        }
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to stat monitored file (skipping)",
-            );
-            return false;
-        }
-    }
-    let source_fingerprint = monitored_file_fingerprint(core, &key).await;
-    let previous = core
-        .state
-        .lock()
-        .await
-        .monitor_shared_hashes
-        .get(&key)
-        .cloned();
-    if previous.as_ref().is_some_and(|entry| {
-        entry
-            .source_fingerprint
-            .as_ref()
-            .zip(source_fingerprint.as_ref())
-            .is_some_and(|(stored, current)| stored.safely_matches(current))
-    }) {
-        // Another event in the same logical write burst already ingested this
-        // settled identity. A stat is enough; do not re-read the payload.
-        return false;
-    }
-    // WHY: an unpaired destination event is a common Windows rename shape.
-    // Reuse a vanished path's verified native identity before starting a full
-    // MD4/AICH pass, while a still-present hard link remains an independent path.
-    let prior_paths = core
-        .state
-        .lock()
-        .await
-        .monitor_shared_hashes
-        .iter()
-        .filter(|(old_path, entry)| {
-            old_path.as_path() != key.as_path()
-                && entry
-                    .source_fingerprint
-                    .as_ref()
-                    .zip(source_fingerprint.as_ref())
-                    .is_some_and(|(stored, current)| stored.safely_matches(current))
-        })
-        .map(|(old_path, _)| old_path.clone())
-        .collect::<Vec<_>>();
-    for old_path in prior_paths {
-        if tokio::fs::symlink_metadata(&old_path)
-            .await
-            .is_ok_and(|metadata| metadata.file_type().is_file())
-        {
-            continue;
-        }
-        if Box::pin(auto_relocate_monitored_path(core, &old_path, &key)).await {
-            return true;
-        }
-        if core
-            .metadata_store
-            .local_file_has_root_membership(&key)
-            .unwrap_or(false)
-        {
-            return false;
-        }
-    }
-    match core
-        .share_native_local_file_with_progress(path, None, None)
-        .await
-    {
-        Ok(share) => {
-            let admitted = if let Some(fingerprint) = source_fingerprint.as_ref() {
-                match admit_verified_path(core, &key, fingerprint, &share.hash, false).await {
-                    Ok(VerifiedPathAdmission::Admitted) => true,
-                    Ok(VerifiedPathAdmission::OutsideRoots | VerifiedPathAdmission::Ineligible) => {
-                        false
-                    }
-                    Ok(VerifiedPathAdmission::Ignored) => {
-                        auto_unshare_monitored_path(core, path).await;
-                        return false;
-                    }
-                    Err(error) => {
-                        tracing::warn!(path = %key.display(), %error, "failed to admit monitored shared file");
-                        return false;
-                    }
-                }
-            } else {
-                false
-            };
-            let replaced = register_monitor_shared_hash(
-                core,
-                key.clone(),
-                &share.hash,
-                source_fingerprint.clone(),
-            )
-            .await;
-            if admitted {
-                // WHY: Windows can report only a destination Share for a rename.
-                // Retire vanished paths for this hash so the deterministic first
-                // eligible filename cannot keep advertising the old name.
-                let aliases = core
-                    .state
-                    .lock()
-                    .await
-                    .monitor_shared_hashes
-                    .iter()
-                    .filter(|(path, entry)| {
-                        path.as_path() != key.as_path()
-                            && entry.hash.eq_ignore_ascii_case(&share.hash)
-                    })
-                    .map(|(path, _)| path.clone())
-                    .collect::<Vec<_>>();
-                for alias in aliases {
-                    if !tokio::fs::symlink_metadata(&alias)
-                        .await
-                        .is_ok_and(|metadata| metadata.file_type().is_file())
-                    {
-                        auto_unshare_monitored_path(core, &alias).await;
-                    }
-                }
-            }
-            if let Some(replaced) = replaced
-                && !replaced.hash.eq_ignore_ascii_case(&share.hash)
-            {
-                let old_hash_still_referenced = core
-                    .state
-                    .lock()
-                    .await
-                    .monitor_shared_hashes
-                    .values()
-                    .any(|entry| entry.hash.eq_ignore_ascii_case(&replaced.hash));
-                if !old_hash_still_referenced {
-                    forget_stale_shares(core, &[replaced.hash], &share.hash).await;
-                }
-            }
-            tracing::debug!(path = %path.display(), hash = %share.hash, "auto-shared monitored file");
-        }
-        Err(error) if error.is::<SharePathIgnored>() => {
-            auto_unshare_monitored_path(core, path).await
-        }
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to auto-share monitored file (skipping)",
-            );
-        }
-    }
-    false
-}
-
-/// Auto-remove a file the live monitor saw removed / renamed away. The file is
-/// already gone (cannot be re-hashed), so we resolve the catalog hash from the
-/// `monitor_shared_hashes` source-path -> hash map and drop it via the existing
-/// un-share catalog path. That map is populated both here at auto-share time AND
-/// by the startup reload (see `reload_shared_directories`), so a file shared by
-/// the initial reload is de-offered/de-published on delete exactly like one the
-/// live monitor added. A path we never shared is a no-op.
-async fn auto_unshare_monitored_path(core: &EmulebbCore, path: &Path) {
-    let shared_file = {
-        let mut state = core.state.lock().await;
-        state
-            .monitor_shared_hashes
-            .remove(&monitor_shared_key(path))
-    };
-    let Some(shared_file) = shared_file else {
-        return;
-    };
-    let hash = shared_file.hash;
-    let key = monitor_shared_key(path);
-    let withdrawn = core
-        .ed2k_transfers
-        .withdraw_monitored_shared_path(&hash, &key)
-        .await;
-    match withdrawn {
-        Ok(_) => {
-            if let Err(error) = core
-                .ed2k_transfers
-                .refresh_shared_catalog_entry(&hash)
-                .await
-            {
-                tracing::warn!(path = %path.display(), %hash, %error, "failed to refresh catalog after monitored removal");
-            } else {
-                core.queue_ed2k_shared_catalog_publish();
-                tracing::debug!(path = %path.display(), %hash, "withdrew monitored shared path");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %hash, %error, "failed to withdraw monitored path")
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2972,6 +2725,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let cached = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::task::yield_now().await;
+            core.status().await;
+            core.shared_directories().await
+        })
+        .await
+        .unwrap();
+        assert_eq!(cached.roots.len(), 1);
+        assert!(cached.roots[0].accessible);
         first.abort();
         let _ = first.await;
         assert!(core.shared_root_snapshot.lock().await.is_some());
@@ -2987,6 +2749,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(observed.roots.values().any(|accessible| *accessible));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn availability_publication_uses_cached_completion_while_sql_is_busy() {
+        let core =
+            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
+                .unwrap();
+        let scratch = crate::rust_test_tmp_root();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let root = scratch.join(format!("root-completion-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        configure_test_shared_root(&core, &root).await;
+        let completion = core
+            .metadata_store
+            .shared_root_scan_completion(&root)
+            .unwrap()
+            .unwrap();
+        let observed = root_availability_snapshot(&core).await.unwrap();
+        let store = core.metadata_store.clone();
+        let (entered, locked) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            store.with_library_sharing_policy(&"ff".repeat(16), |_| {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        locked.await.unwrap();
+        let mut previous = HashMap::new();
+        let mut pending = HashMap::new();
+        apply_root_availability(&core, observed, &mut previous, &mut pending, false)
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+        assert_eq!(previous.get(&root), Some(&true));
+        assert_eq!(pending.get(&root), Some(&Some(completion)));
+        let unchanged = root_availability_snapshot_for(&core, &previous, HashSet::new())
+            .await
+            .unwrap();
+        assert!(!unchanged.completions.contains_key(&root));
+        let tracked =
+            root_availability_snapshot_for(&core, &previous, HashSet::from([root.clone()]))
+                .await
+                .unwrap();
+        assert_eq!(tracked.completions.get(&root), Some(&completion));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -3224,7 +3035,7 @@ mod tests {
         );
     }
 
-    async fn configure_test_shared_root(core: &EmulebbCore, root: &Path) {
+    pub(super) async fn configure_test_shared_root(core: &EmulebbCore, root: &Path) {
         core.state.lock().await.shared_directories = vec![MetadataSharedDirectoryRoot {
             path: root.to_path_buf(),
             watch_enabled: false,
@@ -3392,7 +3203,7 @@ mod tests {
         ingress.try_send_actions([share("/root/busy.bin"), loss_notice(&["/root/changed.bin"])]);
         let signal = Arc::clone(&started);
         let sink = Arc::clone(&applied);
-        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, move |action| {
+        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, None, move |action| {
             let signal = Arc::clone(&signal);
             let sink = Arc::clone(&sink);
             async move {
@@ -3426,7 +3237,7 @@ mod tests {
         drop(ingress);
         let applied = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&applied);
-        run_consumer(rx, required, stop_rx, move |action| {
+        run_consumer(rx, required, stop_rx, None, move |action| {
             let sink = Arc::clone(&sink);
             async move {
                 sink.lock().unwrap().push(action);
@@ -3808,12 +3619,18 @@ mod tests {
         drop(ingress);
         let sink = Arc::clone(&applied);
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
-        let consumer = tokio::spawn(run_consumer(rx, scan_required, stop_rx, move |action| {
-            let sink = Arc::clone(&sink);
-            async move {
-                sink.lock().unwrap().push(action);
-            }
-        }));
+        let consumer = tokio::spawn(run_consumer(
+            rx,
+            scan_required,
+            stop_rx,
+            None,
+            move |action| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(action);
+                }
+            },
+        ));
         consumer.await.unwrap();
         Arc::try_unwrap(applied).unwrap().into_inner().unwrap()
     }
@@ -3883,20 +3700,26 @@ mod tests {
         let started = Arc::clone(&loss_started);
         let release = Arc::clone(&release_loss);
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
-        let consumer = tokio::spawn(run_consumer(rx, scan_required, stop_rx, move |action| {
-            let sink = Arc::clone(&sink);
-            let count = Arc::clone(&count);
-            let started = Arc::clone(&started);
-            let release = Arc::clone(&release);
-            async move {
-                sink.lock().unwrap().push(action.clone());
-                if matches!(action, MonitorAction::ScanRequired(_)) {
-                    count.fetch_add(1, Ordering::AcqRel);
-                    started.notify_one();
-                    release.notified().await;
+        let consumer = tokio::spawn(run_consumer(
+            rx,
+            scan_required,
+            stop_rx,
+            None,
+            move |action| {
+                let sink = Arc::clone(&sink);
+                let count = Arc::clone(&count);
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                async move {
+                    sink.lock().unwrap().push(action.clone());
+                    if matches!(action, MonitorAction::ScanRequired(_)) {
+                        count.fetch_add(1, Ordering::AcqRel);
+                        started.notify_one();
+                        release.notified().await;
+                    }
                 }
-            }
-        }));
+            },
+        ));
 
         tokio::time::timeout(Duration::from_secs(1), loss_started.notified())
             .await
@@ -3948,7 +3771,7 @@ mod tests {
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
         let (applied, mut observed) = tokio::sync::mpsc::unbounded_channel();
         ingress.try_send_actions([share("/root/sample.bin")]);
-        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, move |action| {
+        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, None, move |action| {
             let applied = applied.clone();
             async move {
                 applied.send(action).unwrap();
@@ -3973,7 +3796,7 @@ mod tests {
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let (applied, mut observed) = tokio::sync::mpsc::unbounded_channel();
         ingress.try_send_actions([share("/root/sample.bin")]);
-        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, move |action| {
+        let consumer = tokio::spawn(run_consumer(rx, required, stop_rx, None, move |action| {
             let applied = applied.clone();
             async move {
                 applied.send(action).unwrap();
@@ -4046,7 +3869,7 @@ mod tests {
         // Operator deletes the startup-shared file at runtime; the live monitor
         // reports a Remove for the (now-gone) path.
         std::fs::remove_file(&source).unwrap();
-        auto_unshare_monitored_path(&core, &source).await;
+        path_changes::auto_unshare_monitored_path(&core, &source).await;
 
         assert_eq!(
             core.ed2k_transfers.shared_catalog_count().await,
@@ -4500,117 +4323,5 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
-    }
-
-    #[tokio::test]
-    async fn monitored_rename_relocates_source_without_rehash_or_duplicate_row() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "emulebb-monitor-rename-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed),
-        ));
-        let renamed_dir = root.join("renamed");
-        std::fs::create_dir_all(&renamed_dir).unwrap();
-        let source = root.join("Before.bin");
-        let destination = renamed_dir.join("After.bin");
-        std::fs::write(&source, b"rename preserves this payload").unwrap();
-
-        let core =
-            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
-                .unwrap();
-        configure_test_shared_root(&core, &root).await;
-        auto_share_monitored_path(&core, &source).await;
-        let hash = core.shares().await[0].hash.clone();
-        std::fs::rename(&source, &destination).unwrap();
-
-        assert!(!auto_relocate_monitored_path(&core, &source, &destination).await);
-
-        assert!(
-            core.metadata_store
-                .local_file_instance(&monitor_shared_key(&destination))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            core.metadata_store
-                .local_file_has_root_membership(&monitor_shared_key(&destination))
-                .unwrap()
-        );
-        assert_eq!(
-            core.metadata_store.active_shared_content_count().unwrap(),
-            1
-        );
-        let shares = core.shares().await;
-        assert_eq!(shares.len(), 1);
-        assert_eq!(shares[0].hash, hash);
-        assert_eq!(shares[0].name, "After.bin");
-        assert_eq!(shares[0].path, destination.display().to_string(),);
-        assert_eq!(core.metadata_store.table_count("known_files").unwrap(), 1);
-        assert_eq!(
-            core.metadata_store
-                .table_count("local_file_instances")
-                .unwrap(),
-            2
-        );
-        let state = core.state.lock().await;
-        assert!(
-            !state
-                .monitor_shared_hashes
-                .contains_key(&monitor_shared_key(&source))
-        );
-        assert_eq!(
-            state
-                .monitor_shared_hashes
-                .get(&monitor_shared_key(&destination))
-                .map(|entry| entry.hash.as_str()),
-            Some(hash.as_str()),
-        );
-        drop(state);
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[tokio::test]
-    async fn monitored_rename_keeps_a_new_file_at_the_old_path() {
-        let root = crate::unique_runtime_dir("monitor-rename-reused-path");
-        std::fs::create_dir_all(&root).unwrap();
-        let source = root.join("A.bin");
-        let destination = root.join("B.bin");
-        std::fs::write(&source, b"old payload").unwrap();
-
-        let core =
-            EmulebbCore::new_in_memory("test", emulebb_index::FileIndex::in_memory().unwrap())
-                .unwrap();
-        configure_test_shared_root(&core, &root).await;
-        auto_share_monitored_path(&core, &source).await;
-        let old_hash = core.shares().await[0].hash.clone();
-
-        std::fs::rename(&source, &destination).unwrap();
-        std::fs::write(&source, b"new payload at the original path").unwrap();
-        for action in coalesce_actions(vec![
-            MonitorAction::Rename {
-                from: source.clone(),
-                to: destination.clone(),
-            },
-            MonitorAction::Share(source.clone()),
-        ]) {
-            apply_monitor_action(&core, &[], action).await;
-        }
-
-        let shares = core.shares().await;
-        assert_eq!(shares.len(), 2);
-        let original_path = shares.iter().find(|item| item.name == "A.bin").unwrap();
-        let renamed_path = shares.iter().find(|item| item.name == "B.bin").unwrap();
-        assert_ne!(original_path.hash, old_hash);
-        assert_eq!(renamed_path.hash, old_hash);
-        for path in [&source, &destination] {
-            assert!(
-                core.metadata_store
-                    .local_file_has_root_membership(&monitor_shared_key(path))
-                    .unwrap()
-            );
-        }
-        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -34,6 +34,8 @@ pub(crate) mod server_tcp {
     pub(crate) const SERVER_TCP_FLAG_TYPETAGINTEGER: u32 = 0x0000_0080;
     pub(crate) const SERVER_TCP_FLAG_LARGEFILES: u32 = 0x0000_0100;
     pub(crate) const SERVER_TCP_FLAG_TCPOBFUSCATION: u32 = 0x0000_0400;
+    /// eNode-go TCP IDCHANGE. Only bit 23 advertises the IPv4 listener check.
+    pub(crate) const SERVER_TCP_FLAG_FIREWALL_RECHECK: u32 = 0x0080_0000;
 }
 
 /// Server capabilities in the UDP status reply and ST_UDPFLAGS server metadata.

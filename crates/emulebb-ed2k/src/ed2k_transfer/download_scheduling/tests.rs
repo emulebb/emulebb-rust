@@ -7,18 +7,18 @@ use std::{sync::Arc, time::Duration};
 async fn yield_request_rechecks_protection_progress_and_current_execution() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Arc::new(Ed2kTransferRuntime::load_or_create(root.path()).unwrap());
-    let job = admit_download_job(
-        &runtime,
-        Ed2kHash([0x73; 16]),
-        "yield.bin".into(),
-        3 * ED2K_PART_SIZE,
-    );
+    let hash = Ed2kHash([0x73; 16]);
+    let job = admit_download_job(&runtime, hash, "yield.bin".into(), 3 * ED2K_PART_SIZE);
+    assert!(!runtime.can_borrow_download_peer(job.token, hash));
     assert!(!runtime.request_download_yield(job.token, 0).await.unwrap());
     drop(runtime.ensure_job(&job).await.unwrap());
     let stale = JobToken {
         generation: job.token.generation + 1,
         ..job.token
     };
+    assert!(runtime.can_borrow_download_peer(job.token, hash));
+    assert!(!runtime.can_borrow_download_peer(stale, hash));
+    assert!(!runtime.can_borrow_download_peer(job.token, Ed2kHash([0x74; 16])));
     assert!(!runtime.request_download_yield(stale, 0).await.unwrap());
     assert!(runtime.note_download_source_part_bitmap(
         job.token,
@@ -47,6 +47,7 @@ async fn yield_request_rechecks_protection_progress_and_current_execution() {
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert!(
         !runtime.request_download_yield(job.token, 0).await.unwrap(),
@@ -66,6 +67,7 @@ async fn yield_request_rechecks_protection_progress_and_current_execution() {
     );
     assert!(runtime.request_download_yield(job.token, 17).await.unwrap());
     assert!(runtime.download_yield_requested(job.token));
+    assert!(!runtime.can_borrow_download_peer(job.token, hash));
     assert!(
         runtime
             .lease_next_download_block(
@@ -78,6 +80,7 @@ async fn yield_request_rechecks_protection_progress_and_current_execution() {
             )
             .await
             .unwrap()
+            .into_lease()
             .is_none()
     );
     assert_eq!(
@@ -103,6 +106,7 @@ async fn yield_request_rechecks_protection_progress_and_current_execution() {
         .await
         .unwrap();
     assert!(!runtime.download_yield_requested(job.token));
+    assert!(!runtime.can_borrow_download_peer(job.token, hash));
     runtime.local_mutations.seal_and_drain().await.unwrap();
 }
 
@@ -139,6 +143,9 @@ async fn scheduling_read_never_hydrates_waiting_jobs_and_refuses_a_busy_io_gate(
         refused.downcast_ref::<LocalMutationError>(),
         Some(LocalMutationError::Busy)
     ));
+    // The target does not give up a slot. Its exact execution and yield
+    // state stay available while the donor's ranking read would be busy.
+    assert!(runtime.can_borrow_download_peer(job.token, Ed2kHash([0x71; 16])));
     drop(held);
     let snapshot = runtime
         .download_scheduling_state(job.token)
@@ -161,6 +168,8 @@ async fn scheduling_read_never_hydrates_waiting_jobs_and_refuses_a_busy_io_gate(
             .unwrap()
             .is_none()
     );
+    runtime.record_unavailable_storage(job.token);
+    assert!(!runtime.can_borrow_download_peer(job.token, Ed2kHash([0x71; 16])));
     runtime.local_mutations.seal_and_drain().await.unwrap();
 }
 
@@ -177,14 +186,18 @@ async fn scheduling_protection_uses_current_reporters_progress_and_endgame_at_fu
     drop(runtime.ensure_job(&job).await.unwrap());
     let now = Instant::now();
     for (last, identity) in [(1, [1; 16]), (2, [1; 16])] {
-        assert!(runtime.note_download_source_part_bitmap_at(
-            job.token,
-            format!("192.0.2.{last}:4662").parse().unwrap(),
-            Some(identity),
-            None,
-            vec![true, false, false],
-            now
-        ));
+        assert!(
+            runtime.note_download_source_part_bitmap_at(
+                job.token,
+                format!("192.0.2.{last}:4662")
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+                Some(identity),
+                None,
+                vec![true, false, false],
+                now
+            )
+        );
     }
     assert!(
         !runtime
@@ -205,6 +218,7 @@ async fn scheduling_protection_uses_current_reporters_progress_and_endgame_at_fu
         )
         .await
         .unwrap()
+        .into_lease()
         .unwrap();
     assert!(
         runtime
@@ -216,7 +230,7 @@ async fn scheduling_protection_uses_current_reporters_progress_and_endgame_at_fu
     );
     assert!(runtime.note_download_source_part_bitmap_at(
         job.token,
-        "192.0.2.3:4662".parse().unwrap(),
+        "192.0.2.3:4662".parse::<std::net::SocketAddr>().unwrap(),
         Some([2; 16]),
         None,
         vec![true, false, false],

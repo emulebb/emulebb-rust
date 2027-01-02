@@ -445,6 +445,7 @@ async fn a4af_switch_requests_two_files_on_one_peer_connection() {
             &primary_hash,
             primary_size,
             false,
+            true,
         );
         stream
             .write_all(&encode_file_req_ans_nofil(&primary_hash))
@@ -458,6 +459,7 @@ async fn a4af_switch_requests_two_files_on_one_peer_connection() {
             &alternate_hash,
             alternate_size,
             true,
+            false, // The first bundle already spent this peer's SX2 interval.
         );
         stream
             .write_all(&encode_file_req_ans_nofil(&alternate_hash))
@@ -570,7 +572,13 @@ async fn legacy_peer_without_aich_support_does_not_receive_aich_hash_request() {
         assert_eq!(secure_ident_probe[5], OP_SECIDENTSTATE);
 
         let startup_request = read_packet(&mut stream).await;
-        assert_legacy_multipacket_omits_aich_request(&startup_request, &file_hash, file_size, true);
+        assert_legacy_multipacket_omits_aich_request(
+            &startup_request,
+            &file_hash,
+            file_size,
+            true,
+            true,
+        );
         stream
             .write_all(&encode_file_req_ans_nofil(&file_hash))
             .await
@@ -660,6 +668,7 @@ fn assert_legacy_multipacket_omits_aich_request(
     file_hash: &Ed2kHash,
     file_size: u64,
     expect_set_req_file_id: bool,
+    expect_source_request: bool,
 ) {
     assert_eq!(packet[0], OP_EMULEPROT);
     assert_eq!(packet[5], OP_MULTIPACKET_EXT);
@@ -690,6 +699,7 @@ fn assert_legacy_multipacket_omits_aich_request(
                 saw_set_req_file_id = true;
             }
             OP_REQUESTSOURCES2 => {
+                assert!(!saw_request_sources2, "duplicate SX2 sub-request");
                 assert_eq!(&remaining[..3], &encode_request_sources2_subpayload());
                 remaining = &remaining[3..];
                 saw_request_sources2 = true;
@@ -700,5 +710,5 @@ fn assert_legacy_multipacket_omits_aich_request(
     }
     assert!(saw_request_filename);
     assert_eq!(saw_set_req_file_id, expect_set_req_file_id);
-    assert!(saw_request_sources2);
+    assert_eq!(saw_request_sources2, expect_source_request);
 }

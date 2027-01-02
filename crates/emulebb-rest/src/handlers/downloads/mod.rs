@@ -144,6 +144,7 @@ pub(crate) async fn update_download(
         Err(error) => match error.downcast_ref::<DownloadPatchError>() {
             Some(
                 DownloadPatchError::NameFixed
+                | DownloadPatchError::NameChanged
                 | DownloadPatchError::SizeConflict
                 | DownloadPatchError::Stale,
             ) => api_error(

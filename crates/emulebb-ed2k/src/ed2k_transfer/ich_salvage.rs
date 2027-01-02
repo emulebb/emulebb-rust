@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 
-use super::manifest::{rebuild_verified_ranges, verify_piece_against_manifest};
+use super::manifest::{PieceVerification, rebuild_verified_ranges};
 use super::{
     Ed2kResumeManifest, Ed2kTransferRuntime, Ed2kTransferState, PAYLOAD_FILE_NAME,
     expected_piece_length,
@@ -112,13 +112,17 @@ impl Ed2kTransferRuntime {
         let payload_path = self
             .transfer_dir(manifest.token.job_id)?
             .join(PAYLOAD_FILE_NAME);
+        let worker = self.verification_workers.part().await?;
         let Some(part_bytes) = read_part_bytes(&payload_path, part_start, part_len).await? else {
             // Payload missing or shorter than the part: the retained bytes are
             // gone, so the re-hash cannot succeed. Count it as a miss.
             return Ok(IchRehashResult::Failed);
         };
-        self.refresh_payload_verification_identity(manifest).await?;
-        if !verify_piece_against_manifest(manifest, piece_index, &part_bytes)? {
+        if self
+            .verify_received_part(worker, manifest, piece_index, move || Ok(part_bytes))
+            .await?
+            != PieceVerification::Verified
+        {
             tracing::debug!(
                 file_hash = %manifest.file_hash,
                 piece_index,

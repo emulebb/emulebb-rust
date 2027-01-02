@@ -165,6 +165,8 @@ pub struct MetadataSearchNameQuality {
 #[derive(Debug, Clone)]
 pub struct MetadataSearchNameVote {
     pub normalized_name: String,
+    /// Canonical fallback for this spelling only. A specific field always wins.
+    pub inferred_file_type: Option<&'static str>,
     pub reporter_endpoint: Option<std::net::SocketAddrV4>,
     pub origin: crate::MetadataObservationOrigin,
     pub quality: MetadataSearchNameQuality,
@@ -225,6 +227,16 @@ pub struct MetadataSearchResultHeader {
     pub summary: MetadataSearchResultSummary,
     pub local: MetadataSearchLocalEvidence,
     pub reported_source_counts: Option<MetadataSearchReportedSourceCounts>,
+    pub title_conflict: Option<MetadataTitleConflict>,
+}
+
+/// Bounded name evidence for operators. Reporting networks are not source counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataTitleConflict {
+    pub titles: usize,
+    pub reporting_networks: usize,
+    pub observations_reviewed: usize,
+    pub truncated: bool,
 }
 
 /// Paired counts from one search observation.

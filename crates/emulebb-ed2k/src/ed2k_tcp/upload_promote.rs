@@ -31,12 +31,13 @@ use crate::{
     buddy_socket::BuddySocketRegistry,
     ed2k_client_udp::{DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender},
     ed2k_server::{
-        Ed2kBackgroundCallbackDispatchOutcome, Ed2kServerSearchHandle, Ed2kServerState,
-        request_callback_via_background_session,
+        Ed2kBackgroundCallbackDispatchOutcome, Ed2kBackgroundCallbackTarget,
+        Ed2kServerSearchHandle, Ed2kServerState, request_callback_via_background_session,
     },
     ed2k_transfer::{
         Ed2kTransferRuntime, Ed2kUploadCallbackPermit, Ed2kUploadCallbackRoute,
         Ed2kUploadGrantedPromotion, Ed2kUploadPeerIdentity, Ed2kUploadPendingPromotion,
+        KadCallbackDestination, KadCallbackDispatch, UploadBuddySource, build_kad_callback_req,
         is_low_id_client_id,
     },
     kad_firewall::KadFirewallState,
@@ -53,6 +54,7 @@ use super::{
 /// dispatch context.
 pub(in crate::ed2k_tcp) struct UploadPromoteDriver {
     pub(in crate::ed2k_tcp) dht: DhtNode,
+    pub(in crate::ed2k_tcp) ip_filter: crate::ipfilter::IpFilter,
     pub(in crate::ed2k_tcp) server_state: Arc<RwLock<Ed2kServerState>>,
     pub(in crate::ed2k_tcp) server_search: Ed2kServerSearchHandle,
     pub(in crate::ed2k_tcp) kad_firewall: Arc<Mutex<KadFirewallState>>,
@@ -128,7 +130,7 @@ impl UploadPromoteDriver {
         for promotion in grants {
             match promotion {
                 Ed2kUploadPendingPromotion::DirectDial(grant) => {
-                    if self.cancel.is_cancelled() {
+                    if self.cancel.is_cancelled() || grant.handle.is_cancelled() {
                         self.transfer_runtime
                             .release_upload_session(&grant.handle)
                             .await;
@@ -170,14 +172,37 @@ impl UploadPromoteDriver {
         // WHY: arming binds the permit to one route. Exclude unusable UDP before
         // that point so the exact shared server can still serve this waiter.
         // The sender rechecks reachability after arming, without a second send.
+        let callback = self
+            .reachability
+            .callback_endpoint(self.hello_identity.tcp_port);
         let udp_allowed = DirectCallbackSender::obfuscation_mode(
             self.hello_identity.connect_options,
             permit.peer.connect_options,
             permit.peer.user_hash,
-            self.reachability.get().is_some(),
+            callback.public_ip().is_some(),
         )
         .is_some();
-        let action = plan_upload_callback(&permit.peer, routes, udp_allowed);
+        let sender = DirectCallbackSender::new(self.dht.clone(), callback);
+        let action = plan_upload_callback(&permit.peer, routes, |dest| {
+            udp_allowed && sender.can_target(dest)
+        });
+        if action == UploadCallbackAction::Unavailable
+            && !routes.we_are_firewalled
+            && permit
+                .peer
+                .client_id
+                .is_some_and(|id| id != 0 && is_low_id_client_id(id))
+            && self.dht.is_running()
+            && self.dht.is_bootstrapped()
+            && self
+                .transfer_runtime
+                .has_upload_buddy_candidate(&permit.peer)
+        {
+            // Exact job validation can wait for metadata capacity. Leave
+            // the poll loop free for unrelated sessions while it runs.
+            workers.spawn(Arc::clone(self).dispatch_buddy_callback(permit));
+            return;
+        }
         let armed_route = match action {
             UploadCallbackAction::DirectUdp { endpoint } => {
                 Ed2kUploadCallbackRoute::DirectUdp { endpoint }
@@ -212,7 +237,13 @@ impl UploadPromoteDriver {
 
         match action {
             UploadCallbackAction::DirectUdp { endpoint } => {
-                self.dispatch_direct_callback(endpoint, permit).await;
+                // The armed waiter can take its turn on the returning HELLO.
+                // Never let a reservation alone suppress a usable direct route.
+                if self.share_direct_callback(endpoint, &permit).await {
+                    return;
+                }
+                self.dispatch_direct_callback(sender, endpoint, permit)
+                    .await;
             }
             UploadCallbackAction::Server {
                 endpoint,
@@ -253,17 +284,158 @@ impl UploadPromoteDriver {
         }
     }
 
+    fn buddy_destination(
+        &self,
+        source: UploadBuddySource,
+        peer: &Ed2kUploadPeerIdentity,
+    ) -> KadCallbackDestination {
+        KadCallbackDestination {
+            relay: source.relay,
+            source: source.peer.ip(),
+            requester_hash: self.hello_identity.user_hash,
+            requester_options: self.hello_identity.connect_options,
+            source_options: source.connect_options | peer.connect_options,
+        }
+    }
+
+    async fn arm_buddy_callback(
+        &self,
+        permit: &Ed2kUploadCallbackPermit,
+    ) -> Option<UploadBuddySource> {
+        let source = self
+            .transfer_runtime
+            .upload_buddy_source(&permit.peer, &self.ip_filter)
+            .await?;
+        if !self.buddy_destination(source, &permit.peer).compatible() {
+            return None;
+        }
+        let route = Ed2kUploadCallbackRoute::KadBuddy {
+            endpoint: source.peer,
+            user_hash: source.user_hash,
+        };
+        if !self
+            .transfer_runtime
+            .begin_upload_callback_dispatch(permit, route)
+            .await
+        {
+            return None;
+        }
+        let current = self
+            .transfer_runtime
+            .upload_buddy_source(&permit.peer, &self.ip_filter)
+            .await?;
+        (current == source).then_some(source)
+    }
+
+    /// A callback cannot claim an upload slot until the expected peer actually
+    /// reconnects. Revalidate the independent source file after arming as well
+    /// as the server/Kad TCP verdict and the bound UDP generation.
+    async fn dispatch_buddy_callback(self: Arc<Self>, permit: Ed2kUploadCallbackPermit) {
+        let cancel = permit.cancellation_token();
+        let source = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            () = cancel.cancelled() => None,
+            () = tokio::time::sleep_until(permit.expires_at.into()) => None,
+            source = self.arm_buddy_callback(&permit) => source,
+        };
+        let Some(source) = source else {
+            self.transfer_runtime
+                .cancel_upload_callback_known_not_sent(&permit)
+                .await;
+            return;
+        };
+        let routes = self.callback_route_snapshot().await;
+        let can_return = !routes.we_are_firewalled
+            && (routes.shared_server.is_some()
+                || self.kad_firewall.lock().await.tcp_firewalled() == Some(false));
+        if self.cancel.is_cancelled()
+            || cancel.is_cancelled()
+            || !can_return
+            || !self.dht.is_running()
+            || !self.dht.is_bootstrapped()
+        {
+            self.transfer_runtime
+                .cancel_upload_callback_known_not_sent(&permit)
+                .await;
+            return;
+        }
+        // The listener grants an armed upload before driving downloads.
+        // A matching download dispatch can bring back the required HELLO.
+        if self
+            .transfer_runtime
+            .share_callback_for_upload(&permit, source.peer, source.user_hash, None)
+            .await
+        {
+            return;
+        }
+        let callback = self
+            .reachability
+            .callback_endpoint(self.hello_identity.tcp_port);
+        let request =
+            build_kad_callback_req(source.buddy_id, source.source_file, callback.tcp_port());
+        let dispatch = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return,
+            result = self.transfer_runtime.kad_callback_sender().send(
+                &self.dht, self.buddy_destination(source, &permit.peer), request, &callback, permit.expires_at, &cancel,
+            ) => result,
+        };
+        match dispatch {
+            KadCallbackDispatch::KnownNotSent(reason) => {
+                debug!("Kad promotion callback not sent: {reason}");
+                self.transfer_runtime
+                    .cancel_upload_callback_known_not_sent(&permit)
+                    .await;
+            }
+            KadCallbackDispatch::Sent { .. } => {
+                debug!("sent Kad callback for a waiting LowID uploader")
+            }
+            KadCallbackDispatch::DeliveryUnknown(reason) => {
+                debug!("Kad promotion callback delivery uncertain: {reason}")
+            }
+        }
+    }
+
+    async fn share_direct_callback(
+        &self,
+        endpoint: SocketAddr,
+        permit: &Ed2kUploadCallbackPermit,
+    ) -> bool {
+        let Some(hash) = permit.peer.user_hash else {
+            return false;
+        };
+        self.transfer_runtime
+            .share_callback_for_upload(
+                permit,
+                SocketAddr::new(permit.peer.ip, permit.peer.tcp_port),
+                hash,
+                Some(endpoint),
+            )
+            .await
+    }
+
     async fn dispatch_direct_callback(
         &self,
+        sender: DirectCallbackSender,
         endpoint: SocketAddr,
         permit: Ed2kUploadCallbackPermit,
     ) {
-        let our_tcp_port = self
-            .reachability
-            .advertised_tcp_port(self.hello_identity.tcp_port);
+        let Some(wait) = self
+            .transfer_runtime
+            .claim_direct_callback(endpoint, permit.peer.user_hash.unwrap_or_default())
+        else {
+            // A download can acquire the route between the initial lookup
+            // and this claim. A cooldown by itself never authorizes a HELLO.
+            if !self.share_direct_callback(endpoint, &permit).await {
+                self.transfer_runtime
+                    .cancel_upload_callback_known_not_sent(&permit)
+                    .await;
+            }
+            return;
+        };
         let cancel = permit.cancellation_token();
         let cancel_on_drop = cancel.clone().drop_guard();
-        let sender = DirectCallbackSender::new(self.dht.clone(), self.reachability.clone());
         let outcome = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
@@ -273,7 +445,6 @@ impl UploadPromoteDriver {
             result = sender.dispatch(
                 DirectCallbackArgs {
                     dest: endpoint,
-                    our_tcp_port,
                     our_user_hash: self.hello_identity.user_hash,
                     connect_options: self.hello_identity.connect_options,
                     dest_user_hash: permit.peer.user_hash,
@@ -288,17 +459,22 @@ impl UploadPromoteDriver {
         let _ = cancel_on_drop.disarm();
         match outcome {
             Ok(DirectCallbackDispatchOutcome::Sent) => {
-                debug!("sent OP_DIRECTCALLBACKREQ to promote LowID waiter {endpoint}")
+                wait.commit();
+                debug!("sent OP_DIRECTCALLBACKREQ to promote LowID waiter {endpoint}");
             }
             Ok(DirectCallbackDispatchOutcome::NotSent { reason }) => {
+                wait.cancel();
                 debug!("OP_DIRECTCALLBACKREQ to {endpoint} was not sent: {reason}");
                 self.transfer_runtime
                     .cancel_upload_callback_known_not_sent(&permit)
                     .await;
             }
-            Err(error) => debug!(
-                "OP_DIRECTCALLBACKREQ delivery to {endpoint} is unknown; retaining callback entitlement: {error:#}"
-            ),
+            Err(error) => {
+                wait.commit();
+                debug!(
+                    "OP_DIRECTCALLBACKREQ delivery to {endpoint} is unknown, retaining callback entitlement: {error:#}"
+                );
+            }
         }
     }
 
@@ -310,7 +486,7 @@ impl UploadPromoteDriver {
         let handle = grant.handle.clone();
         let peer = grant.peer.clone();
         let result = self.serve_promoted_upload(peer_endpoint, grant).await;
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || handle.is_cancelled() {
             self.transfer_runtime.release_upload_session(&handle).await;
         } else if let Err(error) = result {
             debug!("outbound upload promote-connect to {peer_endpoint} failed: {error:#}");
@@ -320,7 +496,7 @@ impl UploadPromoteDriver {
             // oracle's failed TryToConnect path. The release is a no-op when the
             // session loop already released it.
             self.transfer_runtime
-                .note_failed_upload_promotion(&peer)
+                .note_failed_upload_promotion(&peer, &handle)
                 .await;
             self.transfer_runtime.release_upload_session(&handle).await;
         }
@@ -337,6 +513,7 @@ impl UploadPromoteDriver {
             .peer
             .should_crypt
             .then_some(EMULE_CRYPT_SUPPORTS | EMULE_CRYPT_REQUESTS);
+        let _endpoint = self.transfer_runtime.track_peer_endpoint(peer_endpoint);
         let transport = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Ok(()),
@@ -404,14 +581,16 @@ async fn dispatch_server_upload_callback(
             &server_search,
             endpoint,
             session_generation,
-            client_id,
+            Ed2kBackgroundCallbackTarget::upload(client_id, permit.peer.user_hash, permit.peer.tcp_port, &cancel),
             permit.expires_at,
             &cancel,
         ) => result,
     };
     match outcome {
         Ok(Ed2kBackgroundCallbackDispatchOutcome::Sent { refusal }) => {
-            debug!("sent OP_CALLBACKREQUEST via shared server {endpoint} for LowID {client_id}");
+            debug!(
+                "confirmed OP_CALLBACKREQUEST via shared server {endpoint} for LowID {client_id}"
+            );
             let refusal = tokio::select! {
                 biased;
                 () = runtime_cancel.cancelled() => {
@@ -490,13 +669,12 @@ enum UploadCallbackAction {
     Unavailable,
 }
 
-/// Prefer the master's direct-UDP callback lane, then fall back to the exact
-/// shared server session. LowID-to-LowID is impossible because neither route
-/// can return a TCP connection when our own current verdict is firewalled.
+/// Prefer a permitted direct request, then the exact shared server session.
+/// Only an unavailable result permits a separate verified Buddy lookup.
 fn plan_upload_callback(
     peer: &Ed2kUploadPeerIdentity,
     routes: UploadCallbackRouteSnapshot,
-    udp_allowed: bool,
+    udp_allowed: impl FnOnce(SocketAddr) -> bool,
 ) -> UploadCallbackAction {
     let Some(client_id) = peer
         .client_id
@@ -507,9 +685,9 @@ fn plan_upload_callback(
     if routes.we_are_firewalled {
         return UploadCallbackAction::Unavailable;
     }
-    if udp_allowed
-        && peer.supports_direct_udp_callback
+    if peer.supports_direct_udp_callback
         && let Some(endpoint) = direct_callback_endpoint(peer)
+        && udp_allowed(endpoint)
     {
         return UploadCallbackAction::DirectUdp { endpoint };
     }
@@ -584,6 +762,7 @@ mod tests {
             // LowID client id (< 0x0100_0000): not directly dialable.
             client_id: Some(0x0000_1234),
             server_endpoint: None,
+            buddy_endpoint: None,
             friend_slot: false,
             ident_verified: false,
             ident_bad_guy: false,
@@ -624,7 +803,7 @@ mod tests {
                     we_are_firewalled: false,
                     shared_server: None,
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::DirectUdp {
                 endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 41000)
@@ -643,7 +822,7 @@ mod tests {
                     we_are_firewalled: false,
                     shared_server: None,
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::Unavailable
         );
@@ -658,12 +837,12 @@ mod tests {
             shared_server: None,
         };
         assert_eq!(
-            plan_upload_callback(&peer, routes, true),
+            plan_upload_callback(&peer, routes, |_| true),
             UploadCallbackAction::Unavailable
         );
         let peer_zero = low_id_waiter(true, Some(0));
         assert_eq!(
-            plan_upload_callback(&peer_zero, routes, true),
+            plan_upload_callback(&peer_zero, routes, |_| true),
             UploadCallbackAction::Unavailable
         );
     }
@@ -683,7 +862,7 @@ mod tests {
                         session_generation: 7,
                     }),
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::Unavailable
         );
@@ -704,7 +883,7 @@ mod tests {
                         session_generation: 7,
                     }),
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::DirectUdp { .. }
         ));
@@ -723,7 +902,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            plan_upload_callback(&peer, routes, true),
+            plan_upload_callback(&peer, routes, |_| true),
             UploadCallbackAction::Server {
                 endpoint: server,
                 session_generation: 7,
@@ -733,13 +912,13 @@ mod tests {
 
         peer.server_endpoint = Some(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 4661)));
         assert_eq!(
-            plan_upload_callback(&peer, routes, true),
+            plan_upload_callback(&peer, routes, |_| true),
             UploadCallbackAction::Unavailable
         );
         peer.supports_direct_udp_callback = true;
         peer.udp_port = Some(41000);
         assert_eq!(
-            plan_upload_callback(&peer, routes, false),
+            plan_upload_callback(&peer, routes, |_| false),
             UploadCallbackAction::Unavailable
         );
     }
@@ -778,6 +957,100 @@ mod tests {
         state.session_generation = 7;
         state.connected = false;
         assert_eq!(shared_server_callback_route(&state), None);
+    }
+
+    #[tokio::test]
+    async fn buddy_promotion_checks_unallocated_source_generations_and_independent_routes() {
+        use emulebb_metadata::{DownloadDiscoverySource::Kad, DownloadIntent, DownloadJobRequest};
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+        let peer = low_id_waiter(false, Some(4672));
+        let filter = crate::ipfilter::IpFilter::default();
+        let first = Ed2kHash::from_bytes([0x56; 16]);
+        let second = Ed2kHash::from_bytes([0x78; 16]);
+        let source = |file_hash, id: u8| crate::ed2k_server::Ed2kFoundSource {
+            file_hash,
+            ip: Ipv4Addr::new(198, 51, 100, 7),
+            tcp_port: peer.tcp_port,
+            client_id: 7,
+            low_id: true,
+            obfuscated: false,
+            obfuscation_options: Some(1),
+            user_hash: peer.user_hash,
+            source_server: None,
+            buddy_id: Some([id; 16]),
+            buddy_endpoint: Some((Ipv4Addr::new(203, 0, 113, id), 45678)),
+            source_udp_port: Some(4672),
+        };
+        let admit = async |hash: Ed2kHash| {
+            let created = runtime
+                .admit_download_job(
+                    &DownloadJobRequest {
+                        file_hash: hash.to_string(),
+                        display_name: format!("{hash}.bin"),
+                        expected_size_bytes: Some(4096),
+                        category_id: None,
+                        intent: DownloadIntent::Started,
+                        piece_size: crate::ed2k_transfer::ED2K_PART_SIZE,
+                    },
+                    false,
+                    &Default::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(created.job.storage.is_none());
+            created.job.token
+        };
+        let a = admit(first).await;
+        let b = admit(second).await;
+        let choose = async || runtime.upload_buddy_source(&peer, &filter).await;
+        // A matching endpoint alone cannot link one job to another file.
+        runtime
+            .remember_discovered_source(a, &source(second, 1), Some(Kad))
+            .await
+            .unwrap();
+        assert!(choose().await.is_none());
+        runtime
+            .remember_discovered_source(a, &source(first, 1), Some(Kad))
+            .await
+            .unwrap();
+        assert_eq!(choose().await.unwrap().source_file, first);
+        runtime
+            .remember_discovered_source(b, &source(second, 2), Some(Kad))
+            .await
+            .unwrap();
+        assert!(choose().await.is_none(), "two different active relays");
+        assert!(runtime.stop_download_job(b, None).await.unwrap());
+        assert_eq!(choose().await.unwrap().source_file, first);
+        assert!(
+            runtime
+                .download_job(a.job_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .storage
+                .is_none()
+        );
+        assert!(runtime.stop_download_job(a, None).await.unwrap());
+        assert!(choose().await.is_none());
+        let stopped = runtime.download_job(a.job_id).await.unwrap().unwrap().token;
+        let started = runtime
+            .start_download_job(stopped, root.path(), None)
+            .await
+            .unwrap();
+        let replacement = started.as_ref().unwrap().token;
+        assert_ne!(replacement, a);
+        assert!(choose().await.is_none(), "a restart needs fresh evidence");
+        runtime
+            .remember_discovered_source(replacement, &source(first, 3), Some(Kad))
+            .await
+            .unwrap();
+        runtime
+            .remember_discovered_source(a, &source(first, 1), Some(Kad))
+            .await
+            .unwrap();
+        assert_eq!(choose().await.unwrap().buddy_id, [3; 16]);
     }
 
     #[tokio::test]

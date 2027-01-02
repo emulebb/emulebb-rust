@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import subprocess
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from pathlib import Path
@@ -25,7 +26,7 @@ TEST_SPEC.loader.exec_module(WEBUI_TEST)
 
 class TestWebUiExecutionModes(unittest.TestCase):
     def exercise(self, arguments, *, failure=None, platform="win32", system_dependencies_ready=False):
-        workspace = SimpleNamespace(dist=Path("synthetic-dist"))
+        workspace = SimpleNamespace(run_environment=lambda: nullcontext(SimpleNamespace(dist=Path("synthetic-dist"))))
         pinned = Mock()
         with patch.dict(sys.modules, {"ci_environment": SimpleNamespace(prepare_command=pinned)}), \
                 patch.dict(os.environ, {"EMULEBB_WEBUI_SYSTEM_DEPS_READY": "1" if system_dependencies_ready else "0"}), \
@@ -191,6 +192,9 @@ class TestWebUiWorkspace(unittest.TestCase):
                 WEBUI_WORKSPACE.ROOT = original_root
                 WEBUI_WORKSPACE.WEBUI_ROOT = original_webui_root
 
+            # Staging resolves the output root, including drive-letter case on
+            # Windows and symlinked temporary roots on macOS.
+            output_root = output_root.resolve(strict=True)
             self.assertEqual(staged.source, output_root / "builds" / "rust" / "webui-test-source" / "webui")
             self.assertNotIn("npm_config_call", staged.env)
             self.assertEqual(staged.dist, output_root / "builds" / "rust" / "webui-test-dist")
@@ -202,12 +206,20 @@ class TestWebUiWorkspace(unittest.TestCase):
             for name in WEBUI_WORKSPACE.GENERATED_DIRECTORY_NAMES:
                 self.assertFalse((staged.source / name).exists())
             self.assertEqual(staged.env["NPM_CONFIG_CACHE"], str(output_root / "cache" / "npm"))
+            self.assertEqual(staged.env["PYTHONPYCACHEPREFIX"], str(output_root / "cache" / "pycache"))
             self.assertEqual(
                 staged.env["PLAYWRIGHT_BROWSERS_PATH"],
                 str(output_root / "cache" / "ms-playwright"),
             )
-            for variable in ("TEMP", "TMP", "TMPDIR"):
-                self.assertEqual(staged.env[variable], str(output_root / "cache" / "tmp"))
+            with self.assertRaises(InterruptedError), staged.run_environment() as run:
+                scratch = Path(run.env["TEMP"])
+                self.assertEqual(scratch.parent, staged.source.parent)
+                for variable in ("TMP", "TMPDIR"):
+                    self.assertEqual(run.env[variable], str(scratch))
+                (scratch / "test.log").touch()
+                raise InterruptedError
+            self.assertFalse(scratch.exists())
+            self.assertFalse((output_root / "cache/tmp").exists())
             self.assertEqual(
                 staged.env["PYTHONPYCACHEPREFIX"],
                 str(output_root / "cache" / "pycache"),

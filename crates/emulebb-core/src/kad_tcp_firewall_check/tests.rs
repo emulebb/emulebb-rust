@@ -22,6 +22,96 @@ use crate::{
     handle_kad_local_store_packet, tests::test_network_config_with_store, unique_runtime_dir,
 };
 
+async fn add_silent_helper(requester: &DhtNode, last_octet: u8) -> UdpSocket {
+    let ip = Ipv4Addr::new(127, 0, 0, last_octet);
+    let socket = UdpSocket::bind((ip, 0)).await.unwrap();
+    requester
+        .add_contact(Contact::new(
+            emulebb_kad_proto::NodeId::from_bytes([last_octet; 16]),
+            ip,
+            socket.local_addr().unwrap().port(),
+            4662,
+            10,
+        ))
+        .await
+        .unwrap();
+    socket
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_recheck_requires_enough_keyed_sends_after_address_replacement() {
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let first = add_silent_helper(&dht, 2).await;
+    let second = add_silent_helper(&dht, 3).await;
+    let a = first.local_addr().unwrap();
+    let b = second.local_addr().unwrap();
+    dht.set_public_ip_for_udp_keys(Some("192.0.2.1".parse().unwrap()))
+        .await;
+    dht.register_peer_key(a, 11);
+    dht.register_peer_key(b, 22);
+    assert_eq!(dht.tcp_firewall_check_helpers(4).await.len(), 2);
+    dht.set_public_ip_for_udp_keys(Some("192.0.2.2".parse().unwrap()))
+        .await;
+
+    let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
+    let authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
+    let runtime = authority.begin_runtime();
+    let reachability = authority.reader();
+    let network = test_network_config_with_store(
+        &unique_runtime_dir("kad-tcp-recheck-replacement"),
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let shutdown = AtomicBool::new(false);
+    let endpoint = reachability.callback_endpoint(listener.local_addr().unwrap().port());
+    let writer = runtime.writer();
+    let check = || {
+        run_kad_tcp_firewall_check_round(
+            &dht,
+            &endpoint,
+            &writer,
+            &firewall,
+            &network,
+            dht.udp_probe_binding(),
+            &shutdown,
+        )
+    };
+    assert_eq!(check().await, Round::AwaitingContact);
+    dht.register_peer_key(a, 33);
+    assert_eq!(check().await, Round::AwaitingContact);
+    assert!(firewall.lock().await.last_tcp_check_started_at.is_none());
+
+    // One failed dispatch leaves the open threshold unreachable.
+    dht.register_peer_key(b, 44);
+    let reservation = dht.reserve_fresh_udp_probe(b.ip()).unwrap();
+    assert_eq!(check().await, Round::DiscoveryFailed);
+    assert_eq!(firewall.lock().await.tcp_firewalled(), None);
+    assert!(!firewall.lock().await.tcp_recheck_in_progress());
+    drop(reservation);
+
+    // Once both probes go out, genuine silence still leads to a closed verdict.
+    assert_eq!(check().await, Round::Completed);
+    assert_eq!(firewall.lock().await.tcp_firewalled(), Some(true));
+    // A closed result belongs to that port too. A replacement may be open
+    // even when the public address and the Kad socket have not changed.
+    let bound = listener.local_addr().unwrap().port();
+    let mapped = if bound == 45000 { 45001 } else { 45000 };
+    runtime
+        .writer()
+        .set_nat_mapped_ports(NatPortGrant::new(mapped, None), None);
+    assert_eq!(
+        firewall.lock().await.tcp_firewalled(),
+        None,
+        "closed verdict survived TCP remap"
+    );
+}
+
 #[tokio::test]
 async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped_port() {
     let requester_ip = Ipv4Addr::LOCALHOST;
@@ -66,6 +156,8 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
         Some(receiver_key)
     );
     assert_eq!(requester.tcp_firewall_check_helpers(4).await.len(), 1);
+    let silent = add_silent_helper(&requester, 3).await;
+    requester.register_peer_key(silent.local_addr().unwrap(), 123);
 
     let mut packets = helper.subscribe_packets();
     let mut responses = requester.subscribe_packets();
@@ -97,11 +189,12 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
         None,
     );
     let root = unique_runtime_dir("kad-keyed-tcp-recheck");
-    let network = test_network_config_with_store(
+    let mut network = test_network_config_with_store(
         &root,
         KadLocalStoreConfig::default(),
         SnoopQueueConfig::default(),
     );
+    network.user_hash = *b"0123456789abcdef";
     let helper_runtime = KadLocalStoreRuntime {
         dht: helper,
         local_store: Arc::new(Mutex::new(KadLocalStore::new(
@@ -184,18 +277,34 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
         tcp_error_flooder_interval: Duration::from_secs(1),
         tcp_error_flooder_threshold: 1,
     }));
+    let binding = requester.udp_probe_binding();
+    let now = OffsetDateTime::now_utc();
+    {
+        let mut state = firewall.lock().await;
+        let udp_helper = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 4));
+        assert!(state.begin_udp_check_for_binding(
+            [udp_helper],
+            [4672],
+            now,
+            binding,
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        state.record_firewall_udp_packet(udp_helper, 0, 4672, now);
+        assert_eq!(state.current_udp_verdict(binding, now), Some(true));
+    }
     for expected_port in [mapped_port, tcp_addr.port()] {
         let completed_at_before = firewall.lock().await.last_tcp_check_completed_at;
         let round = async {
             run_kad_tcp_firewall_check_round(
                 &requester,
-                &listener,
+                &core.ed2k_reachability.callback_endpoint(tcp_addr.port()),
+                &reachability_lease.writer(),
                 &firewall,
-                &core.ed2k_reachability,
                 &network,
+                requester.udp_probe_binding(),
+                &AtomicBool::new(false),
             )
-            .await
-            .unwrap();
+            .await;
         };
         let response = async {
             let received = tokio::time::timeout(Duration::from_secs(2), packets.recv())
@@ -209,6 +318,7 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
                 panic!("expected a TCP firewall request");
             };
             assert_eq!(request.tcp_port, expected_port);
+            assert_eq!(request.user_hash.0, network.user_hash);
             handle_kad_local_store_packet(&helper_runtime, received, &mut links)
                 .await
                 .unwrap();
@@ -232,9 +342,40 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
                 firewall.lock().await.last_helper_ip,
                 Some(helper_ip.to_string())
             );
-            // This regression uses one independent helper. A production open
-            // verdict still requires two, so stop the round after observing proof.
-            firewall.lock().await.cancel_tcp_recheck();
+            // Only one helper called back. A single proof cannot settle the round.
+            let mut state = firewall.lock().await;
+            assert!(state.tcp_recheck_in_progress());
+            if expected_port == mapped_port {
+                // The listener has accepted a proof on the translated port.
+                // Hold the state lock so no watcher can retire the probes first.
+                let late = silent.local_addr().unwrap().ip();
+                let remaining = Duration::from_secs(1);
+                tokio::time::pause();
+                reachability_lease.writer().set_nat_mapped_ports(
+                    NatPortGrant::new(mapped_port, Some(tokio::time::Instant::now() + remaining)),
+                    None,
+                );
+                assert!(state.is_tcp_firewall_check_ip(late, now));
+                tokio::time::advance(remaining).await;
+                tokio::time::resume();
+                assert!(
+                    !state.record_tcp_open_ack(
+                        late,
+                        tokio::time::Instant::now(),
+                        OffsetDateTime::now_utc()
+                    ),
+                    "late callback opened an expired TCP port"
+                );
+                assert!(!state.is_tcp_firewall_check_ip(late, now));
+                assert_eq!(state.tcp_firewalled(), None);
+                assert_eq!(
+                    state.current_udp_verdict(binding, OffsetDateTime::now_utc()),
+                    Some(true)
+                );
+            } else {
+                // A fresh probe reached the bound listener on the fallback port.
+                state.cancel_tcp_recheck();
+            }
         };
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(round, response)
@@ -253,13 +394,137 @@ async fn modern_kad_firewall_responder_requires_receiver_proof_and_honors_mapped
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
                 Err(error) => panic!("mapped connection relay failed: {error}"),
             }
-            tokio::time::pause();
-            tokio::time::advance(mapping_lifetime).await;
-            tokio::time::resume();
         }
     }
     cancel.cancel();
     listener_task.await.unwrap();
     helper_task.abort();
     requester_task.abort();
+}
+
+#[tokio::test]
+async fn tcp_driver_retires_only_the_replaced_endpoint_and_reprobes_after_settling() {
+    use tokio::time::{Instant, timeout};
+    const SECOND: Duration = Duration::from_secs(1);
+    let dht = DhtNode::new(DhtConfig {
+        bind_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        bootstrap_min_routing_contacts: 1,
+        obfuscation_enabled: true,
+        ..DhtConfig::default()
+    })
+    .await
+    .unwrap();
+    let receiver = dht.start();
+    let seed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let SocketAddr::V4(seed_addr) = seed.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let reply = crate::tests::answer_bootstrap_and_self_lookup(
+        &seed,
+        &dht,
+        emulebb_kad_proto::NodeId::from_bytes([0x56; 16]),
+    );
+    let (result, ()) = timeout(10 * SECOND, async {
+        tokio::join!(dht.bootstrap_from_endpoint(seed_addr), reply)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(dht.is_bootstrapped());
+
+    let authority = emulebb_ed2k::ReachabilityRuntimeAuthority::new();
+    let runtime = authority.begin_runtime();
+    let writer = runtime.writer();
+    let public = Ipv4Addr::new(192, 0, 2, 1);
+    writer.set_fallback_public_ip(public);
+    dht.set_public_ip_for_udp_keys(Some(public)).await;
+    let first = add_silent_helper(&dht, 2).await;
+    let second = add_silent_helper(&dht, 3).await;
+    let a = first.local_addr().unwrap();
+    let b = second.local_addr().unwrap();
+    dht.register_peer_key(a, 11);
+    dht.register_peer_key(b, 22);
+    let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    let firewall = Arc::new(Mutex::new(KadFirewallState::default()));
+    let (tx, rx) = watch::channel(0);
+    let map = |port, ttl| {
+        writer.set_nat_mapped_ports(
+            NatPortGrant::new(port, Some(Instant::now() + SECOND * ttl)),
+            NatPortGrant::new(port, None),
+        )
+    };
+    map(45000, 90);
+    let network = test_network_config_with_store(
+        &unique_runtime_dir("kad-tcp-quiet-remap"),
+        KadLocalStoreConfig::default(),
+        SnoopQueueConfig::default(),
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(run_kad_tcp_firewall_check_loop(
+        KadTcpFirewallCheckOptions {
+            dht,
+            ed2k_listener: listener,
+            network,
+            kad_firewall: Arc::clone(&firewall),
+            reachability: authority.reader(),
+            reachability_writer: writer.clone(),
+            shutdown: Arc::clone(&shutdown),
+            recheck_signal: rx,
+        },
+    ));
+    tx.send(1).unwrap();
+    async fn settle(first: &UdpSocket, second: &UdpSocket, firewall: &Mutex<KadFirewallState>) {
+        let mut buf = [0; 512];
+        for helper in [first, second] {
+            timeout(2 * SECOND, helper.recv_from(&mut buf))
+                .await
+                .expect("TCP recheck should use both keyed helpers")
+                .unwrap();
+            assert!(firewall.lock().await.record_tcp_open_ack(
+                helper.local_addr().unwrap().ip(),
+                Instant::now(),
+                OffsetDateTime::now_utc()
+            ));
+        }
+        assert_eq!(firewall.lock().await.tcp_firewalled(), Some(false));
+    }
+    async fn elapse(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+    }
+    settle(&first, &second, &firewall).await;
+    elapse(SECOND).await;
+    map(45000, 180);
+    elapse(92 * SECOND).await;
+    assert_eq!(firewall.lock().await.tcp_firewalled(), Some(false));
+    {
+        let state = firewall.lock().await;
+        // Both writes occur before the driver can observe the intermediate port.
+        map(45001, 120);
+        map(45000, 120);
+        assert_eq!(
+            state.tcp_firewalled(),
+            None,
+            "old open proof revived after port reuse"
+        );
+    }
+    tokio::task::yield_now().await;
+    elapse(25 * SECOND).await;
+    assert!(
+        first.try_recv(&mut [0; 512]).is_err(),
+        "rechecked a flapping port too early"
+    );
+    elapse(6 * SECOND).await;
+    settle(&first, &second, &firewall).await;
+    elapse(SECOND).await;
+    elapse(90 * SECOND).await;
+    assert_eq!(firewall.lock().await.tcp_firewalled(), None);
+    elapse(31 * SECOND).await;
+    settle(&first, &second, &firewall).await;
+    shutdown.store(true, Ordering::SeqCst);
+    tx.send(2).unwrap();
+    timeout(2 * SECOND, driver).await.unwrap().unwrap();
+    receiver.abort();
 }

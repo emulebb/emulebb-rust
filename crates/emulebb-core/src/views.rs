@@ -177,11 +177,17 @@ pub(crate) fn download_source_from_record(
     let (server, low_id) = match entry.route {
         Some(MetadataDownloadSourceRoute::ServerLowId { server, .. }) => (Some(server), true),
         Some(MetadataDownloadSourceRoute::DirectWithServer(server)) => (Some(server), false),
-        None => (None, false),
+        None => (
+            None,
+            matches!(
+                entry.identity,
+                Some(emulebb_metadata::DownloadRouteSource::KadLowId(_))
+            ),
+        ),
     };
     let endpoint = format!("{}:{}", source.ip, source.tcp_port);
-    // A server callback uses its server and LowID. Its stored IPv4 can be
-    // derived from the ID alone, so it cannot identify a direct endpoint.
+    // Neither a server-local LowID nor a reported Kad callback address
+    // gives the operator a dialable TCP endpoint.
     let (address, port, user_name) = if low_id {
         (String::new(), 0, String::new())
     } else {
@@ -241,14 +247,24 @@ pub(crate) fn download_source_from_record(
 pub(crate) fn apply_download_source_stats(
     runtime: &emulebb_ed2k::ed2k_transfer::Ed2kTransferRuntime,
     token: emulebb_metadata::JobToken,
+    owner: Option<emulebb_metadata::DownloadRouteSource>,
     source: &mut DownloadSource,
     live_text_bytes: &mut usize,
 ) -> Result<()> {
-    if source.banned || source.low_id {
+    let Some(owner) = owner else { return Ok(()) };
+    if source.banned
+        || (source.low_id
+            && source.connection_route
+                == emulebb_ed2k::ed2k_transfer::DownloadConnectionRoute::Idle)
+    {
         return Ok(());
     }
-    runtime.with_live_download_source_stats(token, &source.endpoint, |live| {
+    runtime.with_live_download_source_stats(token, owner, |live| {
         let Some(live) = live else {
+            if source.low_id {
+                source.download_state = "connected".to_owned();
+                source.status = "connected".to_owned();
+            }
             return Ok(());
         };
         if let Some(software) = live.client_software {
@@ -322,6 +338,30 @@ pub(crate) fn validate_shared_file_comment_rating(
     }
 }
 
+pub(crate) fn configured_server_info(entry: &emulebb_ed2k::config::Ed2kServerEntry) -> ServerInfo {
+    let mut server = server_info_from_parts(
+        &entry.host,
+        entry.port,
+        entry.name.as_deref(),
+        entry.description.as_deref(),
+        entry.static_server,
+        None,
+        None,
+    );
+    server.priority = entry.normalized_priority().to_string();
+    server.dyn_ip = entry.dynamic_host.clone().unwrap_or_default();
+    server.soft_files = u64::from(entry.soft_files);
+    server.hard_files = u64::from(entry.hard_files);
+    server.udp_flags = (entry.udp_flags != 0).then_some(entry.udp_flags);
+    server.udp_key = (entry.udp_key != 0).then_some(entry.udp_key);
+    server.udp_key_ip = (entry.udp_key_ip != 0).then_some(entry.udp_key_ip);
+    server.obfuscation_tcp_port =
+        (entry.obfuscation_port_tcp != 0).then_some(entry.obfuscation_port_tcp);
+    server.obfuscation_udp_port =
+        (entry.obfuscation_port_udp != 0).then_some(entry.obfuscation_port_udp);
+    server
+}
+
 pub(crate) fn server_info_from_parts(
     address: &str,
     port: u16,
@@ -332,8 +372,8 @@ pub(crate) fn server_info_from_parts(
     connecting_endpoint: Option<&str>,
 ) -> ServerInfo {
     let endpoint = format!("{address}:{port}");
-    let connected = connected_endpoint.is_some_and(|connected| connected == endpoint);
-    let connecting = connecting_endpoint.is_some_and(|connecting| connecting == endpoint);
+    let connected = connected_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&endpoint));
+    let connecting = connecting_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&endpoint));
     let current = connected || connecting;
     ServerInfo {
         address: address.to_string(),
@@ -397,8 +437,10 @@ pub(crate) fn apply_server_connection_flags(
     connected_endpoint: Option<&str>,
     connecting_endpoint: Option<&str>,
 ) {
-    server.connected = connected_endpoint.is_some_and(|connected| connected == server.endpoint);
-    server.connecting = connecting_endpoint.is_some_and(|connecting| connecting == server.endpoint);
+    server.connected =
+        connected_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&server.endpoint));
+    server.connecting =
+        connecting_endpoint.is_some_and(|other| other.eq_ignore_ascii_case(&server.endpoint));
     server.current = server.connected || server.connecting;
 }
 

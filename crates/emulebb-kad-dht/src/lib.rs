@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod bootstrap;
 pub mod error;
 pub mod node;
@@ -7,15 +9,16 @@ pub mod traversal;
 pub mod types;
 
 pub use emulebb_kad_net::{
-    ForeignDatagramHandler, KadReplyTarget, ReceivedKadPacket, RpcClassBudgetConfig,
-    RpcObservabilitySnapshot, RpcWorkClass, RpcWorkClassSnapshot, socket_opts,
+    DESTINATION_WINDOW, ForeignDatagramHandler, KadReplyTarget, PUBLICATION_WINDOW_PPS,
+    ReceivedKadPacket, RpcClassBudgetConfig, RpcObservabilitySnapshot, RpcWorkClass,
+    RpcWorkClassSnapshot, socket_opts,
 };
 pub use error::DhtError;
 pub use node::{
     DhtConfig, DhtInstance, DhtNode, HelloRoutingMutation, HelloRoutingOutcome,
     HelloRoutingUnchangedReason, KadRoutingContactSnapshot, KadRoutingSummaryCounts,
-    RoutingKeyProjection, RoutingProjection, RoutingProjectionToken, RoutingRestoreOutcome,
-    RoutingSnapshotContact,
+    RoutingKeyProjection, RoutingProbeHealth, RoutingProjection, RoutingProjectionToken,
+    RoutingRestoreOutcome, RoutingSnapshotContact,
 };
 pub use publish::{KeywordPublishEntry, PublishAttemptStats};
 pub use search::{KadSearchCompletion, KadSearchStream};

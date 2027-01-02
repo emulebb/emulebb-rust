@@ -16,6 +16,9 @@ pub use discovery_fetch::{
     DiscoveryRouteInterrupted, DiscoveryUrlPolicy, NODES_DAT_MAX_BYTES, SERVER_MET_MAX_BYTES,
     discovery_client_builder, fetch_discovery_bytes,
 };
+pub use emulebb_ed2k::ban_store::{
+    BanKey, BanOrigin, BanOutcome, BanScope, ClientBan, ClientBanPage,
+};
 #[cfg(test)]
 use emulebb_ed2k::config::Ed2kUploadQueueRuntimeConfig;
 #[cfg(test)]
@@ -27,8 +30,7 @@ pub use emulebb_ed2k::long_path::{long_path, normal_path_display};
 use emulebb_ed2k::{
     DirectCallbackArgs, DirectCallbackDispatchOutcome, DirectCallbackSender, NatManager,
     NatManagerBuilder, PortTestRegistry, ReaskSourceHandle,
-    buddy_socket::{BuddySocketRegistry, ExpectedInboundBuddy},
-    built_in_port_mapping_providers,
+    buddy_socket::{BuddyEligibility, BuddyRefusal, BuddySocketRegistry},
     config::{Ed2kRuntimeConfig, parse_server_endpoint},
     configure_local_client_udp_version,
     ed2k_server::{
@@ -38,20 +40,18 @@ use emulebb_ed2k::{
         Ed2kServerSearchHandle, Ed2kServerState, Ed2kUdpCallbackRequestOptions,
         Ed2kUdpKeywordSearchOptions, Ed2kUdpSourceBatchSearchOptions, OfferFilesPublishStats,
         SearchCriteria, ServerUdpPollSchedule, ed2k_server_control_channel,
-        ed2k_server_list_event_channel, emit_server_source_result_applied,
-        emit_server_udp_source_result_applied, new_ed2k_server_search_channel,
+        ed2k_server_list_event_channel, new_ed2k_server_search_channel,
         publish_shared_catalog_via_background_session, request_callback_via_background_session,
-        request_callback_via_udp_server, run_ed2k_server_loop, search_keyword_udp_servers,
-        search_keyword_via_background_session, search_source_batch_via_background_session,
-        search_source_udp_server_batches,
+        request_callback_via_udp_server, run_ed2k_server_loop,
+        search_keyword_via_background_session,
     },
     ed2k_tcp::{
         BuddyLinkEnd, Ed2kCallbackSessionHandle, Ed2kEstablishedPeerContext, Ed2kHelloIdentity,
         Ed2kListenerOptions, Ed2kPeerDownloadFile, Ed2kPeerDownloadOptions,
         Ed2kPeerDownloadOutcome, Ed2kPeerDownloadReport, Ed2kPeerUploadContext, Ed2kSecureIdent,
         HelloBuddySnapshot, OutboundBuddyLinkOptions, PeerHelloUdpReachability,
-        download_files_from_peer, ed2k_callback_session_channel, emule_connect_options,
-        encode_kad_callback_relay_frame, run_ed2k_listener, run_outbound_buddy_link,
+        download_files_from_peer_with_selector, ed2k_callback_session_channel,
+        emule_connect_options, run_ed2k_listener, run_outbound_buddy_link,
         set_live_hello_buddy_snapshot,
     },
     ed2k_transfer::{
@@ -73,7 +73,8 @@ use emulebb_ed2k::{
 #[cfg(test)]
 use emulebb_ed2k::{MappingExposure, TransportProtocol};
 use emulebb_index::{
-    FileIndex, IndexedFile, KadLocalStore, SnoopEntry, SnoopQueue, publish_snapshot_from_metadata,
+    FileIndex, IndexedFile, KadFilePublishOutcome, KadLocalStore, SnoopEntry, SnoopQueue,
+    publish_snapshot_from_metadata,
 };
 #[cfg(test)]
 use emulebb_index::{KadLocalStoreConfig, SnoopQueueConfig, SnoopQueueFamilyCounts};
@@ -95,10 +96,10 @@ use emulebb_kad_proto::{
 pub use emulebb_metadata::DownloadSourceId;
 use emulebb_metadata::{
     MetadataKadOutboundKeyword, MetadataKadOutboundPublish, MetadataKadOutboundPublishKey,
-    MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
+    MetadataKadSourceRoute, MetadataLocalShareEntry, MetadataStore, MetadataTransferPublishEntry,
 };
 pub use http_client::http_client_builder;
-pub use persistence_owner::PersistenceError;
+pub use persistence_owner::{PersistenceDiagnostics, PersistenceError, PersistenceLatency};
 use time::OffsetDateTime;
 use tokio::{
     net::TcpListener,
@@ -124,6 +125,7 @@ mod diag_sched;
 #[cfg(feature = "packet-diagnostics")]
 mod diagnostic_protocol_fixture;
 mod direct_download_runtime;
+mod direct_file_selector;
 mod discovery_fetch;
 mod discovery_fetch_bound;
 mod disk_guard;
@@ -177,14 +179,15 @@ mod download_scheduler;
 mod download_selection;
 pub use download_controls::{
     DownloadAction, DownloadChange, DownloadControlBatch, DownloadControlError,
-    DownloadControlResult,
+    DownloadControlResult, DownloadVerification,
 };
 mod downloads;
 use download_attempts::DownloadAttemptControl;
 pub use downloads::{
     DownloadCommentPage, DownloadCounts, DownloadDelivery, DownloadDeliveryOwnership,
-    DownloadDeliveryState, DownloadDetail, DownloadFailure, DownloadPage, DownloadPart,
-    DownloadPartPage, DownloadSourcePage, DownloadState, DownloadSummary, DownloadWaitingReason,
+    DownloadDeliveryRetry, DownloadDeliveryState, DownloadDetail, DownloadFailure, DownloadPage,
+    DownloadPart, DownloadPartPage, DownloadSourcePage, DownloadState, DownloadSummary,
+    DownloadWaitingCode, DownloadWaitingDetail, DownloadWaitingReason,
 };
 mod download_source_registry;
 mod download_task_supervisor;
@@ -204,11 +207,13 @@ mod http_client;
 mod kad_buddy;
 mod kad_callback_initiator;
 mod kad_control;
+mod kad_firewall_schedule;
 mod kad_hello;
 mod kad_passive_replay;
 mod kad_persistence;
 mod kad_public_search;
 mod kad_publish_cache;
+mod kad_publish_capacity;
 mod kad_publish_diagnostics;
 mod kad_publish_schedule;
 mod kad_routing_maintenance;
@@ -217,8 +222,11 @@ mod kad_tcp_firewall_check;
 mod kad_udp_firewall_check;
 mod lifecycle;
 mod local_search_response;
+mod nat_port_hints;
 mod network_api;
-pub use network_api::AutomaticStartupRouteInterrupted;
+pub use network_api::{
+    AutomaticStartupRouteInterrupted, DiscoveryImportReport, InitialMappingUnavailable,
+};
 mod network_binding;
 mod network_diagnostics;
 mod persistence_owner;
@@ -245,7 +253,7 @@ mod shared_file_publication;
 mod source_publish;
 mod transfer_control_api;
 pub use peer_browse_api::{
-    KnownPeerView, PEER_BROWSE_MAX_OFFSET, SavedBrowseFile, SavedBrowsePage,
+    KnownPeerView, PEER_BROWSE_MAX_OFFSET, PeerBrowseFileView, SavedBrowsePage,
 };
 mod transfer_create_api;
 pub use transfer_create_api::DownloadCreateReply;
@@ -277,21 +285,19 @@ use ed2k_direct_download_types::{
 };
 use ed2k_file_type::ed2k_file_type_search_term;
 use ed2k_net_drivers::{
-    ed2k_nat_mappings, run_ed2k_nat_relogin, run_ed2k_public_ip_probe, run_ed2k_reask_reengage,
+    ed2k_nat_mappings, run_ed2k_public_ip_probe, run_ed2k_reask_reengage,
     run_ed2k_server_list_events, run_ed2k_stun_mapping_sample,
 };
 pub use ed2k_publish_diagnostics::Ed2kPublishDiagnostics;
 use ed2k_source_batch::{
-    Ed2kUdpSourceWalk, claim_connected_server_source_batch, claim_kad_source_refresh,
-    select_ed2k_udp_source_batch,
+    ConnectedSourceWalk, Ed2kUdpSourceWalk, SourceDelivery, UdpSourceRequest,
+    claim_kad_source_refresh, select_ed2k_udp_source_batch,
 };
 use ed2k_sources::{
-    Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_direct_callback_request,
-    cancel_ed2k_server_callback_request, claim_ed2k_direct_callback_request,
+    Ed2kServerCallbackRoute, OwnSourceIdentity, cancel_ed2k_server_callback_request,
     claim_ed2k_server_callback_request, collect_kad_download_size, collect_kad_ed2k_sources,
-    commit_ed2k_direct_callback_request, commit_ed2k_server_callback_request,
-    direct_download_candidate_sources, drop_self_sources, ed2k_server_callback_permitted,
-    ed2k_server_callback_route, found_source_from_endpoint,
+    commit_ed2k_server_callback_request, direct_download_candidate_sources, drop_self_sources,
+    ed2k_server_callback_permitted, ed2k_server_callback_route, found_source_from_endpoint,
     global_udp_source_batch_server_attempts, global_udp_source_search_excluded_endpoint,
     hash_only_ed2k_search_query, kad_metadata_words, kad_source_result_to_ed2k_found_source,
     keyword_target, manifest_has_ed2k_transfer_progress, merge_download_sources,
@@ -306,18 +312,16 @@ use ed2k_sources::{
     select_kad_download_size, significant_keyword_words,
 };
 use kad_buddy::{
-    BuddyNeedInput, FindBuddyReqRefusal, INCOMING_BUDDY_ATTACH_TIMEOUT_SECS, IncomingBuddy,
-    KadBuddyState, OutgoingBuddy, OutgoingBuddyBinding, buddy_search_target,
+    BuddyNeedInput, KadBuddyState, OutgoingBuddy, OutgoingBuddyBinding, buddy_search_target,
     find_buddy_res_matches, synchronized_outgoing_buddy_binding,
+};
+use kad_hello::{
+    answer_kad_firewalled_request, answer_modern_kad_firewalled_request, build_kad_hello_response,
+    kad_publish_within_tolerance, kad_req_masked_count, should_request_hello_res_ack,
 };
 #[cfg(test)]
 use kad_hello::{
     build_kad_hello_request_tags, build_kad_hello_response_tags, firewalled_response_ip_for_sender,
-};
-use kad_hello::{
-    build_kad_hello_response, kad_publish_within_tolerance, kad_req_masked_count,
-    should_request_hello_res_ack, spawn_kad_firewalled_response,
-    spawn_modern_kad_firewalled_response,
 };
 #[cfg(test)]
 use kad_passive_replay::{
@@ -325,7 +329,7 @@ use kad_passive_replay::{
     remember_passive_source_results,
 };
 use kad_passive_replay::{PassiveReplayRuntime, PassiveReplayWorker, run_kad_passive_replay_loop};
-pub use kad_publish_diagnostics::KadPublishDiagnostics;
+pub use kad_publish_diagnostics::{KadPublishCoverage, KadPublishDiagnostics};
 use kad_snoop_entry::{
     build_keyword_snoop_entry, build_notes_snoop_entry, build_source_snoop_entry,
 };
@@ -334,8 +338,9 @@ use local_search_response::send_local_search_response;
 use local_search_response::split_stock_search_responses;
 pub use network_binding::NetworkBindingStatus;
 pub use network_diagnostics::{
-    Ed2kServerVerdict, EndpointDiagnostics, EndpointRole, GatewayGrantDiagnostics,
-    InboundDiagnostics, NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness,
+    AssignmentStatus, Ed2kServerVerdict, EndpointDiagnostics, EndpointRole,
+    ForwardedPortDiagnostics, GatewayGrantDiagnostics, InboundDiagnostics, KadFirewallVerdict,
+    KadRecoveryDiagnostics, NetworkDiagnostics, NetworkEgressDiagnostics, NetworkReadiness,
     PublicIpObservation, PublicIpObservationSource,
 };
 use network_status_defaults::{ed2k_starting_status, ed2k_stopped_status, kad_starting_status};
@@ -409,6 +414,7 @@ const ED2K_NAT_INITIAL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(20);
 const ED2K_SERVER_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Ed2kRuntime {
+    buddy_registry: BuddySocketRegistry,
     local_endpoints: Option<network_diagnostics::NetworkLocalEndpoints>,
     search_handle: Ed2kServerSearchHandle,
     server_state: Arc<RwLock<Ed2kServerState>>,
@@ -429,14 +435,13 @@ struct Ed2kRuntime {
     nat: Arc<NatManager>,
     shutdown: Arc<AtomicBool>,
     listener_task: Option<(CancellationToken, JoinHandle<()>)>,
-    vpn_registration: Option<network_binding::VpnP2pRegistration>,
+    vpn_registration: Option<Arc<network_binding::VpnP2pRegistration>>,
     server_connect_plan: tokio::sync::watch::Sender<Ed2kServerConnectPlan>,
     /// Top-level server supervisor. It owns and drains all description/session
     /// descendants before completing.
     server_task: JoinHandle<()>,
-    /// Trigger to run a Kad UDP firewall self-check round on demand. `None` when
-    /// the firewall check is disabled in config.
-    kad_firewall_recheck: Option<Arc<tokio::sync::Notify>>,
+    /// One coalescing request stream for the enabled TCP and UDP drivers.
+    kad_firewall_recheck: Option<tokio::sync::watch::Sender<u64>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -510,12 +515,20 @@ pub struct EmulebbCore {
     lifecycle: Arc<std::sync::atomic::AtomicU8>,
     server_mutation_gate: Arc<Mutex<()>>,
     ed2k_network: Option<Arc<Ed2kNetworkConfig>>,
+    ip_filter_reload: Arc<Mutex<()>>,
+    /// Both enable flags take effect at startup. Network status must not wait on
+    /// unrelated persistence holding the mutable core state.
+    p2p_enabled_at_startup: bool,
     kad_local_store: Option<Arc<Mutex<KadLocalStore>>>,
     kad_publish_cache_writer: Arc<kad_publish_cache::KadPublishCacheWriter>,
     kad_snoop_queue: Option<Arc<Mutex<SnoopQueue>>>,
     ed2k_runtime: Arc<Mutex<Option<Ed2kRuntime>>>,
+    /// Serializes final Kad snapshots with removal of the owning runtime.
+    /// Persistence writers may need the runtime slot while applying live settings.
+    kad_finalization: Arc<Mutex<()>>,
     ed2k_server_udp_poll_schedule: Arc<ServerUdpPollSchedule>,
     ed2k_startup_serial: Arc<Mutex<()>>,
+    ed2k_connected_source_walk: Arc<Mutex<ConnectedSourceWalk>>,
     // One walk owns the pacing and charges its successful sends before it can be cancelled.
     ed2k_udp_source_walk: Arc<Mutex<Ed2kUdpSourceWalk>>,
     ed2k_stop_generation: Arc<std::sync::atomic::AtomicU64>,
@@ -607,12 +620,16 @@ pub struct EmulebbCore {
     shared_catalog_publish_last: Arc<Mutex<Option<Instant>>>,
     /// Files whose Kad NOTES clock must be reset on the next publish tick because
     /// their comment/rating was just edited (oracle `SetLastPublishTimeKadNotes(0)`).
-    /// Drained by the loop-local `KadPublishSchedule`; `std::sync::Mutex` since it
+    /// Drained by the Kad publisher. Uses `std::sync::Mutex` since it
     /// is only ever held for a brief insert/drain, never across an `.await`.
     kad_notes_dirty: Arc<std::sync::Mutex<HashSet<String>>>,
+    kad_publish_schedule: Arc<KadPublishScheduleSlot>,
+    kad_buddy_candidates: kad_buddy::SharedCandidates,
+    nat_port_hints: Option<Arc<nat_port_hints::Checkpoint>>,
     kad_file_publication: shared_file_publication::SharedKadFilePublication,
     ed2k_publish_diagnostics: ed2k_publish_diagnostics::SharedEd2kPublishDiagnostics,
     kad_publish_diagnostics: kad_publish_diagnostics::SharedKadPublishDiagnostics,
+    kad_publish_ceiling: Arc<std::sync::Mutex<u32>>,
     hostname_lookup_cache: Arc<hostname_lookup::HostNameLookupCache>,
     /// Connection-aware queue for network searches (`search_queue.rs` state
     /// machine + `search_queue_runtime.rs` drain task). `std::sync::Mutex` by
@@ -717,6 +734,23 @@ impl EmulebbCore {
             })
             .collect::<Vec<_>>();
         let core_state = profile_state::load_core_state(&metadata_store, shared_directories)?;
+        let network_settings = &core_state.settings.values().network;
+        let nat_port_hints = nat_port_hints::Checkpoint::open(
+            &metadata_store,
+            ed2k_network.as_ref(),
+            network_settings.p2p.forwarded_port_source.is_external(),
+        );
+        let kad_buddy_candidates = if network_settings.kad_enabled
+            && network_settings.remember_kad_buddies
+            && ed2k_network
+                .as_ref()
+                .is_some_and(|network| network.kad_buddy_enabled)
+        {
+            kad_buddy::load_candidates(&metadata_store)
+        } else {
+            Default::default()
+        };
+        let p2p_enabled_at_startup = network_settings.ed2k_enabled || network_settings.kad_enabled;
         let ordinary_download_limit = core_state
             .settings
             .values()
@@ -769,6 +803,15 @@ impl EmulebbCore {
                 &core_state,
             );
         }
+        let kad_publish_ceiling = Arc::new(std::sync::Mutex::new(
+            core_state
+                .settings
+                .values()
+                .sharing
+                .kad_publish_max_packets_per_second,
+        ));
+        ed2k_transfers
+            .apply_kad_buddy_max_slots(core_state.settings.values().sharing.kad_buddy_max_slots);
         // Connection budgets and source caps use the same admitted settings capture.
         ed2k_transfers.apply_download_coordinator_config(ed2k_download_coordinator_config(
             core_state.settings.values(),
@@ -828,10 +871,38 @@ impl EmulebbCore {
             .unwrap_or_else(|| transfer_root.clone());
         let ed2k_reachability_authority = Arc::new(ReachabilityRuntimeAuthority::new());
         let ed2k_reachability = ed2k_reachability_authority.reader();
-        let egress_state = vpn_guard::EgressProbeState::with_hostname_lookup(
+        let mut egress_state = vpn_guard::EgressProbeState::with_hostname_lookup(
             ed2k_network.as_ref(),
             core_state.settings.values().network.hostname_lookup.clone(),
         );
+        let source = core_state
+            .settings
+            .values()
+            .network
+            .p2p
+            .forwarded_port_source;
+        if source.is_external() {
+            if let Some(configured) = ed2k_network.as_ref() {
+                anyhow::ensure!(
+                    !configured.nat_config.enabled
+                        && !configured.nat_config.require_initial_mapping
+                        && configured.nat_config.external_ip_override.is_none()
+                        && configured.vpn_guard.mode.is_blocking()
+                        && configured
+                            .p2p_bind_interface
+                            .as_deref()
+                            .is_some_and(|name| !name.trim().is_empty()),
+                    "externally assigned P2P ports require an exclusive guarded interface"
+                );
+                if let Some(bound) = configured.vpn_interface_bound_runtime.as_ref() {
+                    bound.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            // Even an already available tunnel must wait for a fresh assignment.
+            egress_state.binding = network_binding::CurrentP2pBinding::Waiting;
+            egress_state.forwarded_port.source = source;
+            egress_state.forwarded_port.status = AssignmentStatus::Waiting;
+        }
         Ok(Self {
             started_at: Instant::now(),
             instance_id: uuid::Uuid::new_v4().simple().to_string().into(),
@@ -849,12 +920,16 @@ impl EmulebbCore {
             lifecycle: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             server_mutation_gate: Arc::new(Mutex::new(())),
             ed2k_network: ed2k_network.map(Arc::new),
+            ip_filter_reload: Arc::default(),
+            p2p_enabled_at_startup,
             kad_local_store,
             kad_publish_cache_writer: Arc::default(),
             kad_snoop_queue,
             ed2k_runtime: Arc::new(Mutex::new(None)),
+            kad_finalization: Arc::new(Mutex::new(())),
             ed2k_server_udp_poll_schedule: Arc::default(),
             ed2k_startup_serial: Arc::new(Mutex::new(())),
+            ed2k_connected_source_walk: Arc::default(),
             ed2k_udp_source_walk: Arc::new(Mutex::new(Ed2kUdpSourceWalk::default())),
             ed2k_stop_generation: Arc::default(),
             ed2k_startup: Arc::new(parking_lot::Mutex::new(None)),
@@ -907,9 +982,13 @@ impl EmulebbCore {
             shared_catalog_publish_worker: Arc::new(AtomicBool::new(false)),
             shared_catalog_publish_last: Arc::new(Mutex::new(None)),
             kad_notes_dirty: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            kad_publish_schedule: Arc::default(),
+            kad_buddy_candidates,
+            nat_port_hints,
             kad_file_publication: shared_file_publication::SharedKadFilePublication::default(),
             ed2k_publish_diagnostics: ed2k_publish_diagnostics::new_shared(),
             kad_publish_diagnostics: kad_publish_diagnostics::new_shared(),
+            kad_publish_ceiling,
             hostname_lookup_cache: Arc::new(hostname_lookup::HostNameLookupCache::default()),
             search_queue: Arc::new(parking_lot::Mutex::new(SearchQueue::new())),
             download_events,
@@ -924,7 +1003,10 @@ impl EmulebbCore {
     }
 
     pub fn new_in_memory(version: impl Into<String>, index: FileIndex) -> Result<Self> {
-        Self::new(version, index, unique_runtime_dir("emulebb-core-transfers"))
+        // The default incoming directory is a sibling of the transfer store.
+        // Reserve the parent so two in-memory clients never share completions.
+        let profile = reserve_runtime_dir("core")?;
+        Self::new(version, index, profile.join("transfers"))
     }
 
     async fn upload_client_for_control(
@@ -948,13 +1030,14 @@ impl EmulebbCore {
                     .ip_filter_path
                     .as_ref()
                     .map(|path| path.display().to_string());
+                let (range_count, loaded_sha256) = network.ip_filter.loaded_snapshot();
                 IpFilterStatus {
                     configured: path.is_some(),
                     reloadable: path.is_some(),
                     path,
                     level: network.ip_filter_level,
-                    range_count: network.ip_filter.len(),
-                    loaded_sha256: network.ip_filter.source_sha256(),
+                    range_count,
+                    loaded_sha256,
                 }
             }
             None => IpFilterStatus {
@@ -968,9 +1051,25 @@ impl EmulebbCore {
         }
     }
 
-    pub fn reload_ip_filter_status(&self) -> Result<IpFilterStatus> {
-        let _ = self.reload_ip_filter()?;
-        Ok(self.ip_filter_status())
+    /// Admit one file reload per daemon and report the installed snapshot.
+    pub async fn reload_ip_filter_status(self: &Arc<Self>) -> Result<IpFilterStatus> {
+        if self
+            .ed2k_network
+            .as_ref()
+            .is_none_or(|network| network.ip_filter_path.is_none())
+        {
+            return Ok(self.ip_filter_status());
+        }
+        // WHY: cancelling a request cannot stop blocking work. Reserve before
+        // enqueueing and let the worker hold the slot through publication.
+        let permit = Arc::clone(&self.ip_filter_reload).try_lock_owned()?;
+        let core = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            core.reload_ip_filter_file()?;
+            Ok(core.ip_filter_status())
+        })
+        .await?
     }
 
     /// Current externally observed IPv4 for the running peer network.
@@ -1013,6 +1112,9 @@ impl EmulebbCore {
 
     pub async fn refresh_nat_status(&self) -> NatStatusSnapshot {
         let Some(nat) = self.running_nat_manager().await else {
+            self.vpn_guard_egress.send_if_modified(|state| {
+                state.p2p.is_none() && state.nat_history.allow_manual_retry()
+            });
             return self.nat_status().await;
         };
         nat.refresh_now().await;
@@ -1108,6 +1210,14 @@ impl EmulebbCore {
                     );
                 }
             }
+            // Results have already been observed. Preserve the reason through
+            // the optional global UDP phase without replaying rows or requeuing.
+            Ok(Ed2kBackgroundKeywordSearchOutcome::ContinuationTimedOut(_)) => {
+                status_reason = Some("server-continuation-timeout");
+            }
+            Ok(Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(_)) => {
+                status_reason = Some("server-page-limit");
+            }
             Ok(Ed2kBackgroundKeywordSearchOutcome::TimedOut) => {
                 status_reason = Some("server-timeout");
                 tracing::warn!(
@@ -1152,7 +1262,7 @@ impl EmulebbCore {
             let dead_server_endpoints = self
                 .ed2k_dead_server_endpoints(config.dead_server_retries)
                 .await;
-            let operation = search_keyword_udp_servers(Ed2kUdpKeywordSearchOptions {
+            let operation = Ed2kUdpKeywordSearchOptions {
                 bind_ip: network.bind_ip,
                 config: &config,
                 excluded_endpoint: connected_server_endpoint,
@@ -1164,8 +1274,9 @@ impl EmulebbCore {
                     .is_some()
                     .then_some(&global_progress_sink),
                 cancel,
-            });
-            match search_queue_runtime::until_vpn_guard_revokes(
+            }
+            .stream();
+            let Some(result) = search_queue_runtime::until_vpn_guard_revokes(
                 &egress,
                 search_observations::forward_ed2k(
                     search_id,
@@ -1177,31 +1288,41 @@ impl EmulebbCore {
                 ),
             )
             .await
-            {
-                None => {
-                    return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
-                        "p2p-egress-interrupted",
-                    ));
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    if network
+            else {
+                return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                    "p2p-egress-interrupted",
+                ));
+            };
+            if !cancel.is_cancelled() {
+                if !result
+                    .as_ref()
+                    .is_ok_and(|report| report.failed == 0 && !report.receive_interrupted)
+                    && network
                         .egress_route
                         .interface_index(network.bind_ip, GLOBAL_SEARCH_PURPOSE)
                         .is_err()
-                    {
-                        return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
-                            "p2p-route-unavailable",
-                        ));
-                    }
+                {
+                    return Ok(Ed2kServerSearchOutcome::GlobalUdpBlocked(
+                        "p2p-route-unavailable",
+                    ));
+                }
+                if let Err(error) = &result {
                     tracing::warn!(
                         "ED2K global UDP keyword search failed query={:?} error={error}",
                         request.query
                     );
                 }
+                return Ok(Ed2kServerSearchOutcome::Completed {
+                    status_reason: search_queue_runtime::global_status_reason(
+                        status_reason,
+                        &result,
+                    ),
+                });
             }
         }
-        Ok(Ed2kServerSearchOutcome::Completed { status_reason })
+        Ok(Ed2kServerSearchOutcome::Completed {
+            status_reason: status_reason.map(str::to_owned),
+        })
     }
 
     async fn run_ed2k_download_attempt(
@@ -1210,10 +1331,18 @@ impl EmulebbCore {
         job_token: emulebb_metadata::JobToken,
         cancel: &CancellationToken,
         prepared: Option<download_preparation::PreparedDownloadSource>,
+        reask: Option<&ReaskSourceHandle>,
     ) -> Result<Option<&'static str>> {
         let mut unused = prepared.as_ref().map(|ready| ready.reservation.clone());
         let result = self
-            .run_ed2k_download_attempt_inner(transfer, job_token, cancel, prepared, &mut unused)
+            .run_ed2k_download_attempt_inner(
+                transfer,
+                job_token,
+                cancel,
+                prepared,
+                &mut unused,
+                reask,
+            )
             .await;
         // WHY: early storage/config/cancellation exits must not strand the
         // already-probed source. The inner future drops its socket first.
@@ -1235,6 +1364,7 @@ impl EmulebbCore {
         cancel: &CancellationToken,
         mut prepared: Option<download_preparation::PreparedDownloadSource>,
         unused: &mut Option<download_preparation::PreparedSourceReservation>,
+        reask: Option<&ReaskSourceHandle>,
     ) -> Result<Option<&'static str>> {
         // Already cancelled before any work started (delete/pause raced the
         // queue): do nothing, don't touch state, don't retry.
@@ -1245,10 +1375,10 @@ impl EmulebbCore {
         {
             return Ok(None);
         }
-        let admitted = self.admitted_ed2k_network();
-        let Some(network) = admitted.as_deref() else {
+        let Some(admitted) = self.admitted_ed2k_network() else {
             return Ok(Some("queued"));
         };
+        let network = admitted.as_ref();
         let config = self.effective_ed2k_config(&network.ed2k).await;
         let file_hash: Ed2kHash = transfer
             .hash
@@ -1262,34 +1392,44 @@ impl EmulebbCore {
             size_bytes: transfer.size_bytes,
             preparation_id: None,
         };
+        let discover = || async {
+            let found = self
+                .acquire_ed2k_sources(
+                    network,
+                    &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
+                    file_hash,
+                    cancel,
+                    should_refresh_ed2k_server_sources(0),
+                    SourceDelivery::Merged,
+                )
+                .await?;
+            self.register_download_source_candidates(file_hash, &found)
+                .await;
+            Ok::<_, anyhow::Error>(found)
+        };
         let mut sources = if let Some(ready) = prepared.as_ref() {
             vec![ready.reservation.source.clone()]
         } else {
-            self.acquire_ed2k_sources(
-                network,
-                &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
-                file_hash,
-                transfer.size_bytes,
-                should_refresh_ed2k_server_sources(0),
-                true,
-            )
-            .await?
+            self.state
+                .lock()
+                .await
+                .download_source_registry
+                .ready_reask_sources(job_token, file_hash, tokio::time::Instant::now().into_std())
         };
-        if !network.ip_filter.is_empty() {
-            sources.retain(|source| !network.ip_filter.is_filtered(source.ip));
-        }
-        // Drop banned sources before connecting (eMule CDownloadQueue::CheckAndAddSource
-        // / PartFile.cpp:3239,4812 IsBannedClient gate on source add/merge), keyed by
-        // both the source IP and its advertised user hash with the 4h TTL.
+        // Only a newly observed source can extend a registry entry's TTL.
+        // Revalidate cached and prepared peers against current policy first.
         let ban_store = self.ed2k_transfers.ban_store();
-        sources.retain(|source| !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref()));
+        sources.retain(|source| source_allowed_by_policy(source, &network.ip_filter, &ban_store));
+        drop_self_sources(&mut sources, &self.own_ed2k_source_identity(network));
+        let mut ready_only = prepared.is_none() && !sources.is_empty();
+        if sources.is_empty() && prepared.is_none() {
+            sources = discover().await?;
+        }
         if sources.is_empty() {
             return Ok(Some(ed2k_download_state_without_sources(
                 transfer.size_bytes,
             )));
         }
-        self.register_download_source_candidates(file_hash, &sources)
-            .await;
         let hello_identity = self.ed2k_hello_identity(network);
         // Direct peer connect stays conservative (~15s); the LowID callback wait
         // gets eMule's full reach (ClientList.cpp:1059 SEC2MS(45)) so a firewalled
@@ -1302,6 +1442,7 @@ impl EmulebbCore {
 
         let mut attempted_direct_endpoints = HashSet::new();
         let mut requested_callback_sources = HashSet::new();
+        let mut paired_direct_attempts = HashSet::new();
         let mut had_direct_sources = false;
         let mut accepted_incomplete_peers = 0u32;
         let mut last_direct_error: Option<anyhow::Error> = None;
@@ -1324,16 +1465,47 @@ impl EmulebbCore {
                 return Ok(None);
             }
             sort_download_sources(&mut sources);
-            // A firewalled LowID Kad source whose Kad buddy is known is reasked via
-            // its buddy (OP_REASKCALLBACKUDP), not through an eD2k-server callback:
-            // detach it straight onto the UDP reask loop (oracle
-            // CDownloadQueue::KademliaSearchFile types 3/5). Server-callback LowID
-            // sources (no Kad buddy) keep the OP_CALLBACKREQUEST path below.
+            // For two independent Kad advertisements, try the direct route
+            // once in this attempt. The ticket owns the actual reply window.
+            self.send_ed2k_direct_callbacks(
+                network,
+                &callback_target,
+                &sources,
+                Some(&paired_direct_attempts),
+                callback_window,
+                cancel,
+            )
+            .await;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let mut pending_direct = HashSet::new();
+            if sources
+                .iter()
+                .any(|s| s.buddy_id.is_some() && s.user_hash.is_some())
+            {
+                pending_direct = self
+                    .ed2k_transfers
+                    .pending_direct_callback_hashes(job_token, file_hash);
+                for source in &sources {
+                    if source.buddy_id.is_some()
+                        && let Some(hash) = source.user_hash
+                        && pending_direct.contains(&hash)
+                    {
+                        paired_direct_attempts.insert(hash);
+                    }
+                }
+            }
+            // Register the usual reask only when no direct request owns the
+            // peer. The callback reservation below rechecks ownership atomically.
             detach_kad_buddy_sources_for_reask(
-                self.ed2k_reask_handle.lock().unwrap().clone().as_ref(),
+                reask,
                 job_token,
                 file_hash,
-                &sources,
+                sources.iter().filter(|s| {
+                    s.user_hash
+                        .is_none_or(|peer| !pending_direct.contains(&peer))
+                }),
                 &mut requested_callback_sources,
             );
             // Originate the outbound Kad callback for firewalled buddy sources,
@@ -1351,23 +1523,6 @@ impl EmulebbCore {
                 callback_window,
                 cancel,
                 &mut kad_findsource_tasks,
-            )
-            .await;
-            if cancel.is_cancelled() {
-                return Ok(None);
-            }
-            // Originate direct UDP callbacks for firewalled type-6 sources
-            // (oracle CCS_DIRECTCALLBACK, the first-core setting LowID connect
-            // path): send OP_DIRECTCALLBACKREQ to the source's Kad UDP endpoint
-            // so it TCP-connects back to us. This precedes and excludes the
-            // server-callback path below, exactly as MFC's TryToConnect orders
-            // direct callback (5) before server callback (6).
-            self.send_ed2k_direct_callbacks(
-                network,
-                &callback_target,
-                &sources,
-                callback_window,
-                cancel,
             )
             .await;
             if cancel.is_cancelled() {
@@ -1402,6 +1557,11 @@ impl EmulebbCore {
                     source_endpoint_key(source) != source_endpoint_key(&ready.reservation.source)
                 });
             }
+            if candidate_direct_sources.len() > 1 {
+                self.ed2k_transfers
+                    .download_source_preferences(job_token.job_id)
+                    .prefer_alternatives(&mut candidate_direct_sources);
+            }
             had_direct_sources |= !candidate_direct_sources.is_empty();
             let (mut direct_sources, deferred_count, deferred_retry_delay) = self
                 .acquire_direct_download_source_leases(
@@ -1410,6 +1570,15 @@ impl EmulebbCore {
                     &candidate_direct_sources,
                 )
                 .await;
+            // A busy endpoint or an expired lease must not hide other
+            // sources. Fall through to ordinary discovery once per round.
+            if std::mem::take(&mut ready_only) && direct_sources.is_empty() {
+                sources = discover().await?;
+                if sources.is_empty() {
+                    break;
+                }
+                continue;
+            }
             if let Some(ready) = prepared.as_ref() {
                 direct_sources.insert(0, ready.reservation.source.clone());
             }
@@ -1483,7 +1652,23 @@ impl EmulebbCore {
                 );
                 // Captured per-call into each peer attempt so a queued + UDP-eligible
                 // source can detach onto the reask loop (None when reask is off).
-                let reask_register = self.ed2k_reask_handle.lock().unwrap().clone();
+                let reask_register = reask.cloned();
+                let selector = Arc::new(direct_file_selector::DirectFileSelector {
+                    core: self.clone(),
+                    network: Arc::clone(&admitted),
+                    primary: job_token,
+                    file: file_hash,
+                    leases: ordinary_leases
+                        .iter()
+                        .map(|(source, lease)| (source_endpoint_key(source), *lease))
+                        .chain(prepared.as_ref().map(|ready| {
+                            (
+                                source_endpoint_key(&ready.reservation.source),
+                                ready.reservation.lease,
+                            )
+                        }))
+                        .collect(),
+                });
                 let egress_route = network.egress_route.clone();
                 if prepared
                     .as_ref()
@@ -1492,6 +1677,7 @@ impl EmulebbCore {
                     return Ok(None);
                 }
                 let prepared_execution = prepared.take().map(|ready| {
+                    let selector = Arc::clone(&selector);
                     let alternate_files = a4af_alternates
                         .get(&source_endpoint_key(&ready.reservation.source))
                         .cloned()
@@ -1502,7 +1688,14 @@ impl EmulebbCore {
                         current_source_count: source_exchange_source_count,
                         upload_context: upload_context.clone(),
                         established_context: established_context.clone(),
-                        reask_register: reask_register.clone(),
+                        reask_register: reask_register.as_ref().map(|handle| {
+                            handle.for_direct_lease(
+                                job_token,
+                                file_hash,
+                                source_endpoint_key(&ready.reservation.source),
+                                ready.reservation.lease.0,
+                            )
+                        }),
                     };
                     let reservation = ready.reservation.clone();
                     let core = self.clone();
@@ -1511,7 +1704,14 @@ impl EmulebbCore {
                         download: Box::pin(async move {
                             core.run_prepared_source(&reservation, async move {
                                 ready.peer.remember_availability(job_token).await?;
-                                ready.peer.download_files(options, alternate_files).await
+                                ready
+                                    .peer
+                                    .download_files_with_selector(
+                                        options,
+                                        alternate_files,
+                                        Some(selector.as_ref()),
+                                    )
+                                    .await
                             })
                             .await
                         }),
@@ -1548,7 +1748,12 @@ impl EmulebbCore {
                           file_name,
                           file_size,
                           connect_timeout| {
-                        let reask_register = reask_register.clone();
+                        let endpoint = source_endpoint_key(&source);
+                        let reask_register = reask_register.as_ref().and_then(|handle| {
+                            let lease = selector.leases.get(&endpoint)?.0;
+                            Some(handle.for_direct_lease(job_token, file_hash, endpoint, lease))
+                        });
+                        let selector = Arc::clone(&selector);
                         let a4af_alternates = Arc::clone(&a4af_alternates);
                         let upload_context = upload_context.clone();
                         let established_context = established_context.clone();
@@ -1559,7 +1764,7 @@ impl EmulebbCore {
                                 .get(&source_endpoint_key(&source))
                                 .cloned()
                                 .unwrap_or_default();
-                            download_files_from_peer(
+                            download_files_from_peer_with_selector(
                                 Ed2kPeerDownloadOptions {
                                     job_token,
                                     bind_ip,
@@ -1578,6 +1783,7 @@ impl EmulebbCore {
                                     reask_register,
                                 },
                                 alternate_files,
+                                Some(selector.as_ref()),
                             )
                             .await
                         }
@@ -1733,6 +1939,18 @@ impl EmulebbCore {
                 deferred_count,
             ) {
                 if let Some(delay) = deferred_retry_delay {
+                    // A detached owner must let the scheduler observe pressure
+                    // on its shared clock, even if a second candidate is cooling.
+                    if self
+                        .state
+                        .lock()
+                        .await
+                        .active_download_peer_endpoints
+                        .values()
+                        .any(|owner| *owner == job_token)
+                    {
+                        break;
+                    }
                     tracing::debug!(
                         "ED2K direct source retry deferred file_hash={} deferred_direct_sources={} retry_delay_ms={}",
                         transfer.hash,
@@ -1741,6 +1959,11 @@ impl EmulebbCore {
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
+                        () = self.download_attempts.retry_notified(job_token) => {
+                            // Refresh from the exact generation's ready list.
+                            self.download_attempts.wake(job_token);
+                            break;
+                        },
                         _ = cancel.cancelled() => return Ok(None),
                         () = self.ed2k_transfers.download_yield_notified(job_token) => return Ok(None),
                     }
@@ -1789,10 +2012,15 @@ impl EmulebbCore {
                     attempted_direct_endpoints.len()
                 );
                 if source_requery_round > 1 {
-                    tokio::time::sleep(Duration::from_secs(
-                        ED2K_DOWNLOAD_SOURCE_REQUERY_DELAY_SECS,
-                    ))
-                    .await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(ED2K_DOWNLOAD_SOURCE_REQUERY_DELAY_SECS)) => {},
+                        () = cancel.cancelled() => return Ok(None),
+                        () = self.ed2k_transfers.download_yield_notified(job_token) => return Ok(None),
+                        () = self.download_attempts.retry_notified(job_token) => {
+                            self.download_attempts.wake(job_token);
+                            break;
+                        },
+                    }
                 }
 
                 match self
@@ -1800,9 +2028,9 @@ impl EmulebbCore {
                         network,
                         &ed2k_source_batch::DownloadSourceTarget::from(&transfer),
                         file_hash,
-                        transfer.size_bytes,
+                        cancel,
                         should_refresh_ed2k_server_sources(source_requery_round),
-                        true,
+                        SourceDelivery::Merged,
                     )
                     .await
                 {
@@ -1927,83 +2155,97 @@ impl EmulebbCore {
         let mut acquired = Vec::new();
         let mut deferred = 0usize;
         let mut deferred_retry_delay: Option<Duration> = None;
-        // Opportunistic prune so the per-file count (and the candidate map) reflect
-        // only live sources: stale candidates age out of the soft-cap check and the
-        // map stays bounded over many requery rounds.
-        let now = Instant::now();
-        state.download_source_registry.prune_stale_candidates(now);
-        // Per-file source cap (eMule GetMaxSourcePerFileSoft > GetSourceCount):
-        // a file stops engaging new sources past its soft cap. The coordinator
-        // (on the transfer runtime) owns the cap; the per-file source count
-        // comes from the registry (live candidates only).
-        for source in sources {
-            // Dead-source gate (oracle IsDeadSource admission checks,
-            // DownloadQueue.cpp:1420/:1530): an FNF-dead (source, file) pair
-            // must not be re-attempted while its 45-minute block runs. Not a
-            // deferral — the transfer must not wait on a dead source — and not
-            // a drop event (its removal was already surfaced when dead-listed).
-            if state
-                .ed2k_dead_sources
-                .is_dead_source(now, file_hash, source)
-            {
-                continue;
-            }
-            let endpoint = source_endpoint_key(source);
-            if state.active_download_peer_endpoints.contains_key(&endpoint) {
-                // Candidate already engaged this round: a dedup skip, NOT a source
-                // drop. The MFC oracle emits source_dropped only on genuine srclist
-                // removal, so these skips are not surfaced (they inflated the count).
-                deferred = deferred.saturating_add(1);
-                #[cfg(feature = "packet-diagnostics")]
-                crate::diag_sched::peer_lease(token, endpoint, "busy");
-                continue;
-            }
-            let file_source_count = state
-                .download_source_registry
-                .candidate_count_for_file(now, file_hash);
-            if !self
-                .ed2k_transfers
-                .can_engage_file_source(file_source_count)
-            {
-                // Soft cap reached: the file has enough live sources, so this
-                // candidate is left un-engaged (lease released, candidate retained).
-                // Not a drop — no source_dropped (oracle emits it only on removal).
-                state.download_source_registry.release_peer(source);
-                deferred = deferred.saturating_add(1);
-                continue;
-            }
-            let registry_lease = state.download_source_registry.lease_best_for_file(
-                now,
-                ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
-                source,
-                file_hash,
-            );
-            if registry_lease.is_some()
-                && state
-                    .active_download_peer_endpoints
-                    .insert(endpoint, token)
-                    .is_none()
-            {
-                acquired.push(source.clone());
-                crate::diag_sched::source_engaged(file_hash, source);
-                #[cfg(feature = "packet-diagnostics")]
-                crate::diag_sched::peer_lease(token, endpoint, "acquired");
-            } else {
-                if let Some(delay) = state.download_source_registry.endpoint_retry_delay(
-                    now,
-                    ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
-                    source,
-                    file_hash,
-                ) {
-                    deferred_retry_delay =
-                        Some(deferred_retry_delay.map_or(delay, |current| current.min(delay)));
+        let now = tokio::time::Instant::now().into_std();
+        use download_source_registry::DirectSourceAdmission;
+        state
+            .download_source_registry
+            .begin_lease_pass(now, ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN);
+        let candidates = state
+            .download_source_registry
+            .lease_order(token, file_hash, sources, now);
+        for source in candidates {
+            match self.try_direct_source_locked(&mut state, token, file_hash, source, now) {
+                DirectSourceAdmission::Granted(_) => acquired.push(source.clone()),
+                DirectSourceAdmission::Dead => {}
+                DirectSourceAdmission::Deferred(delay) => {
+                    deferred = deferred.saturating_add(1);
+                    if let Some(delay) = delay {
+                        deferred_retry_delay =
+                            Some(deferred_retry_delay.map_or(delay, |current| current.min(delay)));
+                    }
                 }
-                // Lease unavailable (busy/cooldown): candidate stays for a later
-                // retry, so this is a deferral, not a drop — no source_dropped.
-                state.download_source_registry.release_peer(source);
-                deferred = deferred.saturating_add(1);
             }
         }
+        Self::emit_source_count_if_due(&mut state, now);
+        (acquired, deferred, deferred_retry_delay)
+    }
+
+    /// Apply the same admission gates to a single remembered probe and a full
+    /// discovery round. Capture the exact grant while the endpoint is locked.
+    fn try_direct_source_locked(
+        &self,
+        state: &mut CoreState,
+        token: emulebb_metadata::JobToken,
+        file_hash: Ed2kHash,
+        source: &Ed2kFoundSource,
+        now: Instant,
+    ) -> download_source_registry::DirectSourceAdmission {
+        use download_source_registry::DirectSourceAdmission;
+        // Dead-source gate (oracle IsDeadSource admission checks,
+        // DownloadQueue.cpp:1420/:1530): an FNF-dead (source, file) pair
+        // must not be re-attempted while its 45-minute block runs. Not a
+        // deferral — the transfer must not wait on a dead source — and not
+        // a drop event (its removal was already surfaced when dead-listed).
+        if state
+            .ed2k_dead_sources
+            .is_dead_source(now, file_hash, source)
+        {
+            return DirectSourceAdmission::Dead;
+        }
+        let endpoint = source_endpoint_key(source);
+        if state.active_download_peer_endpoints.contains_key(&endpoint)
+            || self.has_download_route(token, endpoint)
+        {
+            // Candidate already engaged this round: a dedup skip, NOT a source
+            // drop. The MFC oracle emits source_dropped only on genuine srclist
+            // removal, so these skips are not surfaced (they inflated the count).
+            #[cfg(feature = "packet-diagnostics")]
+            crate::diag_sched::peer_lease(token, endpoint, "busy");
+            return DirectSourceAdmission::Deferred(None);
+        }
+        let registry = &mut state.download_source_registry;
+        // Only existing grants occupy slots, including earlier grants in this round.
+        if !self
+            .ed2k_transfers
+            .can_engage_file_source(registry.leased_peer_count_for_file(file_hash))
+        {
+            return DirectSourceAdmission::Deferred(None);
+        }
+        let cooldown = ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN;
+        let Some(lease) =
+            registry.lease_best_for_file(now, cooldown, source, file_hash, token.job_id)
+        else {
+            return DirectSourceAdmission::Deferred(registry.endpoint_retry_delay(
+                now,
+                cooldown,
+                source,
+                file_hash,
+                token.job_id,
+            ));
+        };
+        // Keep client ownership through the transfer to UDP without extending socket lifetime.
+        let id = lease.track_client(
+            self.ed2k_transfers
+                .track_download_client(SocketAddr::from(endpoint)),
+        );
+        state.active_download_peer_endpoints.insert(endpoint, token);
+        crate::diag_sched::source_engaged(file_hash, source);
+        #[cfg(feature = "packet-diagnostics")]
+        crate::diag_sched::peer_lease(token, endpoint, "acquired");
+        DirectSourceAdmission::Granted(id)
+    }
+
+    fn emit_source_count_if_due(state: &mut CoreState, now: Instant) {
         // Periodic download-source snapshot (MFC sched:source_count parity),
         // throttled to roughly the master snapshot cadence rather than firing on
         // every acquisition round. Field mapping is documented on the emitter.
@@ -2026,9 +2268,9 @@ impl EmulebbCore {
             );
             state.last_source_count_emit_at = Some(now);
         }
-        (acquired, deferred, deferred_retry_delay)
     }
 
+    #[cfg(test)]
     async fn capture_download_probe_lease(
         &self,
         token: emulebb_metadata::JobToken,
@@ -2067,6 +2309,90 @@ impl EmulebbCore {
         }
     }
 
+    fn has_download_route(
+        &self,
+        token: emulebb_metadata::JobToken,
+        endpoint: (Ipv4Addr, u16),
+    ) -> bool {
+        use emulebb_ed2k::ed2k_transfer::{DownloadConnectionRoute, DownloadRouteSource};
+        self.ed2k_transfers.download_connection_route(
+            token,
+            DownloadRouteSource::Endpoint(std::net::SocketAddr::from(endpoint)),
+        ) != DownloadConnectionRoute::Idle
+    }
+
+    async fn settle_reask_release(
+        &self,
+        token: emulebb_metadata::JobToken,
+        endpoint: (Ipv4Addr, u16),
+        lease_id: u64,
+        retry: Option<Ed2kHash>,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        if state.active_download_peer_endpoints.get(&endpoint) != Some(&token)
+            || !state.download_source_registry.finish_reask(
+                token,
+                endpoint,
+                lease_id,
+                retry,
+                tokio::time::Instant::now().into_std(),
+            )
+        {
+            return false;
+        }
+        state.active_download_peer_endpoints.remove(&endpoint);
+        #[cfg(feature = "packet-diagnostics")]
+        crate::diag_sched::peer_lease(token, endpoint, "released-reask");
+        true
+    }
+
+    /// A queued A4AF suggestion is only a preference. Revalidate both
+    /// generations and all ordinary dial gates under the coordinator lock.
+    async fn queued_swap_target(
+        &self,
+        token: emulebb_metadata::JobToken,
+        endpoint: (Ipv4Addr, u16),
+        file: Ed2kHash,
+        (other, hash): (emulebb_metadata::JobToken, Ed2kHash),
+    ) -> Option<Transfer> {
+        let mut state = self.state.lock().await;
+        let now = Instant::now();
+        if state.active_download_peer_endpoints.contains_key(&endpoint)
+            || self.has_download_route(token, endpoint)
+            || self.has_download_route(other, endpoint)
+            || state.transfers.get(&file)?.job_token() != token
+        {
+            return None;
+        }
+        let target = state.transfers.get(&hash)?;
+        if target.job_token() != other || target.state != "downloading" {
+            return None;
+        }
+        let target = target.clone();
+        let registry = &state.download_source_registry;
+        let source = registry.ready_swap_source(token, endpoint, file, hash, now)?;
+        if !self
+            .ed2k_transfers
+            .can_engage_file_source(registry.candidate_count_for_file(now, hash))
+            || registry
+                .endpoint_retry_delay(
+                    now,
+                    ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN,
+                    &source,
+                    hash,
+                    other.job_id,
+                )
+                .is_some()
+            || state.ed2k_dead_sources.is_dead_source(now, hash, &source)
+        {
+            return None;
+        }
+        state
+            .download_source_registry
+            .move_ready_reask(&source, file, other, hash);
+        Some(target)
+    }
+
     async fn release_direct_download_source_leases(
         &self,
         token: emulebb_metadata::JobToken,
@@ -2101,7 +2427,7 @@ impl EmulebbCore {
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::peer_lease(token, endpoint, "released-file");
         }
-        state.download_source_registry.release_file(hash);
+        state.download_source_registry.retire_file(hash);
     }
 
     /// Dead-list every FNF-answering source for `file_hash` for the oracle
@@ -2117,12 +2443,12 @@ impl EmulebbCore {
         file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
-        if !self.download_attempts.owns_observation(token) {
-            return 0;
-        }
         let swap_targets = {
             let mut state = self.state.lock().await;
-            let now = Instant::now();
+            if !self.download_attempts.owns_observation(token) {
+                return 0;
+            }
+            let now = tokio::time::Instant::now().into_std();
             let mut seen_targets = HashSet::new();
             let mut swap_targets = Vec::new();
             for source in sources {
@@ -2134,7 +2460,7 @@ impl EmulebbCore {
                 }
                 state
                     .download_source_registry
-                    .remove_candidate(source, file_hash);
+                    .remove_candidate(source, file_hash, token.job_id);
                 if let Some(target) = wanted_a4af_swap_target(&state, source, file_hash)
                     && seen_targets.insert(target.hash.clone())
                 {
@@ -2167,6 +2493,7 @@ impl EmulebbCore {
         file_hash: Ed2kHash,
         source_tcp_endpoint: (Ipv4Addr, u16),
         source_user_hash: Option<[u8; 16]>,
+        lease_id: Option<u64>,
     ) -> bool {
         let (swap_target, source) = {
             let mut state = self.state.lock().await;
@@ -2174,6 +2501,11 @@ impl EmulebbCore {
                 .active_download_peer_endpoints
                 .get(&source_tcp_endpoint)
                 != Some(&token)
+                || lease_id.is_some_and(|id| {
+                    !state
+                        .download_source_registry
+                        .owns_reask(source_tcp_endpoint, id, file_hash)
+                })
             {
                 return false;
             }
@@ -2196,7 +2528,7 @@ impl EmulebbCore {
             }
             state
                 .download_source_registry
-                .remove_candidate(&source, file_hash);
+                .remove_candidate(&source, file_hash, token.job_id);
             // SourceReleased follows SourceDead, but the swap-target task may run
             // first. Release the old lease atomically; the later event is
             // idempotent.
@@ -2205,6 +2537,9 @@ impl EmulebbCore {
             state.download_source_registry.release_endpoint(endpoint);
             (wanted_a4af_swap_target(&state, &source, file_hash), source)
         };
+        // SourceDead already settled this exact lease. The following
+        // SourceReleased is stale and cannot wake the selection for us.
+        self.download_attempts.wake(token);
         self.remove_persisted_download_source(token, file_hash, &source)
             .await;
         if let Some(target) = swap_target {
@@ -2223,7 +2558,7 @@ impl EmulebbCore {
     ) {
         if let Err(error) = self
             .ed2k_transfers
-            .remove_source_identity(token, source.ip, source.tcp_port, source.user_hash)
+            .remove_discovered_source(token, source)
             .await
         {
             tracing::warn!(
@@ -2241,33 +2576,50 @@ impl EmulebbCore {
         sources: &[Ed2kFoundSource],
     ) -> (usize, usize) {
         let mut state = self.state.lock().await;
+        Self::register_source_candidates_locked(&mut state, file_hash, sources)
+    }
+
+    fn register_source_candidates_locked(
+        state: &mut CoreState,
+        file_hash: Ed2kHash,
+        sources: &[Ed2kFoundSource],
+    ) -> (usize, usize) {
         let now = Instant::now();
         let source_count_before = state
             .download_source_registry
             .candidate_count_for_file(now, file_hash);
         for source in sources {
-            // Admission gate (oracle DownloadQueue.cpp:1420/:1530 CheckAndAdd*
-            // paths): a dead-listed (source, file) pair is not re-admitted to
-            // the source registry while its 45-minute block runs.
-            if state
-                .ed2k_dead_sources
-                .is_dead_source(now, file_hash, source)
-            {
-                continue;
-            }
-            state.download_source_registry.add_candidate(
-                now,
-                DownloadSourceCandidate {
-                    file_hash,
-                    source: source.clone(),
-                    last_seen: now,
-                },
-            );
+            Self::observe_source_locked(state, now, file_hash, source);
         }
         let source_count_after = state
             .download_source_registry
             .candidate_count_for_file(now, file_hash);
         (source_count_before, source_count_after)
+    }
+
+    fn observe_source_locked(
+        state: &mut CoreState,
+        now: Instant,
+        file_hash: Ed2kHash,
+        source: &Ed2kFoundSource,
+    ) {
+        // Admission gate (oracle DownloadQueue.cpp:1420/:1530 CheckAndAdd*
+        // paths): a dead-listed (source, file) pair is not re-admitted to
+        // the source registry while its 45-minute block runs.
+        if state
+            .ed2k_dead_sources
+            .is_dead_source(now, file_hash, source)
+        {
+            return;
+        }
+        state.download_source_registry.add_candidate(
+            now,
+            DownloadSourceCandidate {
+                file_hash,
+                source: source.clone(),
+                last_seen: now,
+            },
+        );
     }
 
     /// Build the ordered other-file plans a leased peer may visit on the same
@@ -2281,17 +2633,15 @@ impl EmulebbCore {
     ) -> HashMap<(Ipv4Addr, u16), Vec<Ed2kPeerDownloadFile>> {
         let candidates = {
             let state = self.state.lock().await;
-            let now = Instant::now();
+            let now = tokio::time::Instant::now().into_std();
             let mut by_endpoint = HashMap::new();
             for source in sources {
                 let alternates = state
                     .download_source_registry
                     .swap_targets_for_peer(source, current_file_hash)
                     .filter_map(|candidate| {
-                        let target = state.transfers.get(&candidate.file_hash)?;
-                        if !should_retry_download_attempt_state(&target.state) {
-                            return None;
-                        }
+                        let target =
+                            eligible_a4af_target(&state, source, candidate.file_hash, now)?;
                         Some((
                             true,
                             target.size_bytes.saturating_sub(target.completed_bytes),
@@ -2419,19 +2769,22 @@ impl EmulebbCore {
         file_hash: Ed2kHash,
         sources: &[Ed2kFoundSource],
     ) -> usize {
+        let reask_handle = self.ed2k_reask_handle.lock().unwrap().clone();
+        let mut state = self.state.lock().await;
+        // A removal may have cancelled this observation while we waited for Core.
         if !self.download_attempts.owns_observation(token) {
             return 0;
         }
-        let reask_handle = self.ed2k_reask_handle.lock().unwrap().clone();
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let mut held = 0usize;
         for source in sources {
             let live_count = state
                 .download_source_registry
                 .candidate_count_for_file(now, file_hash);
             if self.ed2k_transfers.should_purge_nnp_source(live_count)
-                && state.download_source_registry.try_nnp_purge(now, file_hash)
+                && state
+                    .download_source_registry
+                    .try_nnp_purge(now, token.job_id)
             {
                 // Oracle NNP retention purge (PartFile.cpp:3056-3062): under
                 // source-cap pressure the NNP source is removed to make room
@@ -2439,13 +2792,15 @@ impl EmulebbCore {
                 // source_dropped like every genuine registry removal).
                 state
                     .download_source_registry
-                    .remove_candidate(source, file_hash);
+                    .remove_candidate(source, file_hash, token.job_id);
                 continue;
             }
-            if state
-                .download_source_registry
-                .mark_no_needed_parts(now, source, file_hash)
-            {
+            if state.download_source_registry.mark_no_needed_parts(
+                now,
+                source,
+                file_hash,
+                token.job_id,
+            ) {
                 held += 1;
                 crate::diag_sched::source_nnp_held(file_hash, source);
                 // Double the UDP reask cadence too when the source has a loop
@@ -2490,7 +2845,11 @@ impl EmulebbCore {
             )
             .await
             {
-                Ok(Ed2kBackgroundKeywordSearchOutcome::Replied(results)) => {
+                Ok(
+                    Ed2kBackgroundKeywordSearchOutcome::Replied(results)
+                    | Ed2kBackgroundKeywordSearchOutcome::ContinuationTimedOut(results)
+                    | Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(results),
+                ) => {
                     if let Some(candidate) = select_ed2k_download_size(&results, file_hash) {
                         learned = Some(candidate);
                         tracing::debug!(
@@ -2527,23 +2886,23 @@ impl EmulebbCore {
         Ok(learned)
     }
 
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "linear protocol orchestration flow"
-    )]
     async fn acquire_ed2k_sources(
         &self,
         network: &Ed2kNetworkConfig,
         transfer: &ed2k_source_batch::DownloadSourceTarget,
         file_hash: Ed2kHash,
-        file_size: u64,
+        cancel: &CancellationToken,
         allow_server_source_refresh: bool,
-        include_remembered: bool,
+        mut delivery: SourceDelivery,
     ) -> Result<Vec<Ed2kFoundSource>> {
-        let cancel = CancellationToken::new();
-        let config = self.effective_ed2k_config(&network.ed2k).await;
-        self.resolve_download_hostname_hints(network, transfer.token)
-            .await?;
+        let file_size = transfer.size_bytes;
+        let include_remembered = matches!(delivery, SourceDelivery::Merged);
+        let connect_timeout_secs = network.ed2k.connect_timeout_secs;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(Vec::new()),
+            result = self.resolve_download_hostname_hints(network, transfer.token) => result?,
+        }
         let mut sources = Vec::new();
         let mut discovery = HashMap::new();
         let mut remember_discovery = |reported: &[Ed2kFoundSource], mechanism| {
@@ -2554,89 +2913,32 @@ impl EmulebbCore {
         let background_search = self.connected_ed2k_search_session().await;
         let preferred_endpoint = background_search
             .as_ref()
-            .and_then(|(_, endpoint, _)| *endpoint);
+            .and_then(|(_, endpoint, ..)| *endpoint);
         let has_background_search = background_search.is_some();
         if allow_server_source_refresh
-            && let Some((handle, _, server_flags)) = background_search.as_ref()
+            && let Some((handle, _, server_flags, generation)) = background_search
         {
-            let claimed_batch = {
-                let mut state = self.state.lock().await;
-                claim_connected_server_source_batch(
-                    &mut state,
+            let found = self
+                .connected_source_results(
+                    handle.source_batch(generation),
+                    server_flags,
                     transfer,
                     file_hash,
-                    *server_flags,
-                    Instant::now(),
+                    Duration::from_secs(connect_timeout_secs.max(15)),
+                    cancel,
                 )
-            };
-            if !claimed_batch.targets.is_empty() {
-                let timeout = Duration::from_secs(config.connect_timeout_secs.max(15));
-                let mut capability_skipped = Vec::new();
-                let result = search_source_batch_via_background_session(
-                    handle,
-                    &claimed_batch.targets,
-                    timeout,
-                    &cancel,
-                    &mut capability_skipped,
-                )
-                .await;
-                if !capability_skipped.is_empty() {
-                    let mut state = self.state.lock().await;
-                    claimed_batch.release_capability_skips(&mut state, &capability_skipped);
-                }
-                match result {
-                    Ok(results_by_hash) => {
-                        for (result_hash, mut result) in results_by_hash {
-                            let wire_source_count = result.sources.len();
-                            let mut results = std::mem::take(&mut result.sources);
-                            if !network.ip_filter.is_empty() {
-                                results.retain(|source| !network.ip_filter.is_filtered(source.ip));
-                            }
-                            let ban_store = self.ed2k_transfers.ban_store();
-                            results.retain(|source| {
-                                !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
-                            });
-                            if let Some(batch_transfer) = claimed_batch.transfers.get(&result_hash)
-                            {
-                                // WHY: apply the decoded TCP result at its causal
-                                // boundary so the diagnostic counts cannot absorb
-                                // later UDP/Kad supplements. The caller's aggregate
-                                // registration remains an idempotent refresh.
-                                let (source_count_before, source_count_after) = self
-                                    .register_download_source_candidates(result_hash, &results)
-                                    .await;
-                                emit_server_source_result_applied(
-                                    &result,
-                                    result_hash,
-                                    wire_source_count,
-                                    source_count_before,
-                                    source_count_after,
-                                );
-                                if result_hash != file_hash {
-                                    self.remember_ed2k_sources(
-                                        batch_transfer.token,
-                                        &results,
-                                        Some(emulebb_metadata::DownloadDiscoverySource::ServerTcp),
-                                    )
-                                    .await?;
-                                }
-                            }
-                            if result_hash == file_hash {
-                                remember_discovery(
-                                    &results,
-                                    emulebb_metadata::DownloadDiscoverySource::ServerTcp,
-                                );
-                                merge_download_sources(&mut sources, results);
-                            }
-                        }
-                    }
-                    Err(error) => tracing::warn!(
-                        "ED2K background source batch search failed file_hash={} target_count={} error={error}",
-                        file_hash,
-                        claimed_batch.targets.len()
-                    ),
-                }
+                .await?;
+            if cancel.is_cancelled() {
+                return Ok(Vec::new());
             }
+            let origin = emulebb_metadata::DownloadDiscoverySource::ServerTcp;
+            delivery
+                .retain_for_probe(self, transfer, file_hash, &found, origin, cancel)
+                .await?;
+            if include_remembered {
+                remember_discovery(&found, origin);
+            }
+            merge_download_sources(&mut sources, found);
         }
         // Stock eMule obtains server sources through the connected server TCP
         // session and global UDP walks. Do not open fresh TCP server login
@@ -2645,9 +2947,9 @@ impl EmulebbCore {
         // OP_IDCHANGE, which is both non-stock and hostile to public servers.
         let udp_source_cap = self.ed2k_transfers.source_supplement_cap();
         if allow_server_source_refresh
+            && !cancel.is_cancelled()
             && has_background_search
-            && should_query_server_udp_source_supplement(sources.len(), udp_source_cap)
-            && let Ok(mut walk) = self.ed2k_udp_source_walk.try_lock()
+            && let Ok(mut walk) = Arc::clone(&self.ed2k_udp_source_walk).try_lock_owned()
         {
             let batch = {
                 let state = self.state.lock().await;
@@ -2656,112 +2958,60 @@ impl EmulebbCore {
                     &state,
                     transfer,
                     file_hash,
-                    sources.len(),
                     udp_source_cap,
                     Instant::now(),
                 )
             };
             if !batch.targets.is_empty() {
-                let dead_server_endpoints = self
-                    .ed2k_dead_server_endpoints(config.dead_server_retries)
-                    .await;
-                let result = search_source_udp_server_batches(
-                    Ed2kUdpSourceBatchSearchOptions {
-                        bind_ip: network.bind_ip,
-                        config: &config,
-                        preferred_endpoint,
-                        excluded_endpoint: global_udp_source_search_excluded_endpoint(
-                            has_background_search,
-                            preferred_endpoint,
-                        ),
-                        dead_server_endpoints: &dead_server_endpoints,
-                        max_attempts: global_udp_source_batch_server_attempts(&config),
-                        targets: &batch.targets,
-                        last_sent_at: walk.last_sent_at,
-                        timeout: Duration::from_secs(config.connect_timeout_secs.max(15)),
-                        cancel: &cancel,
-                    },
-                    |hashes, sent_at| walk.record_send(hashes, sent_at),
-                )
-                .await;
-                drop(walk);
-                match result {
-                    Ok(results_by_hash) => {
-                        for (result_hash, results) in results_by_hash {
-                            for mut result in results {
-                                let wire_source_count = result.sources.len();
-                                if !network.ip_filter.is_empty() {
-                                    result
-                                        .sources
-                                        .retain(|source| !network.ip_filter.is_filtered(source.ip));
-                                }
-                                let ban_store = self.ed2k_transfers.ban_store();
-                                result.sources.retain(|source| {
-                                    !ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
-                                });
-                                if let Some(batch_transfer) = batch.transfers.get(&result_hash) {
-                                    // WHY: retain the accepted UDP packet's receive
-                                    // trace through the exact registry mutation. A
-                                    // later aggregate count could include TCP/Kad
-                                    // supplements and would not prove this reply was
-                                    // causally applied.
-                                    let (source_count_before, source_count_after) = self
-                                        .register_download_source_candidates(
-                                            result_hash,
-                                            &result.sources,
-                                        )
-                                        .await;
-                                    emit_server_udp_source_result_applied(
-                                        &result,
-                                        result_hash,
-                                        wire_source_count,
-                                        source_count_before,
-                                        source_count_after,
-                                    );
-                                    if result_hash != file_hash {
-                                        self.remember_ed2k_sources(
-                                            batch_transfer.token,
-                                            &result.sources,
-                                            Some(emulebb_metadata::DownloadDiscoverySource::ServerUdp),
-                                        )
-                                        .await?;
-                                    }
-                                }
-                                if result_hash == file_hash {
-                                    remember_discovery(
-                                        &result.sources,
-                                        emulebb_metadata::DownloadDiscoverySource::ServerUdp,
-                                    );
-                                    merge_download_sources(&mut sources, result.sources);
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => tracing::warn!(
-                        "ED2K UDP source batch search failed file_hash={} target_count={} error={error}",
-                        file_hash,
-                        batch.targets.len()
-                    ),
+                // Capability and hostname status can change during TCP discovery.
+                let config = self.effective_ed2k_config(&network.ed2k).await;
+                let request = UdpSourceRequest {
+                    hash: file_hash,
+                    cancel: cancel.clone(),
+                    delivery,
+                };
+                let found = self
+                    .udp_source_results(config, preferred_endpoint, walk, batch, request)
+                    .await?;
+                if include_remembered {
+                    remember_discovery(
+                        &found,
+                        emulebb_metadata::DownloadDiscoverySource::ServerUdp,
+                    );
                 }
+                merge_download_sources(&mut sources, found);
             }
         }
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        let kad_source_cap = self.ed2k_transfers.source_supplement_cap();
+        if !include_remembered {
+            // The cold job already committed each server reply. Only Kad
+            // observations still need the final write and callback handoff.
+            sources.clear();
+        }
         if file_size != 0
-            && should_query_kad_source_supplement(
-                sources.len(),
-                self.ed2k_transfers.source_supplement_cap(),
-            )
-            && {
-                let mut state = self.state.lock().await;
-                claim_kad_source_refresh(&mut state, &transfer.hash, Instant::now())
-            }
             && let Some(dht) = self.ed2k_dht_node().await
+            && dht.is_running()
+            && let Some((reservation, existing_source_count)) = {
+                let mut state = self.state.lock().await;
+                // The UDP walk can last several seconds. Decide against
+                // the live registry at the instant we claim the Kad clock.
+                let now = Instant::now();
+                let count = state
+                    .download_source_registry
+                    .candidate_count_for_file(now, file_hash);
+                if should_query_kad_source_supplement(count, kad_source_cap) {
+                    claim_kad_source_refresh(&mut state, file_hash, now).map(|claim| (claim, count))
+                } else {
+                    None
+                }
+            }
         {
             let timeout = Duration::from_secs(
-                config
-                    .connect_timeout_secs
-                    .max(ED2K_DOWNLOAD_KAD_SOURCE_TIMEOUT_FLOOR_SECS),
+                connect_timeout_secs.max(ED2K_DOWNLOAD_KAD_SOURCE_TIMEOUT_FLOOR_SECS),
             );
-            let existing_source_count = sources.len();
             let started = Instant::now();
             tracing::debug!(
                 target: "emulebb_core::download_source_preparation",
@@ -2772,7 +3022,22 @@ impl EmulebbCore {
             );
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::kad_download_lookup(transfer.token, file_hash, None);
-            let kad_sources = collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout).await;
+            let lookup =
+                collect_kad_ed2k_sources(&dht, file_hash, file_size, timeout, cancel, |source| {
+                    self.register_kad_source_observation(
+                        network,
+                        cancel,
+                        transfer.token,
+                        file_hash,
+                        source,
+                    )
+                })
+                .await;
+            if lookup.confirmed_unsent() {
+                let mut state = self.state.lock().await;
+                reservation.release_unsent(&mut state, Instant::now());
+            }
+            let kad_sources = lookup.sources;
             let kad_source_count = kad_sources.len();
             #[cfg(feature = "packet-diagnostics")]
             crate::diag_sched::kad_download_lookup(
@@ -2801,6 +3066,9 @@ impl EmulebbCore {
         // MFC keeps sources attached to the part file across later source
         // searches, so fresh non-empty lookups must not hide older direct
         // endpoints that remain valid candidates for the same file.
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         if include_remembered {
             self.merge_remembered_ed2k_sources(transfer.token, file_hash, &mut sources)
                 .await?;
@@ -2816,45 +3084,24 @@ impl EmulebbCore {
                 "ED2K dropped {dropped} self-source(s) for file_hash={file_hash} (own user-hash or endpoint)"
             );
         }
-        // WHY: ban + IP-filter at the acquisition chokepoint. eMule
-        // `CDownloadQueue::CheckAndAddSource` gates EVERY added source, but the
-        // connected-server, Kad, and remembered merge legs above add sources
-        // without filtering (only the UDP-batch leg pre-filters). Apply it once
-        // over the fully-merged set before any source is remembered, returned, or
-        // dialed, so a banned / ip-filtered peer reflected back by a server or Kad
-        // on an initial OR requery lookup can never be leased. Invariant: no
-        // banned/filtered endpoint leaves acquire_ed2k_sources.
-        if !network.ip_filter.is_empty() {
-            sources.retain(|source| !network.ip_filter.is_filtered(source.ip));
-        }
-        let acquire_ban_store = self.ed2k_transfers.ban_store();
-        sources.retain(|source| {
-            !acquire_ban_store.is_banned(Some(source.ip), source.user_hash.as_ref())
-        });
-        for source in &sources {
-            self.ed2k_transfers
-                .remember_discovered_source(
-                    transfer.token,
-                    source,
-                    discovery.get(&source.identity_key()).copied(),
-                )
-                .await?;
+        // Check the merged set again. Remembered peers and Kad hints may
+        // have joined after the server packet's own ban and IP filtering.
+        let bans = self.ed2k_transfers.ban_store();
+        sources.retain(|source| source_allowed_by_policy(source, &network.ip_filter, &bans));
+        if !self
+            .ed2k_transfers
+            .remember_discovered_sources(
+                transfer.token,
+                file_hash,
+                &sources,
+                |source| discovery.get(&source.identity_key()).copied(),
+                cancel,
+            )
+            .await?
+        {
+            return Ok(Vec::new());
         }
         Ok(sources)
-    }
-
-    async fn remember_ed2k_sources(
-        &self,
-        token: emulebb_metadata::JobToken,
-        sources: &[Ed2kFoundSource],
-        discovery_source: Option<emulebb_metadata::DownloadDiscoverySource>,
-    ) -> Result<()> {
-        for source in sources {
-            self.ed2k_transfers
-                .remember_discovered_source(token, source, discovery_source)
-                .await?;
-        }
-        Ok(())
     }
 
     async fn merge_remembered_ed2k_sources(
@@ -2930,12 +3177,12 @@ impl EmulebbCore {
     async fn connected_ed2k_search_handle(&self) -> Option<Ed2kServerSearchHandle> {
         self.connected_ed2k_search_session()
             .await
-            .map(|(handle, _, _)| handle)
+            .map(|(handle, ..)| handle)
     }
 
     async fn connected_ed2k_search_session(
         &self,
-    ) -> Option<(Ed2kServerSearchHandle, Option<SocketAddr>, Option<u32>)> {
+    ) -> Option<(Ed2kServerSearchHandle, Option<SocketAddr>, Option<u32>, u64)> {
         let (handle, server_state) = {
             let runtime_guard = self.ed2k_runtime.lock().await;
             let runtime = runtime_guard.as_ref()?;
@@ -2948,9 +3195,12 @@ impl EmulebbCore {
             )
         };
         let state = server_state.read().await;
-        state
-            .connected
-            .then_some((handle, state.endpoint, state.server_flags))
+        state.connected.then_some((
+            handle,
+            state.endpoint,
+            state.server_flags,
+            state.session_generation,
+        ))
     }
 
     async fn ed2k_dht_node(&self) -> Option<DhtNode> {
@@ -3056,6 +3306,7 @@ impl EmulebbCore {
         network: &Ed2kNetworkConfig,
         target: &download_callback::CallbackDownloadTarget,
         sources: &[Ed2kFoundSource],
+        tried: Option<&HashSet<[u8; 16]>>,
         callback_window: Duration,
         cancel: &CancellationToken,
     ) -> bool {
@@ -3065,6 +3316,9 @@ impl EmulebbCore {
         {
             return false;
         }
+        let callback = self
+            .ed2k_reachability
+            .callback_endpoint(network.listen_port);
         if self.ed2k_self_tcp_firewalled().await {
             return false;
         }
@@ -3075,19 +3329,17 @@ impl EmulebbCore {
         else {
             return false;
         };
-        let direct_callback = DirectCallbackSender::new(dht, self.ed2k_reachability.clone());
-        let our_tcp_port = self
-            .ed2k_reachability
-            .advertised_tcp_port(network.listen_port);
+        let our_tcp_port = callback.tcp_port();
+        let direct_callback = DirectCallbackSender::new(dht, callback);
         let our_user_hash = network.user_hash;
         let our_connect_options = emule_connect_options(network.ed2k.obfuscation_enabled);
         let mut pending = false;
-        for source in sources
-            .iter()
-            .filter(|source| source.is_direct_callback_source())
-        {
+        for source in sources {
             if cancel.is_cancelled() {
                 return pending;
+            }
+            if !source.is_direct_callback_source() {
+                continue;
             }
             let Some(source_udp_port) = source.source_udp_port else {
                 continue;
@@ -3101,7 +3353,17 @@ impl EmulebbCore {
                 );
                 continue;
             };
+            if tried.is_some_and(|attempts| attempts.contains(&source_user_hash)) {
+                continue;
+            }
             let dest = SocketAddr::new(IpAddr::V4(source.ip), source_udp_port);
+            // Leave the independent Buddy route eligible without reserving
+            // a direct ticket or charging the peer's callback cooldown.
+            if !direct_callback.can_target(dest)
+                || !self.admit_callback_source(target, source).await
+            {
+                continue;
+            }
             let callback_download = target.download_for_source(source);
             let callback_ticket = match Ed2kCallbackTicketRequest::direct_udp(
                 dest,
@@ -3142,15 +3404,9 @@ impl EmulebbCore {
                     continue;
                 }
             };
-            let callback_cooldown_permit = {
-                let mut state = self.state.lock().await;
-                claim_ed2k_direct_callback_request(
-                    &mut state.ed2k_direct_callback_last_sent,
-                    dest,
-                    source_user_hash,
-                    Instant::now(),
-                )
-            };
+            let callback_cooldown_permit = self
+                .ed2k_transfers
+                .claim_direct_callback(dest, source_user_hash);
             let Some(callback_cooldown_permit) = callback_cooldown_permit else {
                 let _ = self
                     .ed2k_transfers
@@ -3166,13 +3422,7 @@ impl EmulebbCore {
                 .ed2k_transfers
                 .begin_callback_ticket_dispatch(callback_dispatch_permit)
             else {
-                let cooldown_cancelled = {
-                    let mut state = self.state.lock().await;
-                    cancel_ed2k_direct_callback_request(
-                        &mut state.ed2k_direct_callback_last_sent,
-                        callback_cooldown_permit,
-                    )
-                };
+                let cooldown_cancelled = callback_cooldown_permit.cancel();
                 tracing::debug!(
                     "direct UDP callback settled before dispatch file_hash={} source={dest} cooldown_cancelled={cooldown_cancelled}",
                     target.hash,
@@ -3187,7 +3437,6 @@ impl EmulebbCore {
                 .dispatch(
                     DirectCallbackArgs {
                         dest,
-                        our_tcp_port,
                         our_user_hash,
                         connect_options: our_connect_options,
                         dest_user_hash: Some(source_user_hash),
@@ -3201,14 +3450,7 @@ impl EmulebbCore {
                 Ok(DirectCallbackDispatchOutcome::Sent) => {
                     pending = true;
                     let ticket_outcome = callback_dispatch_guard.mark_dispatched();
-                    let cooldown_committed = {
-                        let mut state = self.state.lock().await;
-                        commit_ed2k_direct_callback_request(
-                            &mut state.ed2k_direct_callback_last_sent,
-                            callback_cooldown_permit,
-                            Instant::now(),
-                        )
-                    };
+                    let cooldown_committed = callback_cooldown_permit.commit();
                     tracing::debug!(
                         "sent OP_DIRECTCALLBACKREQ file_hash={} source={dest} our_tcp_port={our_tcp_port} ticket_outcome={ticket_outcome:?} cooldown_committed={cooldown_committed}",
                         target.hash,
@@ -3216,13 +3458,7 @@ impl EmulebbCore {
                 }
                 Ok(DirectCallbackDispatchOutcome::NotSent { reason }) => {
                     let ticket_cancelled = callback_dispatch_guard.cancel();
-                    let cooldown_cancelled = {
-                        let mut state = self.state.lock().await;
-                        cancel_ed2k_direct_callback_request(
-                            &mut state.ed2k_direct_callback_last_sent,
-                            callback_cooldown_permit,
-                        )
-                    };
+                    let cooldown_cancelled = callback_cooldown_permit.cancel();
                     tracing::warn!(
                         "OP_DIRECTCALLBACKREQ not sent file_hash={} source={dest} ticket_cancelled={ticket_cancelled} cooldown_cancelled={cooldown_cancelled}: {reason}",
                         target.hash,
@@ -3234,14 +3470,7 @@ impl EmulebbCore {
                     // admission and cooldown when cancellation, expiry, or worker
                     // loss cannot prove whether the datagram write started.
                     let ticket_outcome = callback_dispatch_guard.mark_dispatched();
-                    let cooldown_committed = {
-                        let mut state = self.state.lock().await;
-                        commit_ed2k_direct_callback_request(
-                            &mut state.ed2k_direct_callback_last_sent,
-                            callback_cooldown_permit,
-                            Instant::now(),
-                        )
-                    };
+                    let cooldown_committed = callback_cooldown_permit.commit();
                     tracing::warn!(
                         "OP_DIRECTCALLBACKREQ delivery unknown file_hash={} source={dest} ticket_outcome={ticket_outcome:?} cooldown_committed={cooldown_committed}: {error}",
                         target.hash,
@@ -3291,7 +3520,14 @@ impl EmulebbCore {
             Arc::clone(&runtime.server_state)
         };
         let state = server_state.read().await;
-        let endpoint = state.endpoint.map(|endpoint| endpoint.to_string());
+        // A hostname and a separate numeric row can resolve to the same socket.
+        // Only the configured row owns the live presentation.
+        let endpoint = state.endpoint.map(|socket| {
+            state
+                .directory_key
+                .as_deref()
+                .map_or_else(|| socket.to_string(), str::to_owned)
+        });
         let connected = state.connected.then(|| endpoint.clone()).flatten();
         let connecting = state.connecting.then_some(endpoint).flatten();
         let live = ServerLiveDetails {
@@ -3312,8 +3548,8 @@ impl EmulebbCore {
             offer_files_batch_max: state.offer_files_batch_max,
             offer_files_min_interval_ms: state.offer_files_min_interval_ms,
             offer_files_fallback_reason: state.offer_files_fallback_reason.clone(),
-            offer_files_published_entries: state.offer_files_published_entries,
-            offer_files_pending_entries: state.offer_files_pending_entries,
+            offer_files_published_entries: state.offer_files_progress.published_entries,
+            offer_files_pending_entries: state.offer_files_progress.pending_entries,
             obfuscation_tcp_port: state.server_obfuscation_port_tcp,
             obfuscation_udp_port: state.server_obfuscation_port_udp,
             udp_key: state.server_udp_key,
@@ -3351,7 +3587,7 @@ impl EmulebbCore {
             running: true,
             connected: state.connected,
             peer_count: u32::from(state.connected),
-            firewalled: state.connected.then(|| state.tcp_firewalled()).flatten(),
+            firewalled: state.connected.then(|| state.assigned_low_id()).flatten(),
             bootstrapping: None,
             bootstrap_progress: None,
             contact_count: None,
@@ -3524,6 +3760,7 @@ async fn run_configured_kad_bootstrap(dht: DhtNode, shutdown: Arc<AtomicBool>) {
 /// firewall/buddy state so the loop can apply the master
 /// `CSharedFileList::Publish` gate (see [`kad_publish_schedule::kad_publish_allowed`]).
 struct KadPublishLoopRuntime {
+    ceiling: Arc<std::sync::Mutex<u32>>,
     dht: DhtNode,
     reachability: ExternalReachability,
     transfer_runtime: Arc<Ed2kTransferRuntime>,
@@ -3535,9 +3772,23 @@ struct KadPublishLoopRuntime {
     kad_buddy: Arc<Mutex<KadBuddyState>>,
     network: Ed2kNetworkConfig,
     /// Shared queue of files whose NOTES clock must be reset (comment/rating
-    /// edited); drained each tick into the loop-local schedule.
+    /// edited); drained each tick into the daemon's publish schedule.
     kad_notes_dirty: Arc<std::sync::Mutex<HashSet<String>>>,
     file_publication: shared_file_publication::SharedKadFilePublication,
+}
+
+impl KadPublishLoopRuntime {
+    fn pause_capacity(
+        &self,
+        capacity: &mut kad_publish_capacity::Capacity,
+        demand: kad_publish_schedule::PublishDemand,
+    ) {
+        let ceiling = self.ceiling.lock().unwrap();
+        capacity.pause(Instant::now(), *ceiling, demand);
+        let rate = self.dht.set_publish_rate(KAD_PUBLISH_MAX_OUTBOUND_PPS);
+        capacity.coverage.publish_packets_per_second = rate;
+        capacity.coverage.effective_max_packets_per_second = rate;
+    }
 }
 
 /// Re-scan cadence for the shared-file publish loop. The master `Publish()` runs
@@ -3557,10 +3808,9 @@ const KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL: Duration = Duration::from_secs(6
 /// need several rounds to drain; this keeps each async loop slice bounded while
 /// the rotating cursor prevents first-file starvation.
 const KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET: usize = 256;
-/// Per-kind new publish starts per 2s round. MFC active store caps are 3/4/1,
-/// but each `CSharedFileList::Publish()` tick starts at most one keyword target,
-/// one source file, and one notes file. Keep Rust's start cadence the same so a
-/// large library does not burst-fill the shared DHT search pool.
+/// Stock one-per-class start cadence and 3/4/1 slots remain the baseline
+/// for small libraries and constrained hosts. Larger lanes still use stock
+/// request shapes, per-destination pacing and the same expiry clocks.
 const KAD_KEYWORD_PUBLISH_BUDGET: usize = 1;
 /// Master caps one STOREKEYWORD request to 150 file IDs for the selected keyword.
 const KAD_KEYWORD_PUBLISH_FILE_LIMIT: usize = 150;
@@ -3572,10 +3822,7 @@ const KAD_NOTES_PUBLISH_IN_FLIGHT_CAP: usize = 1;
 const KAD_SHARED_FILE_PUBLISH_KIND_CAP_TOTAL: usize = KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP
     + KAD_SOURCE_PUBLISH_IN_FLIGHT_CAP
     + KAD_NOTES_PUBLISH_IN_FLIGHT_CAP;
-/// Keep one DHT traversal permit free for interactive searches, bootstrap
-/// refresh, and firewall/buddy maintenance while large-library publishing runs.
-/// The live DHT cap is raised to this total plus the MFC store caps so shared
-/// publishing can reach `3 keyword + 4 source + 1 notes` concurrently.
+/// Smallest normal pool reserves one search. Larger pools reserve four.
 const KAD_SHARED_FILE_PUBLISH_RESERVED_SEARCH_PERMITS: usize = 1;
 const KAD_SHARED_FILE_PUBLISH_DHT_SEARCH_CAP: usize =
     KAD_SHARED_FILE_PUBLISH_KIND_CAP_TOTAL + KAD_SHARED_FILE_PUBLISH_RESERVED_SEARCH_PERMITS;
@@ -3599,6 +3846,15 @@ enum KadSharedPublishKind {
 }
 
 impl KadSharedPublishKind {
+    /// Count contacts with a complete batch. Normalized keyword answers can
+    /// combine replies from different contacts that each missed a chunk.
+    fn acknowledged_contacts(self, stats: PublishAttemptStats) -> u32 {
+        match self {
+            Self::Keyword => stats.fully_acked_keyword_contacts,
+            Self::Source | Self::Notes => stats.acked_contacts,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Keyword => "keyword",
@@ -3608,8 +3864,15 @@ impl KadSharedPublishKind {
     }
 }
 
+use emulebb_ed2k::ed2k_transfer::{Advertisement, AdvertisementKind};
+
+type KadAdvertisementSet = Arc<HashMap<[u8; 16], Advertisement>>;
+
 #[derive(Debug)]
 struct KadSharedPublishOutcome {
+    // SOURCE keeps its advertisement with the route proof. KEYWORD and
+    // NOTES must check each original row at completion as well as dispatch.
+    advertisements: KadAdvertisementSet,
     kind: KadSharedPublishKind,
     file_hashes: Vec<String>,
     /// Keyword term and the canonical target used by the completed store request.
@@ -3622,18 +3885,39 @@ struct KadSharedPublishOutcome {
 #[derive(Debug)]
 struct KadSourcePublishCompletion {
     attempt: kad_publish_schedule::SourcePublishAttempt,
-    relay: Option<CancellationToken>,
+    guard: emulebb_kad_dht::publish::SourcePublishGuard,
 }
 
 #[derive(Debug)]
 enum KadSharedPublishError {
     Busy,
     TimedOut,
-    Failed(String),
+    DestinationDeferred,
+    Failed(DhtError),
+}
+
+impl From<DhtError> for KadSharedPublishError {
+    fn from(error: DhtError) -> Self {
+        match error {
+            DhtError::SearchBusy => Self::Busy,
+            DhtError::SearchTimeout => Self::TimedOut,
+            err if err.is_rate_limited() => Self::DestinationDeferred,
+            err => Self::Failed(err),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KadPublishRollback {
+    Busy { started_at: Instant },
+    Withdrawn,
+    Paced { now: Instant },
 }
 
 #[derive(Debug, Default)]
 struct KadSharedPublishActiveCounts {
+    capacity: kad_publish_capacity::Capacity,
+    buddy_indexes: emulebb_kad_dht::publish::BuddySourceIndexes,
     keyword: usize,
     source: usize,
     notes: usize,
@@ -3649,7 +3933,7 @@ impl KadSharedPublishActiveCounts {
     }
 
     fn can_start(&self, kind: KadSharedPublishKind) -> bool {
-        self.count(kind) < kad_shared_publish_kind_cap(kind)
+        self.count(kind) < self.capacity.slots(kind)
     }
 
     fn started(&mut self, kind: KadSharedPublishKind) {
@@ -3673,6 +3957,7 @@ impl KadSharedPublishActiveCounts {
         diagnostics: &mut KadPublishDiagnostics,
         available_search_permits: usize,
     ) {
+        diagnostics.coverage = self.capacity.snapshot();
         diagnostics.active_keyword_publishes = self.keyword;
         diagnostics.active_source_publishes = self.source;
         diagnostics.active_notes_publishes = self.notes;
@@ -3685,19 +3970,12 @@ fn unix_time_millis() -> i64 {
     i64::try_from(nanos.div_euclid(1_000_000)).expect("time's date range fits signed milliseconds")
 }
 
+#[cfg(test)]
 fn kad_shared_publish_kind_cap(kind: KadSharedPublishKind) -> usize {
     match kind {
         KadSharedPublishKind::Keyword => KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP,
         KadSharedPublishKind::Source => KAD_SOURCE_PUBLISH_IN_FLIGHT_CAP,
         KadSharedPublishKind::Notes => KAD_NOTES_PUBLISH_IN_FLIGHT_CAP,
-    }
-}
-
-fn diag_publish_kind(kind: KadSharedPublishKind) -> diag_kad_event::KadPublishKind {
-    match kind {
-        KadSharedPublishKind::Keyword => diag_kad_event::KadPublishKind::Keyword,
-        KadSharedPublishKind::Source => diag_kad_event::KadPublishKind::Source,
-        KadSharedPublishKind::Notes => diag_kad_event::KadPublishKind::Notes,
     }
 }
 
@@ -3707,28 +3985,55 @@ fn kad_shared_file_publish_in_flight_budget(runtime: &KadPublishLoopRuntime) -> 
 
 fn kad_shared_file_publish_in_flight_budget_for(max_concurrent_searches: usize) -> usize {
     max_concurrent_searches
-        .saturating_sub(KAD_SHARED_FILE_PUBLISH_RESERVED_SEARCH_PERMITS)
-        .clamp(1, KAD_SHARED_FILE_PUBLISH_KIND_CAP_TOTAL)
+        .saturating_sub(kad_publish_capacity::reserved(max_concurrent_searches))
+        .max(1)
 }
 
-async fn run_kad_shared_file_publish_loop(
-    runtime: KadPublishLoopRuntime,
-    shutdown: Arc<AtomicBool>,
-) {
+// WHY: the persisted clocks have no WAN address. Keep the last observed IP
+// and scan cursor through rebinds so a changed IP retires old source clocks
+// in constant time, including files still waiting for their turn in the scan.
+#[derive(Default)]
+struct KadPublishScheduleSlot(Mutex<Option<kad_publish_schedule::KadPublishSchedule>>);
+
+impl KadPublishScheduleSlot {
+    async fn acquire(
+        &self,
+        store: &MetadataStore,
+    ) -> tokio::sync::MappedMutexGuard<'_, kad_publish_schedule::KadPublishSchedule> {
+        tokio::sync::MutexGuard::map(self.0.lock().await, |slot| {
+            slot.get_or_insert_with(|| load_kad_publish_schedule(store))
+        })
+    }
+}
+
+fn load_kad_publish_schedule(store: &MetadataStore) -> kad_publish_schedule::KadPublishSchedule {
     let mut schedule = kad_publish_schedule::KadPublishSchedule::new();
-    hydrate_kad_outbound_publish_schedule(&runtime.metadata_store, &mut schedule);
+    hydrate_kad_outbound_publish_schedule(store, &mut schedule);
     if let Err(error) = restore_kad_keyword_load_deferrals(
-        &runtime.metadata_store,
+        store,
         &mut schedule,
         Instant::now(),
         OffsetDateTime::now_utc().unix_timestamp(),
     ) {
         tracing::warn!("failed to restore Kad keyword load deferrals: {error:#}");
     }
+    schedule
+}
+
+async fn run_kad_shared_file_publish_loop(
+    runtime: KadPublishLoopRuntime,
+    schedules: Arc<KadPublishScheduleSlot>,
+    shutdown: Arc<AtomicBool>,
+) {
+    // Only a publisher owns this guard. Aborting the old loop drops its
+    // tasks and releases the same schedule to the replacement runtime.
+    let mut schedule = schedules.acquire(&runtime.metadata_store).await;
     let mut publish_tasks = JoinSet::new();
     let mut active_counts = KadSharedPublishActiveCounts::default();
     let mut last_publish_snapshot = std::time::Instant::now();
+    let mut capacity_log = kad_publish_diagnostics::CapacityLog::default();
     let mut last_load_deferral_prune = Instant::now();
+    let mut tick = Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
         if last_load_deferral_prune.elapsed() >= KAD_KEYWORD_LOAD_DEFERRAL_PRUNE_INTERVAL {
             last_load_deferral_prune = Instant::now();
@@ -3741,7 +4046,9 @@ async fn run_kad_shared_file_publish_loop(
             }
         }
         if !runtime.dht.is_bootstrapped() {
-            let in_flight_budget = kad_shared_file_publish_in_flight_budget(&runtime);
+            runtime.pause_capacity(&mut active_counts.capacity, Default::default());
+            let in_flight_budget = kad_shared_file_publish_in_flight_budget(&runtime)
+                .min(active_counts.capacity.budget());
             let available_search_permits = runtime.dht.available_search_permits();
             kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
                 diagnostics.phase = "waitingBootstrap".to_string();
@@ -3754,11 +4061,12 @@ async fn run_kad_shared_file_publish_loop(
                 diagnostics.in_flight_count = publish_tasks.len();
                 diagnostics.in_flight_budget = in_flight_budget;
                 active_counts.write_diagnostics(diagnostics, available_search_permits);
-                diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-                diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+                diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+                diagnostics.source_budget = active_counts.capacity.source_starts;
                 diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             });
             tokio::time::sleep(Duration::from_secs(KAD_SHARED_FILE_PUBLISH_RETRY_SECS)).await;
+            tick = Instant::now();
             continue;
         }
 
@@ -3786,18 +4094,19 @@ async fn run_kad_shared_file_publish_loop(
         if last_publish_snapshot.elapsed()
             >= Duration::from_secs(KAD_PUBLISH_SNAPSHOT_INTERVAL_SECS)
         {
-            diag_kad_event::kad_publish_snapshot(&kad_publish_diagnostics::snapshot(
-                &runtime.diagnostics,
-            ));
+            let snapshot = kad_publish_diagnostics::snapshot(&runtime.diagnostics);
+            capacity_log.observe(&snapshot.coverage);
+            diag_kad_event::kad_publish_snapshot(&snapshot);
             last_publish_snapshot = std::time::Instant::now();
         }
 
-        let tick_secs = KAD_SHARED_FILE_PUBLISH_TICK_SECS;
-        for _ in 0..tick_secs {
-            if shutdown.load(Ordering::SeqCst) {
+        tick = kad_publish_capacity::next_tick(tick, Instant::now());
+        while !shutdown.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            if now >= tick {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep_until(tick.min(now + Duration::from_secs(1)).into()).await;
         }
     }
     kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
@@ -3806,7 +4115,7 @@ async fn run_kad_shared_file_publish_loop(
     });
 }
 
-/// Drain the pending NOTES-reset queue into the loop-local schedule, resetting
+/// Drain the pending NOTES-reset queue into the publish schedule, resetting
 /// each file's notes clock so an edited comment/rating republishes this tick
 /// (oracle `SetLastPublishTimeKadNotes(0)`).
 fn drain_kad_notes_dirty(
@@ -3818,7 +4127,7 @@ fn drain_kad_notes_dirty(
         Err(poisoned) => poisoned.into_inner().drain().collect(),
     };
     for file_hash in dirty {
-        schedule.reset_notes(&file_hash);
+        schedule.reset_notes(&file_hash, None);
     }
 }
 
@@ -3879,12 +4188,14 @@ fn persist_kad_outbound_publish(
     file_hash: &str,
     key: &MetadataKadOutboundPublishKey,
     published_at_ms: i64,
+    source_route: Option<MetadataKadSourceRoute>,
 ) {
     if let Err(error) = metadata_store.upsert_kad_outbound_publish(
         &MetadataKadOutboundPublish {
             file_hash: file_hash.to_string(),
             key: key.clone(),
             published_at_s: published_at_ms / 1000,
+            source_route,
         },
         OffsetDateTime::now_utc().unix_timestamp(),
     ) {
@@ -3904,12 +4215,21 @@ fn mark_kad_keyword_publish_started(
     started_at: Instant,
     published_at_ms: i64,
 ) {
-    let key = MetadataKadOutboundPublishKey::Keyword(
-        MetadataKadOutboundKeyword::new(keyword).expect("derived Kad keyword is nonempty"),
-    );
+    let term = MetadataKadOutboundKeyword::new(keyword).expect("derived Kad keyword is nonempty");
+    schedule.pace_keyword(keyword_target(keyword), started_at);
     for file_hash in file_hashes {
         schedule.mark_keyword_published(file_hash, keyword, started_at);
-        persist_kad_outbound_publish(metadata_store, file_hash, &key, published_at_ms);
+    }
+    if let Err(error) = metadata_store.upsert_kad_keyword_batch(
+        file_hashes,
+        &term,
+        published_at_ms / 1000,
+        OffsetDateTime::now_utc().unix_timestamp(),
+    ) {
+        tracing::warn!(
+            files = file_hashes.len(),
+            "failed to persist Kad keyword batch: {error:#}"
+        );
     }
 }
 
@@ -3930,6 +4250,7 @@ fn mark_kad_source_publish_started(
         file_hash,
         &MetadataKadOutboundPublishKey::Source,
         published_at_ms,
+        schedule.source_snapshot(),
     );
     attempt
 }
@@ -3947,54 +4268,116 @@ fn mark_kad_notes_publish_started(
         file_hash,
         &MetadataKadOutboundPublishKey::Notes,
         published_at_ms,
+        None,
     );
 }
 
-/// Roll back a Kad publish clock that was advanced at admission when the store
-/// search could not be CREATED (a `Busy` outcome: no search permit acquired, so
-/// no STORE packet was ever sent). Mirrors the oracle's immediate-retry reset for
-/// the `CSearchManager::PrepareLookup(...) == NULL` case — source
-/// `SetLastPublishTimeKadSrc(0, 0)` (SharedFileList.cpp:3389-3390) and notes
-/// `SetLastPublishTimeKadNotes(0)` (:3436-3437); the keyword kind is reset the
-/// same way so a permit-starved keyword store retries next tick rather than
-/// waiting the 24h interval. The persisted admission row is cleared too so a
-/// restart cannot re-hydrate the advanced clock. `TimedOut`/`Failed` are NOT
-/// rolled back: the oracle only resets when the lookup could not be created, and
-/// a search that WAS created and sent keeps its advanced clock (KnownFile.cpp:1839
-/// / SharedFileList.cpp:3342), which also avoids retrying timeout-heavy targets
-/// every tick.
-fn rollback_kad_publish_admission_on_busy(
+/// A search that ran keeps its admission clock even if it times out.
+/// Rewind only the rows the task still owns when a permit was unavailable,
+/// the advertisement was withdrawn or no STORE could leave the host.
+fn rewind_kad_publish_admission(
     metadata_store: &MetadataStore,
     schedule: &mut kad_publish_schedule::KadPublishSchedule,
     kind: KadSharedPublishKind,
     file_hashes: &[String],
     keyword: Option<&str>,
+    reason: KadPublishRollback,
 ) {
     let key = match kind {
-        KadSharedPublishKind::Keyword => MetadataKadOutboundPublishKey::Keyword(
-            keyword
+        KadSharedPublishKind::Keyword => {
+            let term = keyword
                 .and_then(MetadataKadOutboundKeyword::new)
-                .expect("keyword publication carries its nonempty term"),
-        ),
+                .expect("keyword publication carries its nonempty term");
+            let target = keyword_target(term.as_str());
+            match reason {
+                KadPublishRollback::Busy { started_at } => {
+                    schedule.cancel_keyword_pacing(target, started_at);
+                }
+                KadPublishRollback::Paced { now } => schedule.pace_keyword(target, now),
+                KadPublishRollback::Withdrawn => {}
+            }
+            for hash in file_hashes {
+                schedule.reset_keyword(hash, term.as_str());
+            }
+            if let Err(error) = metadata_store.delete_kad_keyword_batch(file_hashes, &term) {
+                tracing::warn!(
+                    files = file_hashes.len(),
+                    "failed to clear Kad keyword batch: {error:#}"
+                );
+            }
+            return;
+        }
         KadSharedPublishKind::Source => MetadataKadOutboundPublishKey::Source,
         KadSharedPublishKind::Notes => MetadataKadOutboundPublishKey::Notes,
     };
+    let retry_at = match reason {
+        KadPublishRollback::Paced { now } => Some(now + emulebb_kad_dht::DESTINATION_WINDOW),
+        KadPublishRollback::Busy { .. } | KadPublishRollback::Withdrawn => None,
+    };
     for file_hash in file_hashes {
-        match &key {
-            MetadataKadOutboundPublishKey::Keyword(keyword) => {
-                schedule.reset_keyword(file_hash, keyword.as_str());
-            }
-            MetadataKadOutboundPublishKey::Source => schedule.reset_source(file_hash),
-            MetadataKadOutboundPublishKey::Notes => schedule.reset_notes(file_hash),
+        if kind == KadSharedPublishKind::Source {
+            schedule.reset_source(file_hash, retry_at);
+        } else {
+            schedule.reset_notes(file_hash, retry_at);
         }
         if let Err(error) = metadata_store.delete_kad_outbound_publish(file_hash, &key) {
             tracing::warn!(
                 file_hash = %file_hash,
-                kind = kind.label(),
-                "failed to clear Kad publish row after busy rollback: {error:#}"
+                publish_kind = kind.label(),
+                "failed to clear Kad publish row after rollback: {error:#}"
             );
         }
     }
+}
+
+/// Only a current HighID or the independent Kad connect-backs can establish
+/// TCP for a source advertisement. A negative verdict cannot veto the other
+/// network's positive proof (stock CemuleApp::IsFirewalled).
+fn source_tcp_open(server: Option<bool>, kad: Option<bool>) -> bool {
+    server == Some(false) || kad == Some(false)
+}
+
+/// Evidence that makes this particular source record usable. Every form
+/// carries SOURCEPORT, including both types of LowID callback.
+#[derive(Clone)]
+enum SourceRouteProof {
+    Open { verified_udp_port: Option<u16> },
+    DirectUdp(kad_hello::CurrentKadUdpVerdict),
+    Buddy(CancellationToken),
+}
+
+/// A lookup or an outbound budget wait may outlive the address, TCP grant
+/// or callback path. Check all three before dispatch and when settling an ACK.
+/// A busy lock defers the attempt without blocking the UDP sender.
+fn source_publish_guard(
+    runtime: &KadPublishLoopRuntime,
+    endpoint: emulebb_ed2k::reachability::CallbackEndpoint,
+    proof: SourceRouteProof,
+) -> emulebb_kad_dht::publish::SourcePublishGuard {
+    let dht = runtime.dht.clone();
+    let server = Arc::clone(&runtime.server_state);
+    let firewall = Arc::clone(&runtime.kad_firewall);
+    let reachability = runtime.reachability.clone();
+    emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
+        if !endpoint.is_current() {
+            return false;
+        }
+        let Ok(state) = firewall.try_lock() else {
+            return false;
+        };
+        let current = kad_hello::current_kad_udp_verdict(&dht, &reachability, &state);
+        match &proof {
+            SourceRouteProof::Open { verified_udp_port } => {
+                let server = server.try_read().ok().and_then(|s| s.tcp_firewalled());
+                source_tcp_open(server, state.tcp_firewalled())
+                    && current.and_then(|v| v.verified_port) == *verified_udp_port
+            }
+            SourceRouteProof::DirectUdp(admitted) => admitted.open && current == Some(*admitted),
+            SourceRouteProof::Buddy(lease) => {
+                !lease.is_cancelled() && !current.is_some_and(|v| v.open)
+            }
+        }
+    })
 }
 
 /// Build the master `CSharedFileList::Publish` firewall/buddy gate input from the
@@ -4006,16 +4389,13 @@ async fn kad_publish_gate_input(
     Option<kad_hello::CurrentKadUdpVerdict>,
 ) {
     let kad_connected = runtime.dht.is_bootstrapped();
-    let tcp_firewalled = current_ed2k_tcp_firewalled(
-        &runtime.ed2k_listener,
-        &runtime.server_state,
-        &runtime.kad_firewall,
-    )
-    .await;
-    let verified_open = {
+    let server = runtime.server_state.read().await.tcp_firewalled();
+    let (tcp_firewalled, verified_open) = {
         let firewall = runtime.kad_firewall.lock().await;
-        kad_hello::current_kad_udp_verdict(&runtime.dht, &runtime.reachability, &firewall)
-            .filter(|verdict| verdict.open)
+        let open =
+            kad_hello::current_kad_udp_verdict(&runtime.dht, &runtime.reachability, &firewall)
+                .filter(|verdict| verdict.open);
+        (!source_tcp_open(server, firewall.tcp_firewalled()), open)
     };
     let buddy_connected = runtime.kad_buddy.lock().await.has_outgoing_buddy();
     (
@@ -4042,16 +4422,15 @@ async fn publish_kad_due_shared_files(
     publish_tasks: &mut JoinSet<KadSharedPublishOutcome>,
     active_counts: &mut KadSharedPublishActiveCounts,
 ) -> Result<usize> {
-    let in_flight_budget = kad_shared_file_publish_in_flight_budget(runtime);
+    let in_flight_budget =
+        kad_shared_file_publish_in_flight_budget(runtime).min(active_counts.capacity.budget());
     let available_search_permits = runtime.dht.available_search_permits();
-    // Cheap per-tick prune input: read ONLY the source-publishable file hash set
-    // (one small allocation each), not the full ranked clone. The schedule is
-    // pruned on EVERY tick — including a gate-blocked / DHT-busy / budget-full one
-    // — so a file unshared while the tick cannot publish is still forgotten. The
-    // expensive ranked candidate set is built later (after the cheap gate / busy /
-    // in-flight-budget short-circuits), only on a tick that will actually publish.
-    let publishable_hashes = kad_source_publishable_hashes(&runtime.transfer_runtime).await;
-    let item_count = publishable_hashes.len();
+    // Gated ticks still forget withdrawals. A matching snapshot is O(1).
+    let item_count = {
+        let catalog = runtime.transfer_runtime.shared_catalog();
+        let guard = catalog.read().await;
+        schedule.reconcile_catalog(&guard, &runtime.file_publication)
+    };
     kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
         diagnostics.phase = "scanning".to_string();
         diagnostics.running = true;
@@ -4061,16 +4440,19 @@ async fn publish_kad_due_shared_files(
         diagnostics.in_flight_count = publish_tasks.len();
         diagnostics.in_flight_budget = in_flight_budget;
         active_counts.write_diagnostics(diagnostics, available_search_permits);
-        diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-        diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+        diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+        diagnostics.source_budget = active_counts.capacity.source_starts;
         diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
         diagnostics.item_count = item_count;
     });
-    // Keep the per-file schedule from growing without bound: forget files that
-    // are no longer publishable (removed / no longer complete).
-    schedule.retain_only_set(&publishable_hashes);
-    runtime.file_publication.retain_only(&publishable_hashes);
     if item_count == 0 {
+        runtime.pause_capacity(
+            &mut active_counts.capacity,
+            kad_publish_schedule::PublishDemand {
+                complete: true,
+                ..Default::default()
+            },
+        );
         kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
             diagnostics.phase = "idle".to_string();
             diagnostics.running = true;
@@ -4084,8 +4466,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_search_permits);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = false;
             diagnostics.keyword_due_count = 0;
@@ -4111,6 +4493,7 @@ async fn publish_kad_due_shared_files(
     // emit PUBLISH_*_REQ while firewalled-and-unreachable (no buddy, UDP closed).
     let (gate, verified_open) = kad_publish_gate_input(runtime).await;
     if !kad_publish_schedule::kad_publish_allowed(gate) {
+        runtime.pause_capacity(&mut active_counts.capacity, schedule.demand(Instant::now()));
         let gate_block_reason = if !gate.kad_connected {
             "kadNotConnected"
         } else if gate.tcp_firewalled && !gate.buddy_connected && !gate.udp_open {
@@ -4131,8 +4514,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_search_permits);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = false;
             diagnostics.keyword_attempted = 0;
@@ -4150,11 +4533,11 @@ async fn publish_kad_due_shared_files(
 
     let network = &runtime.network;
     let internal_udp_port = runtime.dht.bind_addr()?.port();
+    let internal_tcp_port = runtime.ed2k_listener.local_addr()?.port();
+    let source_endpoint = runtime.reachability.callback_endpoint(internal_tcp_port);
     let source_publish_identity = source_publish_client_hash(network.user_hash);
     let source_publish_settings = SourcePublishSettings {
-        tcp_port: runtime
-            .reachability
-            .advertised_tcp_port(runtime.ed2k_listener.local_addr()?.port()),
+        tcp_port: source_endpoint.tcp_port(),
         obfuscation_enabled: network.ed2k.obfuscation_enabled,
     };
     // Select the oracle STOREFILE publish branch from the live firewall/buddy
@@ -4162,24 +4545,45 @@ async fn publish_kad_due_shared_files(
     // `None` = firewalled with neither relay path usable right now (e.g. the
     // buddy dropped after the gate check); source publishes skip this cycle,
     // mirroring the oracle's PrepareToStop for that state.
-    let (source_publish_reachability, buddy_publication_lease) = if !gate.tcp_firewalled {
-        (Some(SourcePublishReachability::Open), None)
-    } else if gate.udp_open {
-        (Some(SourcePublishReachability::DirectUdpCallback), None)
+    let source_route = if !gate.tcp_firewalled {
+        Some((
+            SourcePublishReachability::Open,
+            SourceRouteProof::Open {
+                verified_udp_port: verified_open.and_then(|v| v.verified_port),
+            },
+        ))
+    } else if let Some(udp) = verified_open {
+        Some((
+            SourcePublishReachability::DirectUdpCallback,
+            SourceRouteProof::DirectUdp(udp),
+        ))
     } else {
         let buddy = runtime.kad_buddy.lock().await;
-        (
-            buddy
-                .outgoing_buddy_udp_endpoint()
-                .map(
-                    |(buddy_ip, buddy_kad_port)| SourcePublishReachability::BuddyRelay {
+        buddy
+            .outgoing_buddy_udp_endpoint()
+            .zip(buddy.outgoing_publication_lease())
+            .map(|((buddy_ip, buddy_kad_port), lease)| {
+                (
+                    SourcePublishReachability::BuddyRelay {
                         buddy_ip,
                         buddy_kad_port,
                     },
-                ),
-            buddy.outgoing_publication_lease(),
-        )
+                    SourceRouteProof::Buddy(lease),
+                )
+            })
     };
+    let source_publish_reachability = source_route.as_ref().map(|(route, _)| *route);
+    if let Some(route) = source_publish_reachability {
+        schedule.observe_source_advertisement(
+            route,
+            source_endpoint.public_ip(),
+            source_publish_settings.tcp_port,
+            internal_udp_port,
+            verified_open.and_then(|verdict| verdict.verified_port),
+        );
+    } else {
+        schedule.observe_source_ip(source_endpoint.public_ip());
+    }
     let source_publish_buddy_endpoint = match source_publish_reachability {
         Some(SourcePublishReachability::BuddyRelay {
             buddy_ip,
@@ -4207,7 +4611,40 @@ async fn publish_kad_due_shared_files(
         active_counts,
     )
     .await;
-    let mut available_publish_starts = runtime.dht.available_search_permits();
+    let pool = runtime.dht.max_concurrent_searches();
+    let now = Instant::now();
+    let demand = schedule.demand(now);
+    let upload = runtime
+        .transfer_runtime
+        .upload_queue_capacity_snapshot()
+        .await;
+    let mut pressure = kad_publish_capacity::Network {
+        operator_pps: KAD_PUBLISH_MAX_OUTBOUND_PPS,
+        contacts: runtime.dht.routing_table_size(),
+        pool,
+        fanout: network.kad_publish_contact_fanout,
+        upload_limit: upload.upload_limit_bytes_per_sec,
+        upload_rate: upload.upload_rate_bytes_per_sec,
+        traffic: kad_publish_capacity::Traffic::from(&runtime.dht.rpc_observability()),
+    };
+    {
+        // Serialize a live reduction with this send-budget update. No lock
+        // spans a catalog read, an upload observation, or an await.
+        let ceiling = runtime.ceiling.lock().unwrap();
+        pressure.operator_pps = *ceiling;
+        let requested =
+            active_counts
+                .capacity
+                .adjust(now, demand, pressure, !publish_tasks.is_empty());
+        active_counts.capacity.coverage.publish_packets_per_second =
+            runtime.dht.set_publish_rate(requested);
+    }
+    let in_flight_budget =
+        kad_shared_file_publish_in_flight_budget_for(pool).min(active_counts.capacity.budget());
+    let mut available_publish_starts = runtime
+        .dht
+        .available_search_permits()
+        .saturating_sub(kad_publish_capacity::reserved(pool));
     if available_publish_starts == 0 && publish_tasks.is_empty() {
         kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
             diagnostics.phase = "dhtSearchBusy".to_string();
@@ -4222,8 +4659,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_publish_starts);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = true;
             diagnostics.keyword_attempted = 0;
@@ -4250,8 +4687,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_publish_starts);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = true;
             diagnostics.keyword_published = keyword_published;
@@ -4266,34 +4703,39 @@ async fn publish_kad_due_shared_files(
             diagnostics.keyword_skipped_by_budget = 0;
             diagnostics.source_skipped_by_budget = 0;
             diagnostics.notes_skipped_by_budget = 0;
-            diagnostics.keyword_acked_contacts = keyword_totals.acked_contacts;
+            diagnostics.keyword_acked_contacts = keyword_totals.fully_acked_keyword_contacts;
             diagnostics.source_acked_contacts = source_totals.acked_contacts;
             diagnostics.notes_acked_contacts = notes_totals.acked_contacts;
             diagnostics.tick_secs = KAD_SHARED_FILE_PUBLISH_TICK_SECS;
         });
         return Ok(item_count);
     }
-    // Expensive ranked candidate build: reached only once the tick is committed
-    // to publishing (past the gate / DHT-busy / in-flight-budget short-circuits),
-    // so a gate-blocked, DHT-busy or in-flight-full tick never pays for the
-    // clone+rank+sort — only the cheap hash read above ran on those ticks.
+    // Ranking is only needed once the gate, search capacity and in-flight
+    // limits all admit publication.
     let now_unix_ms = unix_time_millis();
     let KadPublishCandidateSets {
         source_scan,
         source_item_count,
         source_cursor_start,
         best_notes_hash,
-    } = kad_publishable_shared_files_at(&runtime.transfer_runtime, schedule, now_unix_ms).await?;
+    } = kad_publishable_shared_files_at(
+        &runtime.transfer_runtime,
+        schedule,
+        &runtime.file_publication,
+        source_publish_buddy_endpoint,
+        now_unix_ms,
+    )
+    .await?;
     let mut keyword_due_count = 0usize;
     let mut source_due_count = 0usize;
     let mut notes_due_count = 0usize;
     let mut keyword_attempted = 0usize;
     let mut source_attempted = 0usize;
+    let mut skipped_partial = None;
     let mut notes_attempted = 0usize;
     let mut keyword_skipped_by_budget = 0usize;
     let mut source_skipped_by_budget = 0usize;
     let mut notes_skipped_by_budget = 0usize;
-    let mut attempted_keywords_this_cycle = HashSet::new();
     // Our Kad node id is the notes publisher identity (master STORENOTES writes
     // GetKadID() into the second 128-bit field of KADEMLIA2_PUBLISH_NOTES_REQ).
     let notes_publisher_id = runtime.dht.own_id();
@@ -4311,30 +4753,19 @@ async fn publish_kad_due_shared_files(
     for (offset, source_candidate) in source_scan.iter().enumerate() {
         let entry = &source_candidate.entry;
         let now = Instant::now();
-        let source_only_keyword_terms;
-        let keyword_terms = if let Some(keyword_terms) = source_candidate.keyword_terms.as_ref() {
-            keyword_terms
-        } else {
-            source_only_keyword_terms = significant_keyword_words_unique(&entry.display_name);
-            &source_only_keyword_terms
-        };
-        schedule.sync_keyword_terms(&entry.file_hash, keyword_terms);
-        // Only completed files trigger keyword publishes (oracle `!IsPartFile()`
-        // gate); an in-progress partfile in the source scan never emits keywords.
-        let due_keyword = if source_candidate.keyword_terms.is_some() {
-            keyword_terms
-                .iter()
-                .find(|keyword| {
-                    !keyword.is_empty()
-                        && schedule.keyword_due(&entry.file_hash, keyword, now)
-                        && !attempted_keywords_this_cycle.contains(keyword.as_str())
-                })
-                .cloned()
-        } else {
-            None
-        };
+        // Part files never trigger keyword publication.
+        let due_keyword = source_candidate
+            .keyword_terms
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|keyword| {
+                !keyword.is_empty() && schedule.keyword_due(&entry.file_hash, keyword, now)
+            })
+            .cloned();
         let keyword_due = due_keyword.is_some();
-        let source_due = source_publish_reachability.is_some()
+        let source_due = source_candidate.source_selected
+            && source_publish_reachability.is_some()
             && schedule.source_due(&entry.file_hash, now, source_publish_buddy_endpoint);
         let notes_due =
             kad_publish_schedule::file_has_publishable_note(&entry.comment, entry.rating)
@@ -4351,27 +4782,9 @@ async fn publish_kad_due_shared_files(
         if !keyword_due && !source_due && !notes_selected {
             continue;
         }
-        let file_hash: Ed2kHash = match entry.file_hash.parse() {
-            Ok(hash) => hash,
-            Err(error) => {
-                tracing::warn!(
-                    file_hash = %entry.file_hash,
-                    error = %error,
-                    "skipping invalid shared-file hash during Kad publish cycle"
-                );
-                continue;
-            }
-        };
-        let Some(allowed) = runtime
-            .transfer_runtime
-            .admit_shared_hashes(&[file_hash.0], source_candidate.completed)
-            .await?
-        else {
+        let Some(file_hash) = source_candidate.parsed_hash() else {
             continue;
         };
-        if !allowed[0] {
-            continue;
-        }
         let mut attempted_this_file = false;
 
         // MFC can start keyword and source store searches independently in one
@@ -4379,22 +4792,60 @@ async fn publish_kad_due_shared_files(
         // source publish claim the first available start to avoid keyword work
         // starving source visibility after a large-library restart.
         if source_due {
-            if source_attempted >= KAD_SOURCE_PUBLISH_BUDGET
+            if source_attempted >= active_counts.capacity.source_starts
+                || (!source_candidate.completed
+                    && (skipped_partial.is_some() || !schedule.partial_probe_due(file_hash.0, now)))
                 || available_publish_starts == 0
                 || publish_tasks.len() >= in_flight_budget
                 || !active_counts.can_start(KadSharedPublishKind::Source)
             {
                 source_skipped_by_budget += 1;
+            } else if !source_candidate.completed
+                && !runtime
+                    .transfer_runtime
+                    .partial_source_storage_available(&entry.file_hash)
+                    .await?
+            {
+                // One physical check per available SOURCE start. A detached
+                // part file must not consume its five-hour publish deadline
+                // or force a probe of every other part file on this tick.
+                schedule.defer_unavailable_partial(file_hash.0, now);
+                skipped_partial = Some(inspected);
             } else {
+                let Some(advertisement) = runtime
+                    .transfer_runtime
+                    .shared_catalog()
+                    .read()
+                    .await
+                    .watch_advertisement(file_hash, AdvertisementKind::Source)
+                else {
+                    continue;
+                };
+                // Validate the exact row after any partial-file I/O. A subsequent
+                // withdrawal invalidates this specific lookup even after re-share.
+                if !source_candidate
+                    .admit(&runtime.transfer_runtime, file_hash)
+                    .await?
+                {
+                    continue;
+                }
                 source_attempted += 1;
                 attempted_this_file = true;
-                let source_reachability = source_publish_reachability
+                let (source_reachability, proof) = source_route
+                    .clone()
                     .expect("source_due implies a usable publish reachability");
                 let file_size = entry.file_size;
                 let dht = runtime.dht.clone();
                 let file_hash_text = entry.file_hash.clone();
                 let fanout = network.kad_publish_contact_fanout;
-                let started_at = now;
+                // Candidate selection can await I/O across a reporting boundary.
+                let started_at = Instant::now();
+                active_counts.capacity.admitted(
+                    KadSharedPublishKind::Source,
+                    file_hash,
+                    started_at,
+                    schedule.has_source_clock(&file_hash_text),
+                );
                 let attempt = mark_kad_source_publish_started(
                     &runtime.metadata_store,
                     schedule,
@@ -4406,23 +4857,21 @@ async fn publish_kad_due_shared_files(
                 runtime.file_publication.source_started(&file_hash_text);
                 available_publish_starts = available_publish_starts.saturating_sub(1);
                 active_counts.started(KadSharedPublishKind::Source);
-                let buddy_lease = buddy_publication_lease.clone();
-                let reachability = runtime.reachability.clone();
-                let firewall = Arc::clone(&runtime.kad_firewall);
+                let buddy_lease = match &proof {
+                    SourceRouteProof::Buddy(lease) => Some(lease.clone()),
+                    _ => None,
+                };
+                let route = source_publish_guard(runtime, source_endpoint.clone(), proof);
+                let guard = emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
+                    advertisement.is_current() && route.is_current()
+                });
+                let guard = match source_publish_buddy_endpoint {
+                    Some(relay) => guard.with_buddy_indexes(&active_counts.buddy_indexes, relay),
+                    None => guard,
+                };
+                let explicit_udp_port =
+                    kad_hello::explicit_source_udp_port(verified_open, internal_udp_port);
                 publish_tasks.spawn(async move {
-                    let (current_verdict, explicit_udp_port) = {
-                        let firewall = firewall.lock().await;
-                        kad_hello::kad_source_udp_advertisement(
-                            &dht,
-                            &reachability,
-                            &firewall,
-                            internal_udp_port,
-                        )
-                    };
-                    let route_is_current = !matches!(
-                        source_reachability,
-                        SourcePublishReachability::DirectUdpCallback,
-                    ) || current_verdict == verified_open;
                     let source_tags = build_source_publish_tags(
                         explicit_udp_port,
                         source_publish_settings,
@@ -4430,15 +4879,15 @@ async fn publish_kad_due_shared_files(
                         source_reachability,
                         own_kad_id,
                     );
-                    let publish = dht.publish_source_while_relay_is_live(
+                    let publish = dht.publish_source_while_route_is_current(
                         file_hash,
                         source_publish_identity,
                         source_tags,
                         RpcWorkClass::Publish,
                         fanout,
-                        buddy_lease.clone(),
+                        Some(guard.clone()),
                     );
-                    let result = if !route_is_current {
+                    let result = if !guard.is_current() {
                         // No store was sent. Retry against a usable route on a later tick.
                         Err(DhtError::SearchBusy)
                     } else if let Some(lease) = buddy_lease.as_ref() {
@@ -4451,27 +4900,20 @@ async fn publish_kad_due_shared_files(
                         publish.await
                     };
                     KadSharedPublishOutcome {
+                        advertisements: Default::default(),
                         kind: KadSharedPublishKind::Source,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
-                        source: Some(KadSourcePublishCompletion {
-                            attempt,
-                            relay: buddy_lease,
-                        }),
+                        source: Some(KadSourcePublishCompletion { attempt, guard }),
                         started_at,
-                        result: match result {
-                            Ok(stats) => Ok(stats),
-                            Err(DhtError::SearchBusy) => Err(KadSharedPublishError::Busy),
-                            Err(DhtError::SearchTimeout) => Err(KadSharedPublishError::TimedOut),
-                            Err(error) => Err(KadSharedPublishError::Failed(error.to_string())),
-                        },
+                        result: result.map_err(KadSharedPublishError::from),
                     }
                 });
             }
         }
 
         if let Some(keyword) = due_keyword.as_deref() {
-            if keyword_attempted >= KAD_KEYWORD_PUBLISH_BUDGET
+            if keyword_attempted >= active_counts.capacity.keyword_starts
                 || available_publish_starts == 0
                 || publish_tasks.len() >= in_flight_budget
                 || !active_counts.can_start(KadSharedPublishKind::Keyword)
@@ -4483,48 +4925,45 @@ async fn publish_kad_due_shared_files(
                 // The keyword batch is drawn from the completed-only keyword set,
                 // starting at the triggering file's position within it and
                 // wrapping (matching the >150-file cap rotation).
-                let mut keyword_entries = kad_keyword_publish_entries_for_shared_catalog_keyword(
+                let keyword_entries = kad_keyword_publish_entries_for_shared_catalog_keyword(
                     &runtime.transfer_runtime,
+                    schedule,
                     now_unix_ms,
                     &entry.file_hash,
                     &keyword,
                     KAD_KEYWORD_PUBLISH_FILE_LIMIT,
                 )
                 .await?;
-                let hashes = keyword_entries
-                    .iter()
-                    .map(|(hash, _)| hash.parse::<Ed2kHash>().map(|hash| hash.0))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let Some(allowed) = runtime
-                    .transfer_runtime
-                    .admit_shared_hashes(&hashes, true)
-                    .await?
-                else {
-                    continue;
-                };
-                let mut allowed = allowed.into_iter();
-                keyword_entries.retain(|_| {
-                    allowed
-                        .next()
-                        .expect("one eligibility result per candidate")
-                });
                 if keyword_entries.is_empty() {
                     keyword_skipped_by_budget += 1;
                 } else {
                     keyword_attempted += 1;
-                    attempted_keywords_this_cycle.insert(keyword.clone());
                     attempted_this_file = true;
-                    let keyword_file_hashes: Vec<String> = keyword_entries
-                        .iter()
-                        .map(|(file_hash, _)| file_hash.clone())
-                        .collect();
-                    let keyword_entries = keyword_entries
-                        .into_iter()
-                        .map(|(_, publish_entry)| publish_entry)
-                        .collect();
+                    let started_at = Instant::now();
+                    let count = keyword_entries.len();
+                    let mut keyword_file_hashes = Vec::with_capacity(count);
+                    let mut packet = Vec::with_capacity(count);
+                    let mut pending = HashMap::with_capacity(count);
+                    for (hash, entry, ticket) in keyword_entries {
+                        active_counts.capacity.admitted(
+                            KadSharedPublishKind::Keyword,
+                            entry.file_hash,
+                            started_at,
+                            schedule.has_keyword_clock(&hash, &keyword),
+                        );
+                        pending.insert(entry.file_hash.0, ticket);
+                        packet.push(entry);
+                        keyword_file_hashes.push(hash);
+                    }
+                    let advertisements = Arc::new(pending);
+                    let guard = {
+                        let pending = Arc::clone(&advertisements);
+                        emulebb_kad_dht::publish::KeywordPublishGuard::new(move |hash| {
+                            pending.get(&hash.0).is_some_and(Advertisement::is_current)
+                        })
+                    };
                     let dht = runtime.dht.clone();
                     let fanout = network.kad_publish_contact_fanout;
-                    let started_at = now;
                     mark_kad_keyword_publish_started(
                         &runtime.metadata_store,
                         schedule,
@@ -4540,27 +4979,22 @@ async fn publish_kad_due_shared_files(
                     active_counts.started(KadSharedPublishKind::Keyword);
                     publish_tasks.spawn(async move {
                         let result = dht
-                            .publish_keyword_entries_with_class_and_fanout(
+                            .publish_keyword_entries_while_current(
                                 keyword_hash,
-                                keyword_entries,
+                                packet,
                                 RpcWorkClass::Publish,
                                 fanout,
+                                guard,
                             )
                             .await;
                         KadSharedPublishOutcome {
+                            advertisements,
                             kind: KadSharedPublishKind::Keyword,
                             file_hashes: keyword_file_hashes,
                             keyword: Some((keyword, keyword_hash)),
                             source: None,
                             started_at,
-                            result: match result {
-                                Ok(stats) => Ok(stats),
-                                Err(DhtError::SearchBusy) => Err(KadSharedPublishError::Busy),
-                                Err(DhtError::SearchTimeout) => {
-                                    Err(KadSharedPublishError::TimedOut)
-                                }
-                                Err(error) => Err(KadSharedPublishError::Failed(error.to_string())),
-                            },
+                            result: result.map_err(KadSharedPublishError::from),
                         }
                     });
                 }
@@ -4580,6 +5014,26 @@ async fn publish_kad_due_shared_files(
             {
                 notes_skipped_by_budget += 1;
             } else {
+                let Some(advertisement) = runtime
+                    .transfer_runtime
+                    .shared_catalog()
+                    .read()
+                    .await
+                    .watch_advertisement(file_hash, AdvertisementKind::Notes)
+                else {
+                    continue;
+                };
+                if !source_candidate
+                    .admit(&runtime.transfer_runtime, file_hash)
+                    .await?
+                {
+                    continue;
+                }
+                let advertisements =
+                    Arc::new(HashMap::from([(file_hash.0, advertisement.clone())]));
+                let guard = emulebb_kad_dht::publish::SourcePublishGuard::new(move || {
+                    advertisement.is_current()
+                });
                 notes_attempted += 1;
                 attempted_this_file = true;
                 // Master STORENOTES taglist: FILENAME, FILERATING (>0 only),
@@ -4613,26 +5067,23 @@ async fn publish_kad_due_shared_files(
                 active_counts.started(KadSharedPublishKind::Notes);
                 publish_tasks.spawn(async move {
                     let result = dht
-                        .publish_notes_with_class_and_fanout(
+                        .publish_notes_while_current(
                             file_hash,
                             notes_publisher_id,
                             notes_tags,
                             RpcWorkClass::Publish,
                             fanout,
+                            guard,
                         )
                         .await;
                     KadSharedPublishOutcome {
+                        advertisements,
                         kind: KadSharedPublishKind::Notes,
                         file_hashes: vec![file_hash_text],
                         keyword: None,
                         source: None,
                         started_at,
-                        result: match result {
-                            Ok(stats) => Ok(stats),
-                            Err(DhtError::SearchBusy) => Err(KadSharedPublishError::Busy),
-                            Err(DhtError::SearchTimeout) => Err(KadSharedPublishError::TimedOut),
-                            Err(error) => Err(KadSharedPublishError::Failed(error.to_string())),
-                        },
+                        result: result.map_err(KadSharedPublishError::from),
                     }
                 });
             }
@@ -4641,7 +5092,16 @@ async fn publish_kad_due_shared_files(
             attempted_files += 1;
         }
     }
-    schedule.advance_cursor(start, inspected, item_count);
+    // Resume past an unavailable part file even if the entire scan fits
+    // this window. Otherwise a small catalog can retry the same file forever.
+    // An empty window over a nonempty catalog means every clock is held.
+    // Rotate as on an ordinary tick without reporting unsent rows as inspected.
+    let advanced = if source_scan.is_empty() {
+        item_count.min(KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET)
+    } else {
+        skipped_partial.unwrap_or(inspected)
+    };
+    schedule.advance_cursor(start, advanced, item_count);
     let budget_exhausted = (inspected >= KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET
         && inspected < item_count)
         || publish_tasks.len() >= in_flight_budget
@@ -4662,8 +5122,8 @@ async fn publish_kad_due_shared_files(
             diagnostics.in_flight_count = publish_tasks.len();
             diagnostics.in_flight_budget = in_flight_budget;
             active_counts.write_diagnostics(diagnostics, available_publish_starts);
-            diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-            diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+            diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+            diagnostics.source_budget = active_counts.capacity.source_starts;
             diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
             diagnostics.budget_exhausted = budget_exhausted;
             diagnostics.keyword_due_count = keyword_due_count;
@@ -4696,8 +5156,8 @@ async fn publish_kad_due_shared_files(
         diagnostics.in_flight_count = publish_tasks.len();
         diagnostics.in_flight_budget = in_flight_budget;
         active_counts.write_diagnostics(diagnostics, available_publish_starts);
-        diagnostics.keyword_budget = KAD_KEYWORD_PUBLISH_BUDGET;
-        diagnostics.source_budget = KAD_SOURCE_PUBLISH_BUDGET;
+        diagnostics.keyword_budget = active_counts.capacity.keyword_starts;
+        diagnostics.source_budget = active_counts.capacity.source_starts;
         diagnostics.notes_budget = KAD_NOTES_PUBLISH_BUDGET;
         diagnostics.budget_exhausted = budget_exhausted;
         diagnostics.keyword_due_count = keyword_due_count;
@@ -4712,7 +5172,7 @@ async fn publish_kad_due_shared_files(
         diagnostics.keyword_published = keyword_published;
         diagnostics.source_published = source_published;
         diagnostics.notes_published = notes_published;
-        diagnostics.keyword_acked_contacts = keyword_totals.acked_contacts;
+        diagnostics.keyword_acked_contacts = keyword_totals.fully_acked_keyword_contacts;
         diagnostics.source_acked_contacts = source_totals.acked_contacts;
         diagnostics.notes_acked_contacts = notes_totals.acked_contacts;
         diagnostics.tick_secs = KAD_SHARED_FILE_PUBLISH_TICK_SECS;
@@ -4725,7 +5185,7 @@ async fn publish_kad_due_shared_files(
             inspected,
             attempted_files,
             keyword_published,
-            keyword_totals.acked_contacts,
+            keyword_totals.fully_acked_keyword_contacts,
             source_published,
             source_totals.acked_contacts,
             notes_published,
@@ -4737,7 +5197,7 @@ async fn publish_kad_due_shared_files(
         diag_kad_event::publish_round(
             item_count,
             keyword_published,
-            keyword_totals.acked_contacts,
+            keyword_totals.fully_acked_keyword_contacts,
             source_published,
             source_totals.acked_contacts,
             notes_published,
@@ -4770,26 +5230,70 @@ async fn drain_completed_kad_publish_tasks(
                 Ok(Some(joined)) => joined,
                 Ok(None) | Err(_) => break,
             };
-        let outcome = match joined {
+        let mut outcome = match joined {
             Ok(outcome) => outcome,
             Err(error) => {
                 tracing::warn!("Kad shared-file publish task failed to join: {error}");
                 continue;
             }
         };
-        let elapsed_ms = outcome.started_at.elapsed().as_millis() as u64;
-        let primary_file_hash = outcome.file_hashes.first().cloned().unwrap_or_default();
-        let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
+        let finished_at = Instant::now();
+        let elapsed_ms = finished_at
+            .saturating_duration_since(outcome.started_at)
+            .as_millis() as u64;
         active_counts.finished(outcome.kind);
+        let keyword = outcome.keyword.as_ref().map(|(term, _)| term.as_str());
+        // Reconcile per file. An old batch can still own some of its rows.
+        outcome.file_hashes.retain(|hash| match outcome.kind {
+            KadSharedPublishKind::Keyword => keyword
+                .is_some_and(|term| schedule.owns_keyword_attempt(hash, term, outcome.started_at)),
+            KadSharedPublishKind::Notes => schedule.owns_notes_attempt(hash, outcome.started_at),
+            KadSharedPublishKind::Source => true,
+        });
+        if !outcome.advertisements.is_empty() {
+            // Never apply a late ACK to a replacement row. Only rewind the
+            // clocks this task still owns, preserving siblings in the batch.
+            let mut withdrawn = Vec::new();
+            outcome.file_hashes.retain(|hash| {
+                let valid = hash
+                    .parse::<Ed2kHash>()
+                    .ok()
+                    .and_then(|id| outcome.advertisements.get(&id.0))
+                    .is_some_and(Advertisement::is_current);
+                if !valid {
+                    withdrawn.push(hash.clone());
+                }
+                valid
+            });
+            if !withdrawn.is_empty() {
+                if let Some(term) = keyword {
+                    runtime.file_publication.keyword_busy(&withdrawn, term);
+                }
+                rewind_kad_publish_admission(
+                    &runtime.metadata_store,
+                    schedule,
+                    outcome.kind,
+                    &withdrawn,
+                    keyword,
+                    KadPublishRollback::Withdrawn,
+                );
+            }
+        }
+        let Some(primary_file_hash) = outcome.file_hashes.first().cloned() else {
+            continue;
+        };
         let result = if outcome.kind == KadSharedPublishKind::Source {
             let Some(source) = outcome.source else {
                 continue;
             };
-            if !schedule.owns_source_attempt(&primary_file_hash, source.attempt) {
+            let retired = !schedule.owns_source_attempt(&primary_file_hash, source.attempt);
+            if retired && !schedule.is_latest_source_attempt(&primary_file_hash, source.attempt) {
+                // A later attempt or a withdrawal owns this row now.
                 continue;
             }
-            // A relay can retire after the publish task queues its outcome.
-            if source.relay.is_some_and(|lease| lease.is_cancelled()) {
+            // WHY: A verified route can supersede the old attempt before the
+            // relay disconnects. Roll back only its own pending clock and UI.
+            if retired || !source.guard.is_current() {
                 Err(KadSharedPublishError::Busy)
             } else {
                 outcome.result
@@ -4797,84 +5301,79 @@ async fn drain_completed_kad_publish_tasks(
         } else {
             outcome.result
         };
+        let acknowledged = result
+            .as_ref()
+            .is_ok_and(|stats| outcome.kind.acknowledged_contacts(*stats) > 0);
+        active_counts.capacity.completed(
+            outcome.kind,
+            &outcome.file_hashes,
+            outcome.started_at,
+            finished_at,
+            acknowledged,
+        );
         match result {
-            Ok(stats) => match outcome.kind {
-                KadSharedPublishKind::Keyword => {
-                    let batch_acknowledged = stats.fully_acked_keyword_contacts > 0;
-                    let published_count = if batch_acknowledged {
-                        outcome.file_hashes.len()
-                    } else {
-                        0
-                    };
-                    if let Some(keyword) = keyword {
-                        runtime.file_publication.keyword_finished(
-                            &outcome.file_hashes,
-                            keyword,
-                            batch_acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
-                        );
-                    }
-                    record_kad_publish_completion(runtime, outcome.kind, published_count, stats);
-                    // Oracle load feedback (Search.cpp:166-167): a hot keyword
-                    // (average answering-node load > 20) is deferred up to 7
-                    // days instead of republishing on the base interval.
-                    if let Some((term, target)) = &outcome.keyword {
-                        match apply_kad_keyword_load_feedback(
-                            &runtime.metadata_store,
-                            schedule,
-                            *target,
-                            stats,
-                            Instant::now(),
-                            OffsetDateTime::now_utc().unix_timestamp(),
-                        ) {
-                            Ok(true) => tracing::debug!(
-                                keyword = term.as_str(),
-                                node_load = stats.node_load(),
-                                "Kad keyword republish load-deferred (oracle AddLoad)"
-                            ),
-                            Ok(false) => {}
-                            Err(error) => tracing::warn!(
-                                "failed to persist Kad keyword load deferral: {error:#}"
-                            ),
+            Ok(stats) => {
+                let file_count = outcome.file_hashes.len();
+                let published_count =
+                    record_kad_publish_completion(runtime, outcome.kind, file_count, stats);
+                diag_kad_event::publish(outcome.kind, &primary_file_hash, file_count, stats);
+                match outcome.kind {
+                    KadSharedPublishKind::Keyword => {
+                        if let Some(keyword) = keyword {
+                            runtime.file_publication.keyword_finished(
+                                &outcome.file_hashes,
+                                keyword,
+                                acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
+                            );
                         }
+                        // Oracle load feedback (Search.cpp:166-167): a hot keyword
+                        // (average answering-node load > 20) is deferred up to 7
+                        // days instead of republishing on the base interval.
+                        if let Some((term, target)) = &outcome.keyword {
+                            // Measure from completion so slow lookups cannot spend
+                            // the next batch's destination permits before the STOREs.
+                            schedule.pace_keyword(*target, Instant::now());
+                            match apply_kad_keyword_load_feedback(
+                                &runtime.metadata_store,
+                                schedule,
+                                *target,
+                                stats,
+                                Instant::now(),
+                                OffsetDateTime::now_utc().unix_timestamp(),
+                            ) {
+                                Ok(true) => tracing::debug!(
+                                    keyword = term.as_str(),
+                                    node_load = stats.node_load(),
+                                    "Kad keyword republish load-deferred (oracle AddLoad)"
+                                ),
+                                Ok(false) => {}
+                                Err(error) => tracing::warn!(
+                                    "failed to persist Kad keyword load deferral: {error:#}"
+                                ),
+                            }
+                        }
+                        accumulate_publish_stats(keyword_totals, stats);
+                        *keyword_published += published_count;
                     }
-                    accumulate_publish_stats(keyword_totals, stats);
-                    diag_kad_event::publish(
-                        diag_kad_event::KadPublishKind::Keyword,
-                        &primary_file_hash,
-                        outcome.file_hashes.len(),
-                        stats,
-                    );
-                    *keyword_published += published_count;
+                    KadSharedPublishKind::Source => {
+                        runtime.file_publication.source_finished(
+                            &primary_file_hash,
+                            acknowledged.then(|| OffsetDateTime::now_utc().unix_timestamp()),
+                        );
+                        accumulate_publish_stats(source_totals, stats);
+                        *source_published += published_count;
+                    }
+                    KadSharedPublishKind::Notes => {
+                        accumulate_publish_stats(notes_totals, stats);
+                        *notes_published += published_count;
+                    }
                 }
-                KadSharedPublishKind::Source => {
-                    runtime.file_publication.source_finished(
-                        &primary_file_hash,
-                        (stats.acked_contacts > 0)
-                            .then(|| OffsetDateTime::now_utc().unix_timestamp()),
-                    );
-                    record_kad_publish_completion(runtime, outcome.kind, 1, stats);
-                    accumulate_publish_stats(source_totals, stats);
-                    diag_kad_event::publish(
-                        diag_kad_event::KadPublishKind::Source,
-                        &primary_file_hash,
-                        1,
-                        stats,
-                    );
-                    *source_published += 1;
-                }
-                KadSharedPublishKind::Notes => {
-                    record_kad_publish_completion(runtime, outcome.kind, 1, stats);
-                    accumulate_publish_stats(notes_totals, stats);
-                    diag_kad_event::publish(
-                        diag_kad_event::KadPublishKind::Notes,
-                        &primary_file_hash,
-                        1,
-                        stats,
-                    );
-                    *notes_published += 1;
-                }
-            },
-            Err(KadSharedPublishError::Busy) => {
+            }
+            Err(
+                failure
+                @ (KadSharedPublishError::Busy | KadSharedPublishError::DestinationDeferred),
+            ) => {
+                let busy = matches!(failure, KadSharedPublishError::Busy);
                 match outcome.kind {
                     KadSharedPublishKind::Keyword => {
                         if let Some(keyword) = keyword {
@@ -4888,23 +5387,33 @@ async fn drain_completed_kad_publish_tasks(
                     }
                     KadSharedPublishKind::Notes => {}
                 }
-                record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::Busy);
-                // A `Busy` outcome means the store search could not be created (no
-                // permit acquired, no packet sent) — the oracle `PrepareLookup ==
-                // NULL` case. Roll the clock advanced at admission back to due so
-                // the file retries next tick instead of waiting the full interval.
-                rollback_kad_publish_admission_on_busy(
+                let (class, reason) = if busy {
+                    (KadPublishFailureClass::Busy, "busy")
+                } else {
+                    (KadPublishFailureClass::Other, "destinationDeferred")
+                };
+                record_kad_publish_failure(runtime, outcome.kind, class);
+                rewind_kad_publish_admission(
                     &runtime.metadata_store,
                     schedule,
                     outcome.kind,
                     &outcome.file_hashes,
                     keyword,
+                    if busy {
+                        KadPublishRollback::Busy {
+                            started_at: outcome.started_at,
+                        }
+                    } else {
+                        KadPublishRollback::Paced {
+                            now: Instant::now(),
+                        }
+                    },
                 );
                 diag_kad_event::publish_failure(
-                    diag_publish_kind(outcome.kind),
+                    outcome.kind,
                     &primary_file_hash,
                     outcome.file_hashes.len(),
-                    "busy",
+                    reason,
                     elapsed_ms,
                     "",
                 );
@@ -4912,7 +5421,8 @@ async fn drain_completed_kad_publish_tasks(
                     file_hash = %primary_file_hash,
                     kind = outcome.kind.label(),
                     elapsed_ms,
-                    "Kad shared-file publish skipped: DHT search capacity busy"
+                    reason,
+                    "Kad shared-file publish deferred before STORE"
                 );
             }
             Err(KadSharedPublishError::TimedOut) => {
@@ -4925,7 +5435,7 @@ async fn drain_completed_kad_publish_tasks(
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::TimedOut);
                 diag_kad_event::publish_failure(
-                    diag_publish_kind(outcome.kind),
+                    outcome.kind,
                     &primary_file_hash,
                     outcome.file_hashes.len(),
                     "timedOut",
@@ -4940,6 +5450,24 @@ async fn drain_completed_kad_publish_tasks(
                 );
             }
             Err(KadSharedPublishError::Failed(error)) => {
+                // A silent contact (such as the retired Buddy) must not cost
+                // five hours when the other indexes were locally unreachable.
+                // Keep the failure visible. No STORE was sent in this case.
+                let retry = outcome.kind == KadSharedPublishKind::Source
+                    && matches!(error, DhtError::PublishLookupPartiallyPaced)
+                    && schedule.take_source_lookup_retry(&primary_file_hash);
+                if retry {
+                    rewind_kad_publish_admission(
+                        &runtime.metadata_store,
+                        schedule,
+                        outcome.kind,
+                        &outcome.file_hashes,
+                        keyword,
+                        KadPublishRollback::Paced {
+                            now: Instant::now(),
+                        },
+                    );
+                }
                 record_kad_file_publication_failure(
                     runtime,
                     outcome.kind,
@@ -4949,17 +5477,18 @@ async fn drain_completed_kad_publish_tasks(
                 );
                 record_kad_publish_failure(runtime, outcome.kind, KadPublishFailureClass::Other);
                 diag_kad_event::publish_failure(
-                    diag_publish_kind(outcome.kind),
+                    outcome.kind,
                     &primary_file_hash,
                     outcome.file_hashes.len(),
-                    "failed",
+                    if retry { "lookupRetry" } else { "failed" },
                     elapsed_ms,
-                    &error,
+                    &error.to_string(),
                 );
                 tracing::debug!(
                     file_hash = %primary_file_hash,
                     kind = outcome.kind.label(),
                     elapsed_ms,
+                    retry_after_pacing = retry,
                     "Kad shared-file publish attempt failed: {error}"
                 );
             }
@@ -5001,9 +5530,11 @@ enum KadPublishFailureClass {
 fn record_kad_publish_completion(
     runtime: &KadPublishLoopRuntime,
     kind: KadSharedPublishKind,
-    published_count: usize,
+    file_count: usize,
     stats: PublishAttemptStats,
-) {
+) -> usize {
+    let acknowledged = kind.acknowledged_contacts(stats);
+    let published_count = if acknowledged > 0 { file_count } else { 0 };
     kad_publish_diagnostics::record(&runtime.diagnostics, |diagnostics| {
         diagnostics.completed_count = diagnostics.completed_count.saturating_add(1);
         match kind {
@@ -5019,7 +5550,7 @@ fn record_kad_publish_completion(
                     .saturating_add(stats.attempted_contacts);
                 diagnostics.keyword_acked_contacts_total = diagnostics
                     .keyword_acked_contacts_total
-                    .saturating_add(stats.acked_contacts);
+                    .saturating_add(acknowledged);
                 diagnostics.keyword_contact_timeouts_total = diagnostics
                     .keyword_contact_timeouts_total
                     .saturating_add(stats.timed_out_contacts);
@@ -5036,7 +5567,7 @@ fn record_kad_publish_completion(
                     .saturating_add(stats.attempted_contacts);
                 diagnostics.source_acked_contacts_total = diagnostics
                     .source_acked_contacts_total
-                    .saturating_add(stats.acked_contacts);
+                    .saturating_add(acknowledged);
                 diagnostics.source_contact_timeouts_total = diagnostics
                     .source_contact_timeouts_total
                     .saturating_add(stats.timed_out_contacts);
@@ -5053,13 +5584,14 @@ fn record_kad_publish_completion(
                     .saturating_add(stats.attempted_contacts);
                 diagnostics.notes_acked_contacts_total = diagnostics
                     .notes_acked_contacts_total
-                    .saturating_add(stats.acked_contacts);
+                    .saturating_add(acknowledged);
                 diagnostics.notes_contact_timeouts_total = diagnostics
                     .notes_contact_timeouts_total
                     .saturating_add(stats.timed_out_contacts);
             }
         }
     });
+    published_count
 }
 
 fn record_kad_publish_failure(
@@ -5125,9 +5657,53 @@ struct KadPublishCandidateSets {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KadSourcePublishCandidate {
+    source_selected: bool,
     completed: bool,
     entry: MetadataTransferPublishEntry,
     keyword_terms: Option<Vec<String>>,
+}
+
+impl KadSourcePublishCandidate {
+    // A row may change or be unshared after ranking. Only hand the scheduler
+    // a hash for a current selection, before it spends a start or sets a deadline.
+    #[cfg(test)]
+    async fn admitted_hash(&self, runtime: &Ed2kTransferRuntime) -> Result<Option<Ed2kHash>> {
+        let Some(hash) = self.parsed_hash() else {
+            return Ok(None);
+        };
+        Ok(self.admit(runtime, hash).await?.then_some(hash))
+    }
+
+    fn parsed_hash(&self) -> Option<Ed2kHash> {
+        match self.entry.file_hash.parse() {
+            Ok(hash) => Some(hash),
+            Err(error) => {
+                tracing::warn!(
+                    file_hash = %self.entry.file_hash,
+                    error = %error,
+                    "skipping invalid shared-file hash during Kad publish cycle"
+                );
+                None
+            }
+        }
+    }
+
+    async fn admit(&self, runtime: &Ed2kTransferRuntime, hash: Ed2kHash) -> Result<bool> {
+        let admitted = runtime
+            .admit_shared_selection(&[hash.0], self.completed, |_, current| {
+                current.is_some_and(|row| {
+                    kad_source_publish_eligible(row)
+                        && row.verified_complete == self.completed
+                        && row.file_hash == self.entry.file_hash
+                        && row.file_size == self.entry.file_size
+                        && row.display_name == self.entry.display_name
+                        && row.rating == self.entry.rating
+                        && row.comment == self.entry.comment
+                })
+            })
+            .await?;
+        Ok(admitted.is_some_and(|allowed| allowed[0]))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5139,6 +5715,7 @@ struct KadKeywordPublishCandidate {
     file_size: u64,
     aich_root: Option<String>,
     media: Ed2kMediaMetadata,
+    complete_sources: u32,
 }
 
 impl KadKeywordPublishCandidate {
@@ -5158,6 +5735,7 @@ impl KadKeywordPublishCandidate {
             file_size,
             aich_root,
             media: Ed2kMediaMetadata::default(),
+            complete_sources: 1,
         })
     }
 
@@ -5186,7 +5764,7 @@ fn kad_keyword_publish_candidate_from_shared_entry(
 /// excluded. Mirrors the oracle SOURCE loop admitting partfiles (no
 /// `IsPartFile()` filter, SharedFileList.cpp:3371-3388).
 fn kad_source_publish_eligible(entry: &Ed2kSharedEntry) -> bool {
-    !entry.compatibility_hint && entry.is_servable()
+    entry.is_share_source()
 }
 
 /// Whether a shared-catalog entry may be published under a Kad KEYWORD: a
@@ -5196,35 +5774,20 @@ fn kad_keyword_publish_eligible(entry: &Ed2kSharedEntry) -> bool {
     !entry.compatibility_hint && entry.verified_complete
 }
 
-/// Cheap per-tick read of the SOURCE-publishable file hashes (servable files that
-/// are not compatibility hints), one small hash-string allocation each and no
-/// rank/sort. Used to prune the publish schedule on every tick — including ticks
-/// the gate/DHT-busy/in-flight-budget short-circuits abort — and to size the
-/// pre-build diagnostics, without paying for the full ranked candidate clone. The
-/// hash set is identical to the SOURCE-scan set built by
-/// `kad_publishable_shared_files` (same `kad_source_publish_eligible` filter), so
-/// the schedule prune is unchanged from the previous build-first ordering.
-async fn kad_source_publishable_hashes(runtime: &Ed2kTransferRuntime) -> HashSet<String> {
-    let shared_catalog = runtime.shared_catalog();
-    let guard = shared_catalog.read().await;
-    guard
-        .iter()
-        .filter(|entry| kad_source_publish_eligible(entry))
-        .map(|entry| entry.file_hash.clone())
-        .collect()
-}
-
 async fn kad_publishable_shared_files_at(
     runtime: &Ed2kTransferRuntime,
-    schedule: &kad_publish_schedule::KadPublishSchedule,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
+    publication: &shared_file_publication::SharedKadFilePublication,
+    buddy: Option<SocketAddrV4>,
     now_unix_ms: i64,
 ) -> Result<KadPublishCandidateSets> {
     let now_instant = Instant::now();
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
-    Ok(compute_kad_publish_candidates(
+    Ok(schedule.candidates(
         &guard,
-        schedule,
+        publication,
+        buddy,
         now_instant,
         now_unix_ms,
         KAD_SHARED_FILE_PUBLISH_SCAN_BUDGET,
@@ -5233,22 +5796,107 @@ async fn kad_publishable_shared_files_at(
 
 async fn kad_keyword_publish_entries_for_shared_catalog_keyword(
     runtime: &Ed2kTransferRuntime,
+    schedule: &mut kad_publish_schedule::KadPublishSchedule,
     now_unix_ms: i64,
     triggering_file_hash: &str,
     keyword: &str,
     limit: usize,
-) -> Result<Vec<(String, KeywordPublishEntry)>> {
+) -> Result<Vec<(String, KeywordPublishEntry, Advertisement)>> {
     let shared_catalog = runtime.shared_catalog();
     let guard = shared_catalog.read().await;
-    Ok(kad_keyword_publish_entries_for_catalog_keyword(
+    let mut selected = schedule.keyword_files(
         &guard,
+        Instant::now(),
         now_unix_ms,
         triggering_file_hash,
         keyword,
         limit,
-    ))
+    );
+    let files = selected
+        .iter()
+        .map(|entry| (entry.file_hash.as_str(), entry.file_size))
+        .collect::<Vec<_>>();
+    let estimates = runtime.keyword_complete_sources(&guard, &files)?;
+    drop(guard);
+    for (entry, count) in selected.iter_mut().zip(estimates) {
+        entry.complete_sources = count;
+    }
+    admit_kad_keyword_files(runtime, selected, triggering_file_hash, keyword, limit).await
 }
 
+async fn admit_kad_keyword_files(
+    runtime: &Ed2kTransferRuntime,
+    mut selected: Vec<KadKeywordPublishCandidate>,
+    triggering_file_hash: &str,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<(String, KeywordPublishEntry, Advertisement)>> {
+    if selected
+        .first()
+        .is_none_or(|entry| entry.file_hash != triggering_file_hash)
+    {
+        return Ok(Vec::new());
+    }
+    let hashes = selected
+        .iter()
+        .map(|entry| entry.file_hash_bytes.0)
+        .collect::<Vec<_>>();
+    let mut watches: HashMap<_, _> = {
+        let catalog = runtime.shared_catalog();
+        let guard = catalog.read().await;
+        hashes
+            .iter()
+            .filter_map(|&hash| {
+                guard
+                    .watch_advertisement(Ed2kHash(hash), AdvertisementKind::Keyword)
+                    .map(|watch| (hash, watch))
+            })
+            .collect()
+    };
+    let Some(allowed) = runtime
+        .admit_shared_selection(&hashes, true, |i, current| {
+            current.is_some_and(|row| {
+                let entry = &selected[i];
+                kad_keyword_publish_eligible(row)
+                    && row.file_hash == entry.file_hash
+                    && row.display_name == entry.display_name
+                    && row.file_size == entry.file_size
+                    && row.aich_root == entry.aich_root
+                    && row.media == entry.media
+            })
+        })
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    // Without the triggering row the circular order no longer has a start.
+    if !allowed[0]
+        || !watches
+            .get(&hashes[0])
+            .is_some_and(Advertisement::is_current)
+    {
+        return Ok(Vec::new());
+    }
+    let mut allowed = allowed.into_iter();
+    selected.retain(|_| {
+        allowed
+            .next()
+            .expect("one eligibility result per candidate")
+    });
+    Ok(
+        kad_keyword_publish_entries_for_keyword(&selected, keyword, limit, 0)
+            .into_iter()
+            .filter_map(|(hash, entry)| {
+                let ticket = watches
+                    .remove(&entry.file_hash.0)
+                    .filter(Advertisement::is_current)?;
+                Some((hash, entry, ticket))
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
 fn kad_keyword_publish_entries_for_catalog_keyword(
     entries: &[Ed2kSharedEntry],
     now_unix_ms: i64,
@@ -5256,36 +5904,75 @@ fn kad_keyword_publish_entries_for_catalog_keyword(
     keyword: &str,
     limit: usize,
 ) -> Vec<(String, KeywordPublishEntry)> {
-    let keyword_refs = entries
+    let selected = select_kad_keyword_files(
+        entries,
+        now_unix_ms,
+        triggering_file_hash,
+        keyword,
+        limit,
+        |_| true,
+    );
+    kad_keyword_publish_entries_for_keyword(&selected, keyword, limit, 0)
+}
+
+fn select_kad_keyword_files(
+    entries: &[Ed2kSharedEntry],
+    now_unix_ms: i64,
+    triggering_file_hash: &str,
+    keyword: &str,
+    limit: usize,
+    due: impl Fn(&Ed2kSharedEntry) -> bool,
+) -> Vec<KadKeywordPublishCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    // Keep the original eligible sequence even for files lacking this term.
+    // The triggering file is the circular start in the complete keyword order.
+    let eligible = entries
         .iter()
         .filter(|entry| kad_keyword_publish_eligible(entry))
-        .collect::<Vec<_>>();
-    // KEYWORD lane holds the age term CONSTANT, independent of the source-clock
-    // scan sort: the oracle keyword rank passes 0 for `tLastPublish`
-    // (SharedFileList.cpp:3316), so keyword selection is priority/demand-ordered,
-    // not perturbed by when each file was last SOURCE-published.
-    let keyword_order = ranked_shared_entry_order(&keyword_refs, now_unix_ms, |_| 0);
-    let keyword_files = keyword_order
-        .iter()
-        .filter_map(|&index| {
-            match kad_keyword_publish_candidate_from_shared_entry(keyword_refs[index]) {
-                Ok(candidate) => Some(candidate),
-                Err(error) => {
-                    tracing::warn!(
-                        file_hash = %keyword_refs[index].file_hash,
-                        error = %error,
-                        "skipping invalid shared-file hash during Kad keyword candidate build"
-                    );
-                    None
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-    let keyword_start = keyword_files
-        .iter()
-        .position(|entry| entry.file_hash == triggering_file_hash)
-        .unwrap_or(0);
-    kad_keyword_publish_entries_for_keyword(&keyword_files, keyword, limit, keyword_start)
+        .enumerate();
+    let trigger = eligible
+        .clone()
+        .filter(|(_, entry)| entry.file_hash == triggering_file_hash && entry.parsed_hash().is_ok())
+        .map(|(sequence, entry)| shared_entry_publish_rank(entry, sequence, 0, now_unix_ms))
+        .min_by(compare_shared_publish_rank);
+    let wrapped = |row: &RankedShare<'_>| {
+        trigger
+            .as_ref()
+            .is_some_and(|start| compare_shared_publish_rank(&row.rank, start).is_lt())
+    };
+    let order = |left: &RankedShare<'_>, right: &RankedShare<'_>| {
+        wrapped(left)
+            .cmp(&wrapped(right))
+            .then_with(|| compare_ranked_shares(left, right))
+    };
+
+    // Bound candidates to twice the packet budget. Only selected records
+    // need owned names, metadata and keyword vectors.
+    let mut ranked = Vec::with_capacity(limit.saturating_mul(2).min(entries.len()));
+    for (sequence, entry) in eligible {
+        if !due(entry)
+            || !ed2k_sources::contains_publish_keyword(&entry.display_name, keyword)
+            || entry.parsed_hash().is_err()
+        {
+            continue;
+        }
+        ranked.push(RankedShare {
+            rank: shared_entry_publish_rank(entry, sequence, 0, now_unix_ms),
+            entry,
+        });
+        if ranked.len() >= limit.saturating_mul(2) {
+            ranked.select_nth_unstable_by(limit, order);
+            ranked.truncate(limit);
+        }
+    }
+    ranked.sort_unstable_by(order);
+    ranked
+        .into_iter()
+        .take(limit)
+        .filter_map(|row| kad_keyword_publish_candidate_from_shared_entry(row.entry).ok())
+        .collect()
 }
 
 /// Compute the balanced publish rank directly over a borrowed shared-catalog
@@ -5322,45 +6009,38 @@ fn shared_entry_publish_rank(
     })
 }
 
-/// Rank a filtered list of borrowed shared entries and return their indices
-/// ordered best-first, WITHOUT materializing any clone. `last_publish_unix_ms`
-/// supplies the per-file age-term clock keyed by hash (the SOURCE/NOTES Kad clock,
-/// or a constant for the keyword lane whose oracle age term is 0). Because the
-/// sequence tie-break is the position in `entries` (the filtered catalog-iteration
-/// order) and the rank is pure, the returned order equals ranking the cloned list
-/// with `kad_publishable_shared_file_entries` — only the clones are avoided.
-fn ranked_shared_entry_order(
-    entries: &[&Ed2kSharedEntry],
-    now_unix_ms: i64,
-    last_publish_unix_ms: impl Fn(&str) -> i64,
-) -> Vec<usize> {
-    let mut ranked = entries
-        .iter()
-        .enumerate()
-        .map(|(sequence, entry)| {
-            (
-                shared_entry_publish_rank(
-                    entry,
-                    sequence,
-                    last_publish_unix_ms(&entry.file_hash),
-                    now_unix_ms,
-                ),
-                sequence,
-            )
-        })
-        .collect::<Vec<_>>();
-    ranked.sort_by(|(left, _), (right, _)| compare_shared_publish_rank(left, right));
-    ranked.into_iter().map(|(_, index)| index).collect()
+struct RankedShare<'a> {
+    rank: SharedPublishRank,
+    entry: &'a Ed2kSharedEntry,
 }
 
-/// Build one publish cycle's candidate sets over borrowed catalog entries,
-/// cloning only what a tick actually consumes. The SOURCE lane is ranked over
-/// borrows and only the cursor scan window (≤ `scan_budget`, ranked order) is
-/// cloned; the NOTES best candidate is picked over the full source-eligible set
-/// (borrowed rank on the notes clock) so it stays global; the KEYWORD lane is
-/// ranked over borrows and materialized in full because the >150-file keyword
-/// batch builder scans the whole completed-file set. Selection (which files, in
-/// what order) is identical to ranking full clones — see the equivalence test.
+fn compare_ranked_shares(left: &RankedShare<'_>, right: &RankedShare<'_>) -> std::cmp::Ordering {
+    compare_shared_publish_rank(&left.rank, &right.rank)
+}
+
+/// Partition once at the cursor, then sort only the consumed prefixes.
+/// Ranking includes the original sequence, so there are no unstable ties.
+fn order_source_window(ranked: &mut [RankedShare<'_>], start: usize, width: usize) {
+    if width == 0 {
+        return;
+    }
+    if start > 0 {
+        ranked.select_nth_unstable_by(start, compare_ranked_shares);
+    }
+    let (head, tail) = ranked.split_at_mut(start);
+    let first_len = width.min(tail.len());
+    for (part, count) in [(tail, first_len), (head, width - first_len)] {
+        if count == 0 {
+            continue;
+        }
+        if count < part.len() {
+            part.select_nth_unstable_by(count, compare_ranked_shares);
+        }
+        part[..count].sort_unstable_by(compare_ranked_shares);
+    }
+}
+
+/// Rank against current activity. Clone only the circular source window.
 fn compute_kad_publish_candidates(
     entries: &[Ed2kSharedEntry],
     schedule: &kad_publish_schedule::KadPublishSchedule,
@@ -5368,26 +6048,60 @@ fn compute_kad_publish_candidates(
     now_unix_ms: i64,
     scan_budget: usize,
 ) -> KadPublishCandidateSets {
-    // SOURCE lane: every servable file, ranked by the SOURCE last-publish clock
-    // (the oracle source selection ranks due files by `GetLastPublishTimeKadSrc()`,
-    // SharedFileList.cpp:3377).
-    let source_refs = entries
-        .iter()
-        .filter(|entry| kad_source_publish_eligible(entry))
-        .collect::<Vec<_>>();
-    let source_order = ranked_shared_entry_order(&source_refs, now_unix_ms, |file_hash| {
-        schedule.source_last_publish_unix_ms(file_hash, now_instant, now_unix_ms)
-    });
-    let source_item_count = source_order.len();
+    // The jitter term depends on this tick and original eligible sequence.
+    // Score every eligible entry once, then partition instead of sorting the
+    // entire source population. No file names or media are copied here.
+    let mut ranked = Vec::with_capacity(schedule.source_count_hint().min(entries.len()));
+    ranked.extend(
+        entries
+            .iter()
+            .filter(|entry| kad_source_publish_eligible(entry))
+            .enumerate()
+            .map(|(sequence, entry)| RankedShare {
+                rank: shared_entry_publish_rank(
+                    entry,
+                    sequence,
+                    schedule.source_last_publish_unix_ms(
+                        &entry.file_hash,
+                        now_instant,
+                        now_unix_ms,
+                    ),
+                    now_unix_ms,
+                ),
+                entry,
+            }),
+    );
+    let source_item_count = ranked.len();
     let source_cursor_start = schedule.cursor(source_item_count);
-    // Materialize ONLY the cursor scan window (≤ scan_budget), in ranked order
-    // starting at the cursor — the same slice the loop inspects.
     let window_len = source_item_count.min(scan_budget);
+
+    // The notes tie-break counts only notes-due files in SOURCE order.
+    // Their relative order is independent of the other rows.
+    let best_notes_hash = {
+        let mut notes: Vec<_> = ranked
+            .iter()
+            .filter(|row| {
+                kad_publish_schedule::file_has_publishable_note(
+                    &row.entry.comment,
+                    row.entry.rating,
+                ) && schedule.notes_due(&row.entry.file_hash, now_instant)
+            })
+            .collect();
+        notes.sort_unstable_by(|left, right| compare_ranked_shares(left, right));
+        select_best_notes_publish_candidate_from_shared_entries(
+            notes.into_iter().map(|row| row.entry),
+            schedule,
+            now_instant,
+            now_unix_ms,
+        )
+    };
+    order_source_window(&mut ranked, source_cursor_start, window_len);
     let source_scan = (0..window_len)
         .map(|offset| {
             let ranked_pos = (source_cursor_start + offset) % source_item_count;
-            let entry = source_refs[source_order[ranked_pos]];
+            let entry = ranked[ranked_pos].entry;
             KadSourcePublishCandidate {
+                source_selected: true,
                 completed: entry.verified_complete,
                 entry: kad_publish_entry_from_shared_entry(entry),
                 keyword_terms: kad_keyword_publish_eligible(entry)
@@ -5395,15 +6109,6 @@ fn compute_kad_publish_candidates(
             }
         })
         .collect::<Vec<_>>();
-    // NOTES lane: single best-ranked notes-due file across the FULL source-eligible
-    // set, taken in the SOURCE-sorted order so the sequence tie-break matches the
-    // pre-optimization full-scan selection, then re-ranked on the NOTES clock.
-    let best_notes_hash = select_best_notes_publish_candidate_from_shared_entries(
-        source_order.iter().map(|&index| source_refs[index]),
-        schedule,
-        now_instant,
-        now_unix_ms,
-    );
     KadPublishCandidateSets {
         source_scan,
         source_item_count,
@@ -5555,21 +6260,8 @@ fn select_best_notes_publish_candidate_from_shared_entries<'a>(
 /// Self-inclusive complete-source count published as the Kad keyword
 /// `TAG_SOURCES` value.
 ///
-/// The oracle publishes `CKnownFile::m_nCompleteSourcesCount`
-/// (`CSearch::PreparePacketForTags`, Search.cpp:1479). The `CKnownFile`
-/// constructor seeds that counter to 1 (KnownFile.cpp:126) because we hold the
-/// complete file ourselves, and it only rises above 1 once source exchange
-/// reports other clients that hold every part — `acount.Add(m_nCompleteSourcesCount + 1)`,
-/// "plus 1 since we have the complete file too" (KnownFile.cpp:307-313). So the
-/// published count is self-inclusive: `other_complete_sources + 1`.
-///
-/// rust does not yet track other complete sources for shared library files, so
-/// the keyword-publish build site passes `other_complete_sources = 0` and the
-/// faithful published value is the self-only base of 1.
-fn keyword_publish_complete_source_count(other_complete_sources: u32) -> u32 {
-    other_complete_sources.saturating_add(1)
-}
-
+/// Completed files supply one local source. Upload queue estimates already
+/// include this copy and must never be combined with incoming Kad tag counts.
 fn kad_keyword_publish_entries_for_keyword(
     shared_files: &[KadKeywordPublishCandidate],
     keyword: &str,
@@ -5592,7 +6284,10 @@ fn kad_keyword_publish_entries_for_keyword(
         let mut tags = vec![
             Tag::filename(entry.display_name.clone()),
             Tag::filesize(entry.file_size),
-            Tag::sources(keyword_publish_complete_source_count(0)),
+            Tag::sources(match entry.complete_sources {
+                1..=emulebb_kad_dht::types::MAX_KAD_KEYWORD_AVAILABILITY => entry.complete_sources,
+                _ => 1,
+            }),
         ];
         if let Some(file_type) = ed2k_file_type_search_term(&entry.display_name) {
             tags.push(Tag::filetype(file_type));
@@ -5711,6 +6406,10 @@ struct KadLocalStoreRuntime {
     network: Ed2kNetworkConfig,
 }
 
+// Unsolicited packets can otherwise each hold a separate TCP connect for 20s.
+// Leave buddy establishment independent of the responder admission limit.
+const KAD_FIREWALL_RESPONDER_LIMIT: usize = 32;
+
 async fn run_kad_local_store_loop(runtime: KadLocalStoreRuntime, shutdown: Arc<AtomicBool>) {
     let _cancel_links = CancelBuddyLinkOnDrop(Arc::clone(&runtime.buddy_link_cancel));
     let mut links = tokio::task::JoinSet::new();
@@ -5736,6 +6435,7 @@ async fn run_kad_local_store_loop(runtime: KadLocalStoreRuntime, shutdown: Arc<A
             Err(_) => {}
         }
     }
+    links.shutdown().await;
     metrics.emit(Instant::now());
 }
 
@@ -5779,23 +6479,30 @@ const KAD_BUDDY_LINK_TIMEOUT: Duration = Duration::from_secs(10);
 /// target and ask a reachable candidate to be our buddy
 /// (`KADEMLIA_FINDBUDDY_REQ`). The `FINDBUDDY_RES` reply is recorded by the
 /// inbound dispatch. Re-search resumes automatically after a buddy is lost.
-async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>) {
-    let mut searches = tokio::task::JoinSet::new();
+async fn run_kad_buddy_loop(
+    runtime: KadBuddyRuntime,
+    transfers: Arc<Ed2kTransferRuntime>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut searches = tokio::task::JoinSet::<()>::new();
     let mut periodic_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(KAD_BUDDY_TICK_SECS),
         Duration::from_secs(KAD_BUDDY_TICK_SECS),
     );
     periodic_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while !shutdown.load(Ordering::SeqCst) {
-        tokio::select! {
-            _ = periodic_tick.tick() => {}
-            () = runtime.buddy_manager_wake.notified() => {}
+        let periodic = tokio::select! {
+            _ = periodic_tick.tick() => true,
+            () = runtime.buddy_manager_wake.notified() => false,
             result = searches.join_next(), if !searches.is_empty() => {
-                if let Some(Ok(Err(error))) = result {
-                    tracing::debug!("Kad buddy search failed: {error:#}");
+                if let Some(Err(error)) = result
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!("Kad buddy search task failed: {error}");
                 }
+                false
             }
-        }
+        };
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
@@ -5820,18 +6527,32 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
         );
 
         let now = OffsetDateTime::now_utc();
-        let search_binding = {
+        runtime.buddy_registry.reconcile_served();
+        // Search completions and manager wakes can arrive in bursts. Only
+        // sample the serving role on the fixed maintenance interval.
+        if periodic {
+            let eligibility = binding.map(|binding| {
+                buddy_eligibility(
+                    &runtime.dht,
+                    &runtime.reachability,
+                    &runtime.server_state,
+                    &runtime.kad_firewall,
+                    binding,
+                )
+            });
+            // Lock contention conveys no change in reachability.
+            if eligibility != Some(BuddyEligibility::Busy) {
+                let served = runtime
+                    .buddy_registry
+                    .serving_status(&transfers, eligibility == Some(BuddyEligibility::Current));
+                diag_kad_event::buddy_serving_snapshot(&served);
+            }
+        }
+        let walk = {
             let mut state = runtime.kad_buddy.lock().await;
-            // Drop buddies we no longer need (became reachable / firewalled),
-            // mirroring the oracle ClientList buddy upkeep.
+            state.age_hints(need, binding, now);
             if state.release_buddies_if_unneeded(need) {
                 tracing::debug!("released a Kad buddy relationship (conditions changed)");
-                // Mirror the state drop onto the held sockets: if we became
-                // firewalled we can no longer serve an incoming buddy, and if we
-                // became reachable we no longer need our outbound buddy.
-                if need.tcp_firewalled {
-                    runtime.buddy_registry.clear_inbound();
-                }
                 if !need.needs_buddy() {
                     runtime.buddy_registry.evict_outbound();
                     // LOWID-G8: tear down the persistent outbound buddy link (and
@@ -5845,37 +6566,25 @@ async fn run_kad_buddy_loop(runtime: KadBuddyRuntime, shutdown: Arc<AtomicBool>)
                     }
                 }
             }
-            // LOWID-G2: expire an incoming-buddy claim whose buddy never attached
-            // a TCP session (or whose held session ended and never returned), so a
-            // later FINDBUDDY_REQ is answerable again. While a buddy session is
-            // attached (registry holds an inbound socket) the claim is kept.
-            let buddy_attached = runtime.buddy_registry.has_inbound();
-            if state.reconcile_incoming_buddy(
-                buddy_attached,
-                now,
-                time::SignedDuration::seconds(INCOMING_BUDDY_ATTACH_TIMEOUT_SECS),
-            ) {
-                tracing::debug!(
-                    "released a stale incoming Kad buddy claim (no attached buddy session)"
-                );
-                runtime.buddy_registry.clear_inbound();
-            }
             let Some(binding) = binding else {
                 continue;
             };
-            if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
-                || !searches.is_empty()
-                || !state.should_search(need, now)
-            {
+            if !searches.is_empty() {
                 continue;
             }
-            state.mark_search_started(now, binding);
-            binding
+            match try_start_kad_buddy_search(&runtime, &mut state, need, binding, now) {
+                Ok(Some(walk)) => walk,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::debug!("Kad buddy search deferred: {error:#}");
+                    continue;
+                }
+            }
         };
-        let search_runtime = runtime.clone();
-        searches.spawn(async move { run_kad_buddy_search(&search_runtime, search_binding).await });
+        searches.spawn(walk);
     }
     let mut state = runtime.kad_buddy.lock().await;
+    runtime.buddy_registry.clear_inbound();
     state.clear_outgoing_buddy();
     if let Some(cancel) = runtime.buddy_link_cancel.lock().unwrap().take() {
         cancel.cancel();
@@ -5937,19 +6646,24 @@ async fn read_buddy_need(
     (need, binding)
 }
 
-/// Run one buddy search (oracle `CSearchManager::FindBuddy` -> `CSearch` type
+/// Admit one buddy search (oracle `CSearchManager::FindBuddy` -> `CSearch` type
 /// FINDBUDDY): a full Kad walk near our derived buddy target whose routing
 /// `KADEMLIA2_REQ`s carry the STORE contact count, sending
 /// `KADEMLIA_FINDBUDDY_REQ` to each tolerance-passing responded contact up to
 /// the oracle answer target within the FINDBUDDY search lifetime
 /// (Search.cpp:864-896,1653-1657). Each `FINDBUDDY_RES` reply is recorded by
 /// the unsolicited inbound dispatch into [`KadBuddyState`].
-async fn run_kad_buddy_search(
+fn try_start_kad_buddy_search(
     runtime: &KadBuddyRuntime,
+    state: &mut KadBuddyState,
+    need: BuddyNeedInput,
     binding: OutgoingBuddyBinding,
-) -> Result<()> {
-    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
-        return Ok(());
+    now: OffsetDateTime,
+) -> Result<Option<impl Future<Output = ()> + Send + use<>>> {
+    if !state.should_search(need, now)
+        || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+    {
+        return Ok(None);
     }
     let request = build_kad_find_buddy_request(
         runtime.dht.own_id(),
@@ -5957,23 +6671,36 @@ async fn run_kad_buddy_search(
         &runtime.ed2k_listener,
         &runtime.reachability,
     )?;
-    tracing::debug!(
-        "starting Kad FINDBUDDY walk near {} (we are firewalled, seeking a buddy)",
-        request.buddy_id
-    );
-    let refused_ips = runtime
-        .kad_buddy
-        .lock()
-        .await
-        .refused_outgoing_buddy_ips(binding, Instant::now());
-    if outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding) {
-        return Ok(());
-    }
-    runtime
-        .dht
-        .find_buddy_search(request, RpcWorkClass::Interactive, refused_ips)
-        .await;
-    Ok(())
+    let hints = state.eligible_hints(&runtime.network, runtime.dht.own_id(), binding, now);
+    let guarded = runtime.clone();
+    // WHY: admission is synchronous under the Buddy lock. Refused starts
+    // cannot authorize replies, spend the retry interval or create a task
+    // whose completion would immediately wake the manager for another try.
+    let walk = runtime.dht.try_find_buddy_search_with_hints(
+        request,
+        RpcWorkClass::Interactive,
+        state.refused_outgoing_buddy_ips(binding, Instant::now()),
+        hints
+            .iter()
+            .map(|candidate| (candidate.endpoint, candidate.tcp_port))
+            .collect(),
+        move |endpoint| kad_buddy::allow_hint(&guarded, now, binding, endpoint),
+    )?;
+    state.mark_search_started(now, binding);
+    let cancel = state.begin_hint_round(hints);
+    let state = Arc::clone(&runtime.kad_buddy);
+    let dht = runtime.dht.clone();
+    let reachability = runtime.reachability.clone();
+    Ok(Some(async move {
+        if outgoing_buddy_binding(&dht, &reachability) == Some(binding) {
+            tracing::debug!("starting Kad FINDBUDDY walk");
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {},
+                sent = walk => state.lock().await.note_hint_dispatch(now, binding, &sent),
+            }
+        }
+    }))
 }
 
 fn build_kad_find_buddy_request(
@@ -5990,17 +6717,10 @@ fn build_kad_find_buddy_request(
         buddy_id: buddy_search_target(own_id),
         client_hash: Ed2kHash::from_bytes(user_hash),
         tcp_port: reachability.advertised_tcp_port(internal_tcp_port),
+        // The local peer has no NAT traversal transport to advertise.
+        connect_options: None,
+        extensions: Vec::new(),
     })
-}
-
-/// Resolves TCP reachability for an eD2K operation, where the connected
-/// server's HighID/LowID assignment is authoritative.
-fn resolve_ed2k_tcp_firewalled(
-    server_verdict: Option<bool>,
-    kad_verdict: Option<bool>,
-    listener_unusable: bool,
-) -> bool {
-    server_verdict.or(kad_verdict).unwrap_or(listener_unusable)
 }
 
 /// Resolves TCP reachability for a Kad operation, where Kad's own firewall
@@ -6011,20 +6731,6 @@ pub(crate) fn resolve_kad_tcp_firewalled(
     listener_unusable: bool,
 ) -> bool {
     kad_verdict.or(server_verdict).unwrap_or(listener_unusable)
-}
-
-async fn current_ed2k_tcp_firewalled(
-    ed2k_listener: &TcpListener,
-    server_state: &Arc<RwLock<Ed2kServerState>>,
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
-) -> bool {
-    let server_verdict = server_state.read().await.tcp_firewalled();
-    let kad_verdict = kad_firewall.lock().await.tcp_firewalled();
-    let listener_unusable = ed2k_listener
-        .local_addr()
-        .map(|addr| addr.port() == 0)
-        .unwrap_or(true);
-    resolve_ed2k_tcp_firewalled(server_verdict, kad_verdict, listener_unusable)
 }
 
 async fn current_kad_tcp_firewalled(
@@ -6152,6 +6858,30 @@ fn kad_packet_kind(packet: &KadPacket) -> &'static str {
     }
 }
 
+/// Claim the observed IP and advertised TCP port before scheduling either
+/// response. Dropping a link (including on shutdown) releases the claim.
+fn spawn_kad_firewall_answer(
+    runtime: &KadLocalStoreRuntime,
+    links: &mut tokio::task::JoinSet<()>,
+    endpoint: SocketAddr,
+    answer: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let Some(reservation) = runtime
+        .transfer_runtime
+        .try_reserve_kad_tcp_helper(endpoint)
+    else {
+        tracing::debug!("declining Kad TCP check for active peer {endpoint}");
+        return;
+    };
+    links.spawn(async move {
+        tokio::select! {
+            biased;
+            () = reservation.cancelled() => {}
+            () = answer => {}
+        }
+    });
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "linear protocol orchestration flow"
@@ -6167,7 +6897,6 @@ async fn handle_kad_local_store_packet(
     let ed2k_listener = &runtime.ed2k_listener;
     let server_state = &runtime.server_state;
     let kad_firewall = &runtime.kad_firewall;
-    let kad_buddy = &runtime.kad_buddy;
     let buddy_registry = &runtime.buddy_registry;
     let network = &runtime.network;
     let reply = received.reply_target();
@@ -6311,22 +7040,32 @@ async fn handle_kad_local_store_packet(
             )
             .await?;
         }
+        KadPacket::FirewalledReq(_) | KadPacket::Firewalled2Req(_)
+            if links.len() >= KAD_FIREWALL_RESPONDER_LIMIT =>
+        {
+            tracing::debug!("Kad firewall responders busy, skipping request from {from}");
+        }
         KadPacket::FirewalledReq(req) => {
             let our_tcp_port = ed2k_listener
                 .local_addr()
                 .context("failed to read eD2K listener address while handling Kad FIREWALLED_REQ")?
                 .port();
-            spawn_kad_firewalled_response(
-                dht.clone(),
-                emulebb_ed2k::networking::EgressBinding::new(
-                    network.bind_ip,
-                    network.egress_route.clone(),
+            spawn_kad_firewall_answer(
+                runtime,
+                links,
+                SocketAddr::new(from.ip(), req.tcp_port),
+                answer_kad_firewalled_request(
+                    dht.clone(),
+                    emulebb_ed2k::networking::EgressBinding::new(
+                        network.bind_ip,
+                        network.egress_route.clone(),
+                    ),
+                    runtime.reachability.clone(),
+                    Arc::clone(kad_firewall),
+                    our_tcp_port,
+                    reply,
+                    req.tcp_port,
                 ),
-                runtime.reachability.clone(),
-                Arc::clone(kad_firewall),
-                our_tcp_port,
-                reply,
-                req.tcp_port,
             );
         }
         KadPacket::Firewalled2Req(req) => {
@@ -6336,17 +7075,22 @@ async fn handle_kad_local_store_packet(
                 );
                 return Ok(());
             }
-            spawn_modern_kad_firewalled_response(
-                dht.clone(),
-                ed2k_listener.local_addr().context(
-                    "failed to read eD2K listener address while handling Kad FIREWALLED2_REQ",
-                )?,
-                Arc::clone(server_state),
-                Arc::clone(kad_firewall),
-                runtime.reachability.clone(),
-                network.clone(),
-                reply,
-                req,
+            spawn_kad_firewall_answer(
+                runtime,
+                links,
+                SocketAddr::new(from.ip(), req.tcp_port),
+                answer_modern_kad_firewalled_request(
+                    dht.clone(),
+                    ed2k_listener.local_addr().context(
+                        "failed to read eD2K listener address while handling Kad FIREWALLED2_REQ",
+                    )?,
+                    Arc::clone(server_state),
+                    Arc::clone(kad_firewall),
+                    runtime.reachability.clone(),
+                    network.clone(),
+                    reply,
+                    req,
+                ),
             );
         }
         KadPacket::FirewalledRes(res) => {
@@ -6381,19 +7125,21 @@ async fn handle_kad_local_store_packet(
             tracing::debug!("ignored Kad legacy UDP firewall acknowledgement from {from}");
         }
         KadPacket::FirewallUdp(packet) => {
-            let outcome = {
-                let mut state = kad_firewall.lock().await;
-                if !dht.is_running() || !state.accepts_udp_check_binding(dht.udp_probe_binding()) {
-                    state.cancel_udp_check();
-                    return Ok(());
-                }
-                state.record_firewall_udp_packet(
-                    from.ip(),
-                    packet.error_code,
-                    packet.udp_port,
-                    OffsetDateTime::now_utc(),
-                )
-            };
+            let mut state = kad_firewall.lock().await;
+            let binding = dht.udp_probe_binding();
+            if !dht.is_running()
+                || !state.accepts_udp_check_binding(binding)
+                || binding.0 != runtime.reachability.get()
+            {
+                state.cancel_udp_check();
+                return Ok(());
+            }
+            let outcome = state.record_firewall_udp_packet(
+                from.ip(),
+                packet.error_code,
+                packet.udp_port,
+                OffsetDateTime::now_utc(),
+            );
             match outcome {
                 FirewallUdpPacketOutcome::Open(summary) => {
                     crate::diag_kad_event::firewall(false);
@@ -6405,7 +7151,11 @@ async fn handle_kad_local_store_packet(
                     if let Some(verified_udp_port) = summary.verified_udp_port {
                         runtime
                             .reachability_writer
-                            .set_peer_confirmed_udp_port(verified_udp_port);
+                            .set_peer_confirmed_udp_port_for_ip_at(
+                                verified_udp_port,
+                                binding.0,
+                                summary.completed_at,
+                            );
                     } else {
                         runtime.reachability_writer.clear_peer_confirmed_udp_port();
                     }
@@ -6621,7 +7371,10 @@ async fn handle_kad_local_store_packet(
                 tracing::debug!("dropping Kad PUBLISH_SOURCE_REQ from {from}: relay excluded");
                 return Ok(());
             }
-            let load = if let IpAddr::V4(source_ip) = from.ip() {
+            let IpAddr::V4(source_ip) = from.ip() else {
+                return Ok(());
+            };
+            let outcome = {
                 let mut store = local_store.lock().await;
                 if !runtime.publish_cache_checkpoint.accepts_publications() {
                     return Ok(());
@@ -6634,21 +7387,8 @@ async fn handle_kad_local_store_packet(
                     &req.tags,
                     OffsetDateTime::now_utc(),
                 )
-            } else {
-                None
             };
-            if let Some(load) = load {
-                let _ = dht
-                    .send_reply(
-                        reply,
-                        &KadPacket::PublishRes(PublishRes {
-                            target: req.target,
-                            load,
-                            options: None,
-                        }),
-                    )
-                    .await;
-            }
+            send_file_publish_response(dht, reply, req.target, outcome).await;
         }
         KadPacket::PublishNotesReq(req) => {
             if kad_firewall.lock().await.is_udp_firewalled() {
@@ -6663,7 +7403,10 @@ async fn handle_kad_local_store_packet(
                 );
                 return Ok(());
             }
-            let load = if let IpAddr::V4(publisher_ip) = from.ip() {
+            let IpAddr::V4(publisher_ip) = from.ip() else {
+                return Ok(());
+            };
+            let outcome = {
                 let mut store = local_store.lock().await;
                 if !runtime.publish_cache_checkpoint.accepts_publications() {
                     return Ok(());
@@ -6675,32 +7418,19 @@ async fn handle_kad_local_store_packet(
                     &req.tags,
                     OffsetDateTime::now_utc(),
                 )
-            } else {
-                None
             };
-            if let Some(load) = load {
-                let _ = dht
-                    .send_reply(
-                        reply,
-                        &KadPacket::PublishRes(PublishRes {
-                            target: req.target,
-                            load,
-                            options: None,
-                        }),
-                    )
-                    .await;
-            }
+            send_file_publish_response(dht, reply, req.target, outcome).await;
         }
-        KadPacket::FindBuddyReq(req) => {
+        KadPacket::FindBuddyReq(req) if network.kad_buddy_enabled => {
+            if let SocketAddr::V4(address) = from
+                && buddy_registry
+                    .refresh_served_endpoint(dht, &req, address, receiver_verify_key_valid)
+                    .await
+            {
+                return Ok(());
+            }
             handle_kad_find_buddy_req(
-                dht,
-                ed2k_listener,
-                server_state,
-                kad_firewall,
-                kad_buddy,
-                buddy_registry,
-                &runtime.reachability,
-                network,
+                runtime,
                 reply,
                 req,
                 // LOWID-G11: the oracle appends the connect-options byte only when
@@ -6710,11 +7440,16 @@ async fn handle_kad_local_store_packet(
             )
             .await?;
         }
-        KadPacket::FindBuddyRes(res) => {
+        KadPacket::FindBuddyRes(res) if network.kad_buddy_enabled => {
             handle_kad_find_buddy_res(runtime, from, res, links).await;
         }
-        KadPacket::CallbackReq(req) => {
-            handle_kad_callback_req(kad_buddy, buddy_registry, from, &req).await;
+        KadPacket::CallbackReq(req) if network.kad_buddy_enabled => {
+            if let IpAddr::V4(ip) = from.ip()
+                && runtime.transfer_runtime.is_client_banned(Some(ip), None)
+            {
+                return Ok(());
+            }
+            handle_kad_callback_req(buddy_registry, from, &req);
         }
         KadPacket::Res(res) => {
             // Oracle Process_KADEMLIA2_RES top check: a KADEMLIA2_RES whose target
@@ -6754,6 +7489,29 @@ async fn handle_kad_local_store_packet(
     Ok(())
 }
 
+async fn send_file_publish_response(
+    dht: &DhtNode,
+    reply: KadReplyTarget,
+    target: NodeId,
+    outcome: KadFilePublishOutcome,
+) {
+    // WHY: A successful refresh or replacement can report load 100.
+    // Publishers count a reply as a replica, so only admission permits one.
+    let Some(load) = outcome.reply_load() else {
+        return;
+    };
+    let _ = dht
+        .send_reply(
+            reply,
+            &KadPacket::PublishRes(PublishRes {
+                target,
+                load,
+                options: None,
+            }),
+        )
+        .await;
+}
+
 /// Inbound `KADEMLIA_FINDBUDDY_REQ` (a firewalled peer asks us to be its buddy).
 ///
 /// Mirrors `Process_KADEMLIA_FINDBUDDY_REQ`: only answer when we are reachable
@@ -6787,33 +7545,76 @@ fn find_buddy_res_connect_options(
     requester_has_udp_key.then(|| emule_connect_options(obfuscation_enabled))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flat protocol or runtime boundary"
-)]
-async fn handle_kad_find_buddy_req(
+/// A Kad TCP verdict takes precedence over the current eD2K server. Serving
+/// needs positive proof for both transports. The more permissive heuristic
+/// used to decide whether to seek our own Buddy remains separate.
+fn buddy_eligibility(
     dht: &DhtNode,
-    ed2k_listener: &TcpListener,
-    server_state: &Arc<RwLock<Ed2kServerState>>,
-    kad_firewall: &Arc<Mutex<KadFirewallState>>,
-    kad_buddy: &Arc<Mutex<KadBuddyState>>,
-    buddy_registry: &BuddySocketRegistry,
     reachability: &ExternalReachability,
-    network: &Ed2kNetworkConfig,
+    server: &RwLock<Ed2kServerState>,
+    firewall: &Mutex<KadFirewallState>,
+    binding: OutgoingBuddyBinding,
+) -> BuddyEligibility {
+    if !dht.is_running() || outgoing_buddy_binding(dht, reachability) != Some(binding) {
+        return BuddyEligibility::Revoked;
+    }
+    let tcp = {
+        let Ok(state) = firewall.try_lock() else {
+            return BuddyEligibility::Busy;
+        };
+        if state.current_udp_verdict(binding, OffsetDateTime::now_utc()) != Some(true) {
+            return BuddyEligibility::Revoked;
+        }
+        state.tcp_firewalled()
+    };
+    let tcp = match tcp {
+        Some(value) => Some(value),
+        None => {
+            let Ok(state) = server.try_read() else {
+                return BuddyEligibility::Busy;
+            };
+            state.tcp_firewalled().filter(|_| state.connected)
+        }
+    };
+    if tcp == Some(false) {
+        BuddyEligibility::Current
+    } else {
+        BuddyEligibility::Revoked
+    }
+}
+
+async fn handle_kad_find_buddy_req(
+    runtime: &KadLocalStoreRuntime,
     reply: KadReplyTarget,
     req: FindBuddyReq,
     requester_has_udp_key: bool,
 ) -> Result<()> {
+    let KadLocalStoreRuntime {
+        dht,
+        ed2k_listener,
+        server_state,
+        kad_firewall,
+        buddy_registry,
+        reachability,
+        network,
+        transfer_runtime,
+        ..
+    } = runtime;
     let from = reply.addr();
+    let IpAddr::V4(buddy_ip) = from.ip() else {
+        return Ok(());
+    };
     // We cannot relay for others while firewalled ourselves (oracle refuses with
     // GetFirewalled() || IsFirewalledUDP(true) || !IsVerified()). IsFirewalledUDP
     // is "verified AND not open"; an unverified UDP status is also a refusal.
     let tcp_firewalled =
         current_kad_tcp_firewalled(ed2k_listener, server_state, kad_firewall).await;
-    let (udp_verified, udp_open) = {
+    let binding = outgoing_buddy_binding(dht, reachability);
+    let verdict = {
         let firewall = kad_firewall.lock().await;
-        (firewall.udp_verified, firewall.udp_open)
+        binding.and_then(|key| firewall.current_udp_verdict(key, OffsetDateTime::now_utc()))
     };
+    let (udp_verified, udp_open) = (verdict.is_some(), verdict == Some(true));
     let self_firewalled = tcp_firewalled || !udp_verified || !udp_open;
     let tcp_port = reachability.advertised_tcp_port(
         ed2k_listener
@@ -6837,10 +7638,8 @@ async fn handle_kad_find_buddy_req(
     //   - Kad-fwcheck collision (ClientList.cpp:902): we are mid TCP firewall
     //     check with this IP; RequestTCP owns the client, so refuse.
     //   - self-endpoint (ClientList.cpp:906): never buddy with ourselves.
-    // The known-client-by-IP guard (ClientList.cpp:900, FindClientByIP) has no
-    // rust equivalent: this client is connection-per-operation and keeps no
-    // global CUpDownClient list to look a peer up in, so that pre-check is not
-    // wired (the fwcheck-collision guard covers the main conflicting relationship).
+    // The peer registry separately checks sockets, callbacks and active
+    // Kad roles at the observed IPv4 plus advertised TCP port.
     {
         let firewall = kad_firewall.lock().await;
         if firewall.is_tcp_firewall_check_ip(from.ip(), OffsetDateTime::now_utc()) {
@@ -6865,38 +7664,55 @@ async fn handle_kad_find_buddy_req(
         return Ok(());
     }
 
-    let buddy = IncomingBuddy {
-        client_hash: req.client_hash,
-        buddy_id: req.buddy_id,
-        tcp_addr: SocketAddr::new(from.ip(), req.tcp_port),
-        udp_addr: from,
-        registered_at: OffsetDateTime::now_utc(),
+    let Some(binding) = binding.filter(|_| !self_firewalled) else {
+        diag_kad_event::buddy_request(
+            diag_kad_event::KadBuddyRequestDecision::SelfFirewalled,
+            from,
+            diagnostic_state,
+        );
+        return Ok(());
     };
-
-    {
-        let mut state = kad_buddy.lock().await;
-        match state.accept_incoming_buddy(self_firewalled, buddy.clone()) {
-            Ok(()) => {}
-            Err(FindBuddyReqRefusal::SelfFirewalled) => {
-                diag_kad_event::buddy_request(
-                    diag_kad_event::KadBuddyRequestDecision::SelfFirewalled,
-                    from,
-                    diagnostic_state,
-                );
-                tracing::debug!("ignoring Kad FINDBUDDY_REQ from {from}: we are firewalled");
-                return Ok(());
-            }
-            Err(FindBuddyReqRefusal::AlreadyHaveBuddy) => {
-                diag_kad_event::buddy_request(
-                    diag_kad_event::KadBuddyRequestDecision::AlreadyHaveBuddy,
-                    from,
-                    diagnostic_state,
-                );
-                tracing::debug!("ignoring Kad FINDBUDDY_REQ from {from}: already serving a buddy");
-                return Ok(());
-            }
-        }
+    if req.client_hash.0 == network.user_hash || req.tcp_port == 0 {
+        return Ok(());
     }
+    let guard = {
+        let dht = dht.clone();
+        let reachability = reachability.clone();
+        let server = Arc::clone(server_state);
+        let firewall = Arc::clone(kad_firewall);
+        let filter = network.ip_filter.clone();
+        let bans = transfer_runtime.ban_store();
+        let hash = req.client_hash.0;
+        move || {
+            if filter.is_filtered(buddy_ip) || bans.is_banned(Some(buddy_ip), Some(&hash)) {
+                return BuddyEligibility::Revoked;
+            }
+            buddy_eligibility(&dht, &reachability, &server, &firewall, binding)
+        }
+    };
+    let reservation = match buddy_registry.reserve_served_client(
+        &req,
+        SocketAddrV4::new(buddy_ip, from.port()),
+        network
+            .ed2k
+            .enable_udp_reask
+            .then(|| emule_connect_options(network.ed2k.obfuscation_enabled)),
+        &network.ip_filter,
+        transfer_runtime,
+        guard,
+    ) {
+        Ok(reservation) => reservation,
+        Err(reason) => {
+            use diag_kad_event::KadBuddyRequestDecision as Decision;
+            let decision = match reason {
+                BuddyRefusal::Capacity => Decision::Capacity,
+                BuddyRefusal::Conflict => Decision::ActivePeer,
+                BuddyRefusal::Ineligible => Decision::SelfFirewalled,
+            };
+            diag_kad_event::buddy_request(decision, from, diagnostic_state);
+            return Ok(());
+        }
+    };
 
     let response = FindBuddyRes {
         // Echo the requester's buddy-search id so it can verify the response
@@ -6912,15 +7728,14 @@ async fn handle_kad_find_buddy_req(
             network.ed2k.obfuscation_enabled,
         ),
     };
-    // The oracle establishes the buddy relationship only as part of replying;
-    // if the send fails, release the slot we optimistically claimed (and skip
-    // the registry expectation) so the buddy is not held forever (later requests
-    // would hit `AlreadyHaveBuddy` with no callback path to ever satisfy it).
+    // Sending and cancellation require no state lock. The reservation rolls
+    // back its own generation on every failure, including a fast attachment.
     if let Err(error) = dht
-        .send_reply(reply, &KadPacket::FindBuddyRes(response))
+        .send_reply_when(reply, &KadPacket::FindBuddyRes(response), &|| {
+            reservation.is_current()
+        })
         .await
     {
-        kad_buddy.lock().await.release_incoming_buddy(&buddy);
         diag_kad_event::buddy_request(
             diag_kad_event::KadBuddyRequestDecision::ResponseSendFailed,
             from,
@@ -6929,16 +7744,8 @@ async fn handle_kad_find_buddy_req(
         return Err(error).with_context(|| format!("failed to send Kad FINDBUDDY_RES to {from}"));
     }
 
-    // Record the firewalled client we expect to connect to us so the listener
-    // session can recognize it and hold the buddy socket open for callback relay
-    // (oracle KS_INCOMING_BUDDY). We are IPv4-only; a non-IPv4 source cannot be
-    // matched on connect, so skip the expectation in that (unreachable) case.
-    if let IpAddr::V4(buddy_ip) = from.ip() {
-        buddy_registry.set_expected_inbound(ExpectedInboundBuddy {
-            ip: buddy_ip,
-            user_hash: req.client_hash.0,
-            buddy_id: req.buddy_id,
-        });
+    if !reservation.commit() {
+        return Ok(());
     }
     diag_kad_event::buddy_request(
         diag_kad_event::KadBuddyRequestDecision::Accepted,
@@ -6962,7 +7769,17 @@ async fn handle_kad_find_buddy_res(
         tracing::debug!("dropping Kad FINDBUDDY_RES from {from}: buddy_id echo mismatch");
         return;
     }
-    if !from.is_ipv4() || res.tcp_port == 0 || !runtime.dht.is_running() {
+    let SocketAddr::V4(endpoint) = from else {
+        return;
+    };
+    if res.tcp_port == 0
+        || !runtime.dht.is_running()
+        || runtime.network.ip_filter.is_filtered(*endpoint.ip())
+        || runtime
+            .transfer_runtime
+            .ban_store()
+            .is_banned(Some(*endpoint.ip()), Some(&res.client_hash.0))
+    {
         return;
     }
     let (need, binding) = read_buddy_need(
@@ -7087,6 +7904,7 @@ async fn run_outgoing_buddy_offers(
             return;
         }
         let now = Instant::now();
+        state.forget_failed_link(&buddy);
         if refused && runtime.dht.is_running() {
             state.record_outgoing_buddy_refusal(buddy.tcp_addr, kad_binding, now);
         }
@@ -7151,6 +7969,11 @@ async fn authorize_outgoing_buddy(
         || current.as_ref() != Some(cancel)
         || !runtime.dht.is_running()
         || outgoing_buddy_binding(&runtime.dht, &runtime.reachability) != Some(binding)
+        || runtime.network.ip_filter.is_filtered(ip)
+        || runtime
+            .transfer_runtime
+            .ban_store()
+            .is_banned(Some(ip), Some(&buddy.client_hash.0))
         || !state.can_establish_outgoing_buddy(OffsetDateTime::now_utc(), binding)
     {
         return None;
@@ -7159,6 +7982,7 @@ async fn authorize_outgoing_buddy(
         .buddy_registry
         .register_outbound(ip, buddy.client_hash.0);
     state.set_outgoing_buddy_with_lease(buddy.clone(), cancel.clone());
+    state.remember_verified_link(&runtime.network, runtime.dht.own_id(), binding, buddy);
     set_live_hello_buddy_snapshot(
         HelloBuddySnapshot {
             ip,
@@ -7210,92 +8034,26 @@ fn buddy_hello_identity(
     }
 }
 
-/// Inbound `KADEMLIA_CALLBACK_REQ` (a peer wants us to relay a callback to the
-/// firewalled client we are a buddy for).
-///
-/// Mirrors `Process_KADEMLIA_CALLBACK_REQ`: relay an `OP_CALLBACK` to the
-/// buddied client over the persistent buddy TCP connection
-/// (`pBuddy->socket->SendPacket`). We encode the relay frame
-/// `[uCheck u128][uFile u128][uIP u32][uTCP u16]` — `uCheck` is the inbound
-/// check id echoed verbatim, `uIP` is the callback requester's UDP source IP,
-/// `uTCP` its advertised TCP port — and push it down the held inbound buddy
-/// socket via the buddy-socket registry.
-async fn handle_kad_callback_req(
-    kad_buddy: &Arc<Mutex<KadBuddyState>>,
-    buddy_registry: &BuddySocketRegistry,
-    from: SocketAddr,
-    req: &CallbackReq,
-) {
-    // Confirm the request is for the firewalled client we serve as a buddy (the
-    // echoed check id must match the buddy we registered). The oracle relays to
-    // its single buddy; matching the registered id is strictly safer.
-    let buddy_tcp_addr = {
-        let state = kad_buddy.lock().await;
-        match state.callback_relay_target(req.buddy_id) {
-            Some(buddy) => buddy.tcp_addr,
-            None => {
-                diag_kad_event::buddy_callback(
-                    diag_kad_event::KadBuddyCallbackDecision::NoMatchingBuddy,
-                    from,
-                    req.buddy_id,
-                    &req.file_hash.to_string(),
-                    req.tcp_port,
-                    None,
-                );
-                tracing::debug!(
-                    "dropping Kad CALLBACK_REQ from {from}: no buddied client matches buddy_id"
-                );
-                return;
-            }
-        }
+/// Route a classic Kad callback to the current owner. The registry rechecks
+/// the reservation, limiter and live destination before it queues any bytes.
+fn handle_kad_callback_req(registry: &BuddySocketRegistry, from: SocketAddr, req: &CallbackReq) {
+    use diag_kad_event::KadBuddyCallbackDecision as Decision;
+    let (decision, target) = match from.ip() {
+        IpAddr::V6(_) => (Decision::NonIpv4Requester, None),
+        IpAddr::V4(ip) => match registry.relay_callback(req, ip) {
+            Some(target) => (Decision::Relayed, Some(target)),
+            None if registry.knows_inbound(req.buddy_id) => (Decision::HeldSocketUnavailable, None),
+            None => (Decision::NoMatchingBuddy, None),
+        },
     };
-
-    // The callback requester's IP is the UDP source of this request; we are
-    // IPv4-only.
-    let IpAddr::V4(requester_ip) = from.ip() else {
-        diag_kad_event::buddy_callback(
-            diag_kad_event::KadBuddyCallbackDecision::NonIpv4Requester,
-            from,
-            req.buddy_id,
-            &req.file_hash.to_string(),
-            req.tcp_port,
-            Some(buddy_tcp_addr),
-        );
-        tracing::debug!("dropping Kad CALLBACK_REQ from {from}: non-IPv4 requester");
-        return;
-    };
-
-    let frame =
-        encode_kad_callback_relay_frame(req.buddy_id.0, &req.file_hash, requester_ip, req.tcp_port);
-    if buddy_registry.relay_to_inbound(req.buddy_id, frame) {
-        diag_kad_event::buddy_callback(
-            diag_kad_event::KadBuddyCallbackDecision::Relayed,
-            from,
-            req.buddy_id,
-            &req.file_hash.to_string(),
-            req.tcp_port,
-            Some(buddy_tcp_addr),
-        );
-        tracing::debug!(
-            "relayed Kad OP_CALLBACK to buddied client {buddy_tcp_addr} for requester \
-             {requester_ip}:{} (file_hash={})",
-            req.tcp_port,
-            req.file_hash
-        );
-    } else {
-        diag_kad_event::buddy_callback(
-            diag_kad_event::KadBuddyCallbackDecision::HeldSocketUnavailable,
-            from,
-            req.buddy_id,
-            &req.file_hash.to_string(),
-            req.tcp_port,
-            Some(buddy_tcp_addr),
-        );
-        tracing::debug!(
-            "Kad CALLBACK_REQ from {from} matched buddy {buddy_tcp_addr} but no held buddy socket \
-             is attached yet; dropping (buddy will reconnect)"
-        );
-    }
+    diag_kad_event::buddy_callback(
+        decision,
+        from,
+        req.buddy_id,
+        &req.file_hash.to_string(),
+        req.tcp_port,
+        target,
+    );
 }
 
 async fn record_kad_snoop_entry(snoop_queue: &Arc<Mutex<SnoopQueue>>, entry: SnoopEntry) {
@@ -7344,6 +8102,17 @@ const ED2K_DOWNLOAD_KAD_SOURCE_RETRY_DELAY_MS: u64 = 500;
 const ED2K_DOWNLOAD_KAD_SOURCE_QUIET_DELAY_MS: u64 = 750;
 const ED2K_DOWNLOAD_SOURCE_REQUERY_ROUNDS: usize = 2;
 const ED2K_DOWNLOAD_SOURCE_REQUERY_DELAY_SECS: u64 = 5;
+
+/// A server LowID carries a client number in the address field. Filter the
+/// actual callback socket on admission. Kad routes can carry a real peer IP.
+fn source_allowed_by_policy(
+    source: &Ed2kFoundSource,
+    filter: &emulebb_ed2k::ipfilter::IpFilter,
+    bans: &emulebb_ed2k::ban_store::BanStore,
+) -> bool {
+    let ip = (!source.low_id || source.source_server.is_none()).then_some(source.ip);
+    !ip.is_some_and(|ip| filter.is_filtered(ip)) && !bans.is_banned(ip, source.user_hash.as_ref())
+}
 
 fn ed2k_download_state_without_sources(file_size: u64) -> &'static str {
     if file_size == 0 {
@@ -7570,6 +8339,22 @@ fn should_retry_download_attempt_state(state: &str) -> bool {
     matches!(state, "downloading" | "queued")
 }
 
+/// Reusing a live TCP connection must respect the target job's NNP hold.
+fn eligible_a4af_target<'a>(
+    state: &'a CoreState,
+    source: &Ed2kFoundSource,
+    hash: Ed2kHash,
+    now: Instant,
+) -> Option<&'a Transfer> {
+    let target = state.transfers.get(&hash)?;
+    (should_retry_download_attempt_state(&target.state)
+        && state
+            .download_source_registry
+            .nnp_hold_remaining(now, source, target.id)
+            .is_none())
+    .then_some(target)
+}
+
 /// Select ordinary wanted work by remaining bytes, then creation order. Borrow
 /// candidates and reject stopped/terminal jobs before choosing or copying one.
 fn wanted_a4af_swap_target(
@@ -7577,15 +8362,11 @@ fn wanted_a4af_swap_target(
     source: &Ed2kFoundSource,
     current_file_hash: Ed2kHash,
 ) -> Option<Transfer> {
+    let now = tokio::time::Instant::now().into_std();
     state
         .download_source_registry
         .swap_targets_for_peer(source, current_file_hash)
-        .filter_map(|candidate| {
-            state
-                .transfers
-                .get(&candidate.file_hash)
-                .filter(|target| should_retry_download_attempt_state(&target.state))
-        })
+        .filter_map(|candidate| eligible_a4af_target(state, source, candidate.file_hash, now))
         .min_by_key(|target| {
             (
                 target.size_bytes.saturating_sub(target.completed_bytes),
@@ -7615,18 +8396,25 @@ fn path_is_within(path: &str, dir: &std::path::Path) -> bool {
     candidate == base || candidate.starts_with(&format!("{base}\\"))
 }
 
-fn unique_runtime_dir(name: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rust-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create runtime dir");
-    path
+#[cfg(test)]
+fn unique_runtime_dir(name: &str) -> PathBuf {
+    reserve_runtime_dir(name).expect("reserve a private runtime directory")
+}
+
+fn reserve_runtime_dir(name: &str) -> std::io::Result<PathBuf> {
+    let root = rust_test_tmp_root();
+    if !root.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "runtime scratch must be absolute",
+        ));
+    }
+    std::fs::create_dir_all(&root)?;
+    let id = uuid::Uuid::new_v4().simple();
+    let path = root.join(format!("emulebb-rust-{name}-{id}"));
+    // A collision never authorizes cleanup of an existing profile.
+    std::fs::create_dir(&path)?;
+    Ok(path)
 }
 
 fn rust_test_tmp_root() -> std::path::PathBuf {

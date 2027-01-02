@@ -1,9 +1,28 @@
+import { supportReportFixture } from "../fixtures/supportReport";
 import { describe, expect, it, vi } from "vitest";
 
 import { RestClient, RestError } from "../../src/api";
 import { settingsFixture } from "../fixtures/settings";
 
 describe("RestClient", () => {
+  it("uploads original local discovery bytes with session authentication and a strict size cap", async () => {
+    const data = { ok: true, recordsRead: 2, recordsAccepted: 1, bootstrapOnly: false };
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => jsonResponse({ data }));
+    const client = new RestClient({ fetch: fetchMock as unknown as typeof fetch });
+    client.setApiKey("session-test");
+    const document = new Blob([new Uint8Array(8192)]);
+    for (const [name, suffix] of [["nodes.dat", "kad/operations/import-nodes-file"], ["server.met", "servers/operations/import-met-file"]] as const) {
+      expect(await client.importDiscovery(name, document)).toEqual(data);
+      const [path, request] = fetchMock.mock.calls.at(-1)!;
+      expect(path).toBe("/api/v1/" + suffix);
+      expect(request?.body).toBe(document);
+      expect(request?.headers).toMatchObject({ "X-API-Key": "session-test", "Content-Type": "application/octet-stream" });
+    }
+    for (const size of [0, 8193]) {
+      await expect(client.importDiscovery("nodes.dat", new Blob([new Uint8Array(size)]))).rejects.toThrow("8192 bytes");
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
   it("keeps full-width saved revisions on settings reads and atomic writes", async () => {
     const snapshot = settingsFixture();
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse(snapshot));
@@ -55,6 +74,69 @@ describe("RestClient", () => {
       status: 404, code: "NOT_FOUND", details: data
     });
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["SERVICE_BUSY", "1", "Try again in 1 second."],
+    ["SERVICE_BUSY", "15", "Try again in 15 seconds."],
+    ["SERVICE_BUSY", "86400", ""],
+    ["SERVICE_BUSY", "1, 2", ""],
+    ["PERSISTENCE_CLOSING", "1", ""],
+  ])("uses bounded capture guidance for %s with %s without replay", async (code, delay, guidance) => {
+    const fetchMock = vi.fn(async () => jsonResponse({ error: { code, message: "Capture declined." } },
+      { status: 503, headers: { "Content-Type": "application/json", "Retry-After": delay } }));
+    const client = new RestClient({ fetch: fetchMock });
+    await expect(client.captureDiagnosticBundle(16_777_216)).rejects.toMatchObject({
+      code, status: 503, message: `Capture declined. ${guidance}`.trim(),
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["PERSISTENCE_COMMITTED", { committed: true }, "committed"],
+    ["PERSISTENCE_COMMITTED", {}, "uncertain"],
+    ["PERSISTENCE_UNAVAILABLE", {}, "uncertain"],
+    ["PERSISTENCE_BUSY", {}, "uncertain"],
+  ] as const)("ignores a retry hint on a %s write and prompts read-back", async (code, details, recovery) => {
+    const fetchMock = vi.fn(async () => jsonResponse({ error: { code, message: "Persistence failure.", details } },
+      { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "1" } }));
+    const client = new RestClient({ fetch: fetchMock });
+    await expect(client.patch("downloads/1", { name: "Example.bin" })).rejects.toMatchObject({
+      code, status: 503, details, recovery, message: expect.stringContaining("Check its current state"),
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a busy storage retry to the caller", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ error: { code: "PERSISTENCE_BUSY", message: "Storage is busy." } },
+      { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "1" } }));
+    await expect(new RestClient({ fetch: fetchMock }).get("storage")).rejects.toMatchObject({
+      recovery: { retryAfterSeconds: 1 }, message: "Storage is busy. Try again in 1 second.",
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("requests only the authenticated limited report and rejects a private substitute", async () => {
+    const mock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ data: supportReportFixture }))
+      .mockResolvedValueOnce(jsonResponse({ data: {
+        schema: "emulebb.diagnostic-bundle.v8", capturedAt: 1, apiKey: "private-fixture"
+      } }))
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "SERVICE_BUSY", message: "Capture in progress." } },
+        { status: 503, headers: { "Content-Type": "application/json", "Retry-After": "1" } }));
+    const client = new RestClient({ fetch: mock });
+    client.setApiKey("request-key");
+    await expect(client.supportReport()).resolves.toEqual(supportReportFixture);
+    await expect(client.supportReport()).rejects.toThrow("Support report returned an unexpected response");
+    await expect(client.supportReport()).rejects.toMatchObject({
+      code: "SERVICE_BUSY", message: "Capture in progress. Try again in 1 second."
+    });
+    expect(mock).toHaveBeenCalledTimes(3);
+    for (const call of mock.mock.calls) {
+      expect(call).toEqual(["/api/v1/diagnostics/support-report", {
+        method: "GET", headers: { "X-API-Key": "request-key" }
+      }]);
+    }
   });
 
   it("captures the exact raw diagnostic bundle with its required bounded request", async () => {
@@ -114,14 +196,27 @@ describe("RestClient", () => {
   });
 
   it("surfaces a failed item in a successful HTTP 207 batch without retrying accepted work", async () => {
-    const data = [{ id: "1", status: "accepted", httpStatus: 202 },
-      { id: "2", status: "failed", httpStatus: 409, error: { code: "OUTPUT_MISSING", message: "Output is missing", details: {} } }];
+    const data = [
+      { id: "1", status: "accepted", httpStatus: 200, verification: "partial" },
+      { id: "2", status: "failed", httpStatus: 409, error: { code: "OUTPUT_MISSING", message: "Output is missing", details: {} } },
+      { id: "3", status: "accepted", httpStatus: 200, verification: "partial-damaged" },
+      { id: "4", status: "failed", httpStatus: 409, error: { code: "OUTPUT_DAMAGED", message: "Output is damaged", details: {} } },
+      { id: "5", status: "accepted", httpStatus: 200, verification: "full" },
+      { id: "6", status: "failed", httpStatus: 503, error: { code: "DOWNLOAD_UNAVAILABLE", message: "Try again", details: {} } },
+    ];
     const fetchMock = vi.fn(async () => jsonResponse({ data }, { status: 207 })) as unknown as typeof fetch;
     const client = new RestClient({ fetch: fetchMock });
-    await expect(client.controlDownloads("verify", ["1", "2"])).rejects.toMatchObject({
-      status: 409, code: "OUTPUT_MISSING", details: data,
+    await expect(client.controlDownloads("verify", data.map(item => item.id))).rejects.toMatchObject({
+      status: 409, code: "OUTPUT_MISSING", details: data, recovery: "batch",
+      message: "2: Output is missing; 4: Output is damaged; 6: Try again Check each affected item. Retry only outstanding changes.",
     });
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("rejects verification evidence for a different download", async () => {
+    const data = [{ id: "2", status: "accepted", httpStatus: 200, verification: "full" }];
+    const client = new RestClient({ fetch: vi.fn(async () => jsonResponse({ data }, { status: 207 })) as unknown as typeof fetch });
+    await expect(client.controlDownloads("verify", ["1"])).rejects.toThrow("Verification reply did not match");
   });
 
   it("retains cursor page metadata without accumulating rows", async () => {
@@ -219,6 +314,30 @@ describe("RestClient", () => {
     expect(cursors).toEqual(["00000000-0000-4000-8000-000000000001:18446744073709551615"]);
   });
 
+  it("reports only a current authenticated request losing its session", async () => {
+    const unauthorized = () => jsonResponse(
+      { error: { code: "UNAUTHORIZED", message: "Session ended" } }, { status: 401 }
+    );
+    let finish!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => { finish = resolve; });
+    const request = vi.fn(async () => unauthorized()).mockReturnValueOnce(delayed);
+    const client = new RestClient({ fetch: request as unknown as typeof fetch });
+    const retired = vi.fn();
+    const current = vi.fn();
+    client.setApiKey("fixture", retired);
+    const previous = client.getSettings();
+    client.setApiKey("fixture", current);
+    finish(unauthorized());
+    await expect(previous).rejects.toMatchObject({ status: 401 });
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await expect(client.getSettings(cancelled.signal)).rejects.toMatchObject({ status: 401 });
+    expect(retired).not.toHaveBeenCalled();
+    expect(current).not.toHaveBeenCalled();
+    await expect(client.getSettings()).rejects.toMatchObject({ status: 401 });
+    expect(current).toHaveBeenCalledOnce();
+  });
+
   it("surfaces event stream error envelopes", async () => {
     const fetchMock = vi.fn(async () =>
       jsonResponse(
@@ -227,8 +346,10 @@ describe("RestClient", () => {
       )
     ) as unknown as typeof fetch;
     const client = new RestClient({ fetch: fetchMock });
-
+    const lost = vi.fn();
+    client.setApiKey("fixture", lost);
     await expect(client.streamDownloadEvents(() => undefined)).rejects.toThrow("missing API key");
+    expect(lost).toHaveBeenCalledOnce();
   });
 
   it("streams split UTF-8 and line endings at the frame byte limit", async () => {

@@ -351,6 +351,35 @@ td {
   gap: 8px;
 }
 
+.ban-dialog {
+  background: var(--tblr-bg-surface);
+  border: 1px solid var(--tblr-border-color);
+  border-radius: var(--tblr-border-radius);
+  color: var(--tblr-body-color);
+  inline-size: min(27rem, calc(100vw - 2rem));
+  max-block-size: 85dvh;
+  overscroll-behavior: contain;
+  padding: 1.25rem;
+  text-align: start;
+  white-space: normal;
+}
+
+.ban-dialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+}
+
+.ban-dialog section {
+  border-block-start: 1px solid var(--tblr-border-color);
+  padding-block: 0.875rem;
+}
+
+.ban-dialog code {
+  display: block;
+  margin-block-end: 0.625rem;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .api-key {
   align-items: center;
   background: var(--tblr-bg-forms);
@@ -905,6 +934,22 @@ td {
   overflow-wrap: anywhere;
 }
 
+.library-sharing-actions {
+  margin-block: 0.5rem;
+}
+
+.library-share-choice {
+  align-items: center;
+  display: inline-flex;
+  gap: 0.5rem;
+  min-block-size: 44px;
+}
+
+.library-share-receipt,
+.library-root-scope {
+  overflow-wrap: anywhere;
+}
+
 .root-table {
   table-layout: fixed;
 }
@@ -987,6 +1032,23 @@ td {
 
 .search-filters .form-row {
   margin-bottom: 0;
+}
+
+.search-filters .form-row input[type="number"] {
+  /* WHY: Size for the 24-character hints, padding and number stepper even
+     with a wide system font. A lone field can still shrink on a phone. */
+  flex-basis: max(16rem, 32ch);
+}
+
+.search-result-options .check {
+  white-space: nowrap;
+}
+
+.form-row .check input {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
 }
 
 .search-result-options {
@@ -1118,6 +1180,15 @@ td {
 .download-details-name {
   min-inline-size: 0;
   overflow-wrap: anywhere;
+}
+
+.download-name-editor {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.download-name-editor input {
+  min-width: 0;
 }
 
 .download-detail-actions {
@@ -1386,6 +1457,27 @@ td {
 
 .check input {
   min-height: 0;
+}
+
+.peer-select {
+  justify-content: center;
+  min-width: 44px;
+}
+
+.peer-downloads,
+.peer-download-files,
+.peer-download-files code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.peer-download-files {
+  max-height: min(38vh, 22rem);
+  overflow: auto;
+}
+
+.peer-download-files li {
+  margin-block: 0.5rem;
 }
 
 .split {
@@ -1982,6 +2074,30 @@ td {
     min-inline-size: var(--phone-identity-width);
   }
 
+  /* Give wider system fonts room for the first three columns without clipping the state pill. */
+  .download-list-panel > .table-region > .table-wrap {
+    margin-inline: -0.75rem;
+    max-width: none;
+  }
+
+  /* WHY: Keep Progress visible beside the pinned name and state at 390px without shrinking the action target. */
+  .table-wrap:has(> .transfers-table) {
+    --phone-identity-width: clamp(9rem, 37vw, 14rem);
+  }
+
+  .table-wrap > .transfers-table > :is(thead, tbody) > tr > :is(th, td) {
+    padding-inline: 0.25rem;
+  }
+
+  /* Separate the first three summary columns from rates and sharing controls on a phone. */
+  .table-wrap > .transfers-table > :is(thead, tbody) > tr > :nth-child(4) {
+    padding-inline-start: 2.5rem;
+  }
+
+  .table-wrap > .library-files-table > :is(thead, tbody) > tr > :nth-child(4) {
+    padding-inline-start: 1.5rem;
+  }
+
   .table-wrap > .transfers-table > :is(thead, tbody) > tr > .download-table-actions {
     display: none;
   }
@@ -2083,6 +2199,10 @@ td {
     display: none;
   }
 
+  .download-name-editor + .download-detail-actions {
+    margin-block-start: 0.5rem;
+  }
+
   .download-detail-actions {
     display: flex;
     margin-block-end: 0.6rem;
@@ -2147,6 +2267,20 @@ td {
   .library-selected > .library-list-panel,
   .library-view:not(.library-selected) > .library-detail-panel {
     display: none;
+  }
+
+  .library-sharing-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .library-sharing-actions > [role="status"] {
+    grid-column: 1 / -1;
+  }
+
+  .library-sharing-actions > .btn {
+    height: auto;
+    white-space: normal;
   }
 
   .library-files-search > .copy-row {

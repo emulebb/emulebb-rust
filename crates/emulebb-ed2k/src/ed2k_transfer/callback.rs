@@ -60,6 +60,68 @@ impl From<CallbackTicketReadyState> for CallbackTicketState {
     }
 }
 
+/// One failure receipt for a download request which is also expected to
+/// bring back a waiting uploader. Allocate it only on actual overlap.
+/// Silence or an interrupted send cannot prove non-delivery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SharedCallback(Arc<std::sync::OnceLock<()>>);
+
+impl SharedCallback {
+    fn reject(self) {
+        let _ = self.0.set(());
+    }
+
+    pub(super) fn rejected(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+/// A match is final for throttling, even if its HELLO lease is later
+/// released. Missing, retired or cancelled tickets never prove silence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerCallbackFact {
+    PeerReturned,
+    Expired {
+        tcp_port: u16,
+        user_hash: Option<[u8; 16]>,
+    },
+}
+
+/// Read-only receipt for the exact server reservation. Only a completed
+/// global send can place this receipt in the server-local retry gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ed2kServerCallbackReceipt(Arc<std::sync::OnceLock<ServerCallbackFact>>);
+
+impl Ed2kServerCallbackReceipt {
+    fn for_route(route: &Ed2kCallbackRoute) -> Option<Self> {
+        matches!(route, Ed2kCallbackRoute::Server { .. }).then(|| Self(Arc::default()))
+    }
+
+    #[must_use]
+    pub fn peer_returned(&self) -> bool {
+        self.0.get() == Some(&ServerCallbackFact::PeerReturned)
+    }
+
+    /// The caller also checks server and LowID. Do not reuse this opportunity
+    /// for a reassigned ID or for a source with conflicting identity.
+    #[must_use]
+    pub fn expired_without_peer(&self, tcp_port: u16, user_hash: Option<[u8; 16]>) -> bool {
+        self.0.get()
+            == Some(&ServerCallbackFact::Expired {
+                tcp_port,
+                user_hash: user_hash.filter(|hash| *hash != [0; 16]),
+            })
+    }
+}
+
+impl Ed2kCallbackDispatchPermit {
+    /// Only the original dispatch owner can observe a server ticket's end.
+    #[must_use]
+    pub fn server_receipt(&self) -> Option<Ed2kServerCallbackReceipt> {
+        self.server_receipt.clone()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CallbackTicketRecord {
     id: Ed2kCallbackTicketId,
@@ -69,7 +131,40 @@ struct CallbackTicketRecord {
     expires_at: Instant,
     redispatch_lifetime: Duration,
     cancel_restores_needs_dispatch: bool,
+    shared_upload: Option<SharedCallback>,
+    // The store keeps its copy through listener admission. A returned
+    // receipt still here means the listener has not leased this work yet.
+    server_receipt: Option<Ed2kServerCallbackReceipt>,
     state: CallbackTicketState,
+}
+
+impl CallbackTicketRecord {
+    fn note_peer_returned(&self) {
+        if let Some(receipt) = &self.server_receipt {
+            let _ = receipt.0.set(ServerCallbackFact::PeerReturned);
+        }
+    }
+
+    fn owns_alternate(&self, request: &Ed2kCallbackTicketRequest) -> bool {
+        self.state != CallbackTicketState::NeedsDispatch
+            && matches!(
+                (&self.route, &request.route),
+                (
+                    Ed2kCallbackRoute::DirectUdp { .. },
+                    Ed2kCallbackRoute::KadBuddy { .. }
+                ) | (
+                    Ed2kCallbackRoute::KadBuddy { .. },
+                    Ed2kCallbackRoute::DirectUdp { .. }
+                )
+            )
+            && self.peer.expected_user_hash.is_some()
+            && self.peer.expected_user_hash == request.peer.expected_user_hash
+            && self.downloads.iter().any(|owned| {
+                owned.job_token == request.download.job_token
+                    && owned.file_hash == request.download.file_hash
+                    && owned.preparation_id == request.download.preparation_id
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +486,18 @@ impl CallbackTicketStore {
             .checked_add(request.valid_for)
             .ok_or(Ed2kCallbackTicketError::DeadlineOverflow)?;
 
+        // A second advertisement for the same live request is not A4AF.
+        // Keep the original dispatch, source hint and deadline unchanged.
+        if let Some(owner) = self
+            .tickets
+            .iter()
+            .find(|ticket| ticket.owns_alternate(&request))
+        {
+            return Ok(Ed2kCallbackReservation::Joined {
+                ticket_id: owner.id,
+            });
+        }
+
         if let Some(generation) = self.active_session_generation_for(&request.route, &request.peer)
         {
             let candidate_index = self.tickets.iter().position(|ticket| {
@@ -440,6 +547,8 @@ impl CallbackTicketStore {
                     expires_at,
                     redispatch_lifetime: request.valid_for,
                     cancel_restores_needs_dispatch: false,
+                    shared_upload: None,
+                    server_receipt: None,
                     state: CallbackTicketState::SessionOwned {
                         generation,
                         prior_state: CallbackTicketReadyState::Armed,
@@ -469,7 +578,15 @@ impl CallbackTicketStore {
                 request.download,
                 self.download_capacity,
             )?;
+            // A known hash can acquire a new LowID and port on this
+            // server. Bind only this new dispatch to the current tuple.
+            if matches!(ticket.route, Ed2kCallbackRoute::Server { .. }) {
+                ticket.peer.client_id = request.peer.client_id;
+                ticket.peer.source_tcp_port = request.peer.source_tcp_port;
+            }
             ticket.id = id;
+            ticket.shared_upload = None;
+            ticket.server_receipt = Ed2kServerCallbackReceipt::for_route(&ticket.route);
             ticket.expires_at = expires_at;
             ticket.redispatch_lifetime = request.valid_for;
             ticket.cancel_restores_needs_dispatch = true;
@@ -478,6 +595,7 @@ impl CallbackTicketStore {
                 Ed2kCallbackDispatchPermit {
                     ticket_id: ticket.id,
                     expires_at: ticket.expires_at,
+                    server_receipt: ticket.server_receipt.clone(),
                 },
             ));
         }
@@ -507,6 +625,7 @@ impl CallbackTicketStore {
             return Err(Ed2kCallbackTicketError::TicketCapacity);
         }
         let id = self.allocate_ticket_id()?;
+        let server_receipt = Ed2kServerCallbackReceipt::for_route(&request.route);
         self.tickets.push_back(CallbackTicketRecord {
             id,
             route: request.route,
@@ -515,12 +634,15 @@ impl CallbackTicketStore {
             expires_at,
             redispatch_lifetime: request.valid_for,
             cancel_restores_needs_dispatch: false,
+            shared_upload: None,
+            server_receipt: server_receipt.clone(),
             state: CallbackTicketState::Reserved,
         });
         Ok(Ed2kCallbackReservation::Dispatch(
             Ed2kCallbackDispatchPermit {
                 ticket_id: id,
                 expires_at,
+                server_receipt,
             },
         ))
     }
@@ -691,6 +813,9 @@ impl CallbackTicketStore {
                     | CallbackTicketState::SessionOwned { prior_state, .. }
                         if *prior_state == CallbackTicketReadyState::Dispatching =>
                     {
+                        if let Some(shared) = ticket.shared_upload.take() {
+                            shared.reject();
+                        }
                         *prior_state = CallbackTicketReadyState::Reserved;
                     }
                     _ => {}
@@ -698,6 +823,20 @@ impl CallbackTicketStore {
             }
             return false;
         };
+        let ticket = &mut self.tickets[index];
+        if ticket.state == CallbackTicketState::Dispatching
+            && ticket
+                .server_receipt
+                .as_ref()
+                .is_some_and(Ed2kServerCallbackReceipt::peer_returned)
+        {
+            // The listener may still be writing HELLOANSWER. Leave the
+            // unsent work claimable up to its original deadline. It cannot
+            // be credited as a wire send or used to solicit another peer.
+            ticket.state = CallbackTicketState::Reserved;
+            self.reap(now);
+            return false;
+        }
         self.cancel_unclaimed(index, now);
         true
     }
@@ -723,6 +862,9 @@ impl CallbackTicketStore {
     }
 
     fn cancel_unclaimed(&mut self, index: usize, now: Instant) {
+        if let Some(shared) = self.tickets[index].shared_upload.take() {
+            shared.reject();
+        }
         if self.tickets[index].cancel_restores_needs_dispatch {
             if let Some(deadline) = now.checked_add(self.tickets[index].redispatch_lifetime) {
                 self.tickets[index].expires_at = deadline;
@@ -734,67 +876,67 @@ impl CallbackTicketStore {
         self.reap(now);
     }
 
+    // The same identity rules apply even when a matching upload will own
+    // the socket. Never fall back after a strong match or an ambiguity.
+    fn matching_tickets(
+        &self,
+        hello: Ed2kCallbackHelloIdentity,
+    ) -> Result<impl Iterator<Item = &CallbackTicketRecord>, Ed2kCallbackClaimError> {
+        let claimable = self
+            .tickets
+            .iter()
+            .filter(|ticket| ticket.state.is_claimable());
+        let strong = hello.user_hash != [0; 16]
+            && claimable
+                .clone()
+                .any(|ticket| ticket.peer.expected_user_hash == Some(hello.user_hash));
+        let mut fallback = None;
+        if !strong {
+            for ticket in claimable.clone() {
+                let Some(key) = fallback_match_key(ticket, hello) else {
+                    continue;
+                };
+                if fallback
+                    .replace(key)
+                    .is_some_and(|previous| previous != key)
+                {
+                    return Err(Ed2kCallbackClaimError::AmbiguousPeer);
+                }
+            }
+        }
+        Ok(claimable.filter(move |ticket| {
+            if strong {
+                ticket.peer.expected_user_hash == Some(hello.user_hash)
+            } else {
+                fallback.is_some() && fallback_match_key(ticket, hello) == fallback
+            }
+        }))
+    }
+
+    fn observe_server_hello(&mut self, hello: Ed2kCallbackHelloIdentity, now: Instant) {
+        self.reap(now);
+        if let Ok(matching) = self.matching_tickets(hello) {
+            for ticket in matching {
+                ticket.note_peer_returned();
+            }
+        }
+    }
+
     fn lease(
         &mut self,
         hello: Ed2kCallbackHelloIdentity,
         now: Instant,
     ) -> Result<Option<Ed2kCallbackClaim>, Ed2kCallbackClaimError> {
         self.reap(now);
-
-        let strong_hash_match = self.tickets.iter().any(|ticket| {
-            ticket.state.is_claimable()
-                && hello.user_hash != [0; 16]
-                && ticket.peer.expected_user_hash == Some(hello.user_hash)
-        });
-        let candidate_ids = if strong_hash_match {
-            self.tickets
-                .iter()
-                .filter(|ticket| {
-                    ticket.state.is_claimable()
-                        && ticket.peer.expected_user_hash == Some(hello.user_hash)
-                })
-                .map(|ticket| ticket.id)
-                .collect::<Vec<_>>()
-        } else {
-            let mut selected_key = None;
-            for ticket in self
-                .tickets
-                .iter()
-                .filter(|ticket| ticket.state.is_claimable())
-            {
-                let Some(key) = fallback_match_key(ticket, hello) else {
-                    continue;
-                };
-                if selected_key.is_some_and(|selected| selected != key) {
-                    return Err(Ed2kCallbackClaimError::AmbiguousPeer);
-                }
-                selected_key = Some(key);
-            }
-            let Some(selected_key) = selected_key else {
-                return Ok(None);
-            };
-            self.tickets
-                .iter()
-                .filter(|ticket| {
-                    ticket.state.is_claimable()
-                        && fallback_match_key(ticket, hello) == Some(selected_key)
-                })
-                .map(|ticket| ticket.id)
-                .collect::<Vec<_>>()
-        };
-        if candidate_ids.is_empty() {
+        let mut matching = self.matching_tickets(hello)?.peekable();
+        if matching.peek().is_none() {
             return Ok(None);
         }
-
-        let candidate_id_set = candidate_ids.iter().copied().collect::<HashSet<_>>();
         let mut selected_ids = Vec::new();
         let mut downloads = Vec::new();
         let mut seen_file_hashes = HashSet::new();
-        for ticket in self
-            .tickets
-            .iter()
-            .filter(|ticket| candidate_id_set.contains(&ticket.id))
-        {
+        for ticket in matching {
+            ticket.note_peer_returned();
             let new_downloads = ticket
                 .downloads
                 .iter()
@@ -838,6 +980,9 @@ impl CallbackTicketStore {
                     continue;
                 }
             };
+            // The permit and cooldown keep the final return evidence.
+            // Once leased, ordinary release and cancellation apply again.
+            ticket.server_receipt = None;
             ticket.state = CallbackTicketState::Leased {
                 generation,
                 lease_deadline,
@@ -925,8 +1070,7 @@ impl CallbackTicketStore {
         &mut self,
         token: &CallbackSessionToken,
         now: Instant,
-    ) -> Result<Option<(Ed2kCallbackDownload, Option<DownloadRouteSource>)>, Ed2kCallbackClaimError>
-    {
+    ) -> Result<Option<(Ed2kCallbackDownload, DownloadRouteSource)>, Ed2kCallbackClaimError> {
         self.reap(now);
         if !self.session_token_is_current(token) {
             return Err(Ed2kCallbackClaimError::StaleClaim);
@@ -945,16 +1089,16 @@ impl CallbackTicketStore {
                 let download = ticket.downloads.first()?.clone();
                 let source = match ticket.route {
                     Ed2kCallbackRoute::Server { server_endpoint } => {
-                        Some(DownloadRouteSource::ServerLowId {
+                        DownloadRouteSource::ServerLowId {
                             server: server_endpoint,
                             client_id: ticket.peer.client_id,
-                        })
+                        }
                     }
-                    // An incoming TCP socket has an ephemeral remote port.
-                    // Attribute it to the candidate that requested the callback.
-                    _ => download.source.ip.parse().ok().map(|ip| {
-                        DownloadRouteSource::Endpoint(SocketAddr::new(ip, download.source.tcp_port))
-                    }),
+                    // Both Kad routes require a matching hash at reservation
+                    // and HELLO. Neither gives us a dialable TCP endpoint.
+                    Ed2kCallbackRoute::KadBuddy { .. } | Ed2kCallbackRoute::DirectUdp { .. } => {
+                        DownloadRouteSource::KadLowId(ticket.peer.expected_user_hash?)
+                    }
                 };
                 Some((download, source))
             }))
@@ -1088,9 +1232,19 @@ impl CallbackTicketStore {
 
     fn reap(&mut self, now: Instant) {
         self.tickets.retain_mut(|ticket| match ticket.state {
-            CallbackTicketState::Reserved
-            | CallbackTicketState::Armed
-            | CallbackTicketState::NeedsDispatch => ticket.expires_at > now,
+            CallbackTicketState::Armed if ticket.expires_at <= now => {
+                if let Some(receipt) = &ticket.server_receipt {
+                    let _ = receipt.0.set(ServerCallbackFact::Expired {
+                        tcp_port: ticket.peer.source_tcp_port,
+                        user_hash: ticket.peer.expected_user_hash,
+                    });
+                }
+                false
+            }
+            CallbackTicketState::Armed => true,
+            CallbackTicketState::Reserved | CallbackTicketState::NeedsDispatch => {
+                ticket.expires_at > now
+            }
             CallbackTicketState::Dispatching => true,
             CallbackTicketState::Leased {
                 lease_deadline,
@@ -1178,8 +1332,7 @@ impl Ed2kCallbackSessionClaim {
     /// Return the next peer-centric callback download without consuming it.
     pub(crate) fn current(
         &self,
-    ) -> Result<Option<(Ed2kCallbackDownload, Option<DownloadRouteSource>)>, Ed2kCallbackClaimError>
-    {
+    ) -> Result<Option<(Ed2kCallbackDownload, DownloadRouteSource)>, Ed2kCallbackClaimError> {
         let token = self
             .token
             .as_ref()
@@ -1234,6 +1387,182 @@ impl Drop for Ed2kCallbackSessionClaim {
 }
 
 impl Ed2kTransferRuntime {
+    /// Retire callback admission after the old peer runtime drains. Keep
+    /// the monotonic ticket and claim counters so an old dispatch, ACK or
+    /// guard drop cannot settle a replacement with the same peer identity.
+    /// Job authority, independently learned routes and peer throttles survive.
+    pub fn retire_callback_tickets(&self) {
+        self.callback_tickets.lock().unwrap().tickets.clear();
+        self.buddy_sources.lock().retire();
+        self.kad_callback_sender().retire_control_replies();
+        self.callback_preparations.defer_pending();
+    }
+
+    /// Snapshot active direct UDP requests for this hydrated job. A known
+    /// Buddy remains an alternative until the dispatch settles or expires.
+    #[must_use]
+    pub fn pending_direct_callback_hashes(
+        &self,
+        job_token: emulebb_metadata::JobToken,
+        file_hash: emulebb_kad_proto::Ed2kHash,
+    ) -> HashSet<[u8; 16]> {
+        let mut store = self.callback_tickets.lock().unwrap();
+        store.reap(Instant::now());
+        store
+            .tickets
+            .iter()
+            .filter_map(|ticket| {
+                if !matches!(ticket.route, Ed2kCallbackRoute::DirectUdp { .. })
+                    || ticket.state == CallbackTicketState::NeedsDispatch
+                {
+                    return None;
+                }
+                let user_hash = ticket.peer.expected_user_hash?;
+                ticket
+                    .downloads
+                    .iter()
+                    .any(|owned| {
+                        owned.job_token == job_token
+                            && owned.file_hash == file_hash
+                            && owned.preparation_id.is_none()
+                    })
+                    .then_some(user_hash)
+            })
+            .collect()
+    }
+
+    /// A late HELLO can already own the download while the TCP request waits
+    /// behind other server work. Validate the exact ticket at writer admission.
+    pub(crate) fn server_callback_needs_dispatch(
+        &self,
+        id: Ed2kCallbackTicketId,
+        server_endpoint: SocketAddr,
+        client_id: u32,
+        now: Instant,
+    ) -> bool {
+        self.callback_tickets
+            .lock()
+            .unwrap()
+            .tickets
+            .iter()
+            .any(|ticket| {
+                ticket.id == id
+                    && ticket.expires_at > now
+                    && ticket.state == CallbackTicketState::Dispatching
+                    && ticket.route == Ed2kCallbackRoute::Server { server_endpoint }
+                    && ticket.peer.client_id == client_id
+                    && ticket
+                        .server_receipt
+                        .as_ref()
+                        .is_some_and(|r| !r.peer_returned())
+            })
+    }
+
+    /// A server refusal receipt is independent of the HELLO lease. Only an
+    /// exact, unclaimed download can share its request with a waiting upload.
+    pub(crate) fn matches_pending_server_callback(
+        &self,
+        id: Ed2kCallbackTicketId,
+        server_endpoint: SocketAddr,
+        client_id: u32,
+        tcp_port: u16,
+        user_hash: [u8; 16],
+        now: Instant,
+    ) -> bool {
+        self.callback_tickets
+            .lock()
+            .unwrap()
+            .tickets
+            .iter()
+            .any(|ticket| {
+                ticket.id == id
+                    && ticket.expires_at > now
+                    && ticket.route == Ed2kCallbackRoute::Server { server_endpoint }
+                    && ticket.peer.client_id == client_id
+                    && ticket.peer.source_tcp_port == tcp_port
+                    && ticket.peer.expected_user_hash == Some(user_hash)
+                    && matches!(
+                        ticket.state,
+                        CallbackTicketState::Dispatching | CallbackTicketState::Armed
+                    )
+            })
+    }
+
+    /// A returning identified download peer can also collect a waiting
+    /// upload. An expired or unsent reservation cannot stand in for a send.
+    pub(crate) async fn share_callback_for_upload(
+        &self,
+        permit: &super::Ed2kUploadCallbackPermit,
+        peer: SocketAddr,
+        user_hash: [u8; 16],
+        direct: Option<SocketAddr>,
+    ) -> bool {
+        let IpAddr::V4(ip) = peer.ip() else {
+            return false;
+        };
+        // Serialize with HELLO admission. Never await with the ticket store locked.
+        let mut queue = self.upload_queue.lock().await;
+        let mut callbacks = self.callback_tickets.lock().unwrap();
+        callbacks.reap(Instant::now());
+        let Some(ticket) = callbacks.tickets.iter_mut().find(|ticket| {
+            ticket.peer.source_ip == Some(ip)
+                && ticket.peer.source_tcp_port == peer.port()
+                && ticket.peer.expected_user_hash == Some(user_hash)
+                // A new direct UDP port is an independent route even when
+                // the peer's hash, address and advertised TCP port are unchanged.
+                && direct.is_none_or(|source_endpoint| {
+                    ticket.route == Ed2kCallbackRoute::DirectUdp { source_endpoint }
+                })
+                && matches!(
+                    ticket.state,
+                    CallbackTicketState::Dispatching
+                        | CallbackTicketState::Armed
+                        | CallbackTicketState::Leased { .. }
+                        | CallbackTicketState::SessionOwned { .. }
+                )
+        }) else {
+            return false;
+        };
+        if matches!(
+            ticket.state,
+            CallbackTicketState::Leased { .. } | CallbackTicketState::SessionOwned { .. }
+        ) {
+            // The listener has already given this HELLO to the download.
+            // Do not dial again or let an unrelated HELLO collect the turn.
+            drop(callbacks);
+            queue.cancel_callback_known_not_sent(permit, Instant::now());
+            return true;
+        }
+        let shared = ticket.shared_upload.get_or_insert_default().clone();
+        queue.share_callback(permit, shared);
+        true
+    }
+
+    /// IncomingBuddy also excludes a known client without a socket. Only
+    /// the source's advertised endpoint identifies it. Servers, UDP ports
+    /// and relay endpoints must never masquerade as the source.
+    pub fn try_reserve_inbound_buddy(
+        &self,
+        endpoint: SocketAddr,
+    ) -> Option<super::Ed2kPeerEndpointGuard> {
+        let IpAddr::V4(ip) = endpoint.ip() else {
+            return None;
+        };
+        if endpoint.port() == 0 {
+            return None;
+        }
+        let mut callbacks = self.callback_tickets.lock().unwrap();
+        callbacks.reap(Instant::now());
+        if callbacks.tickets.iter().any(|ticket| {
+            ticket.peer.source_ip == Some(ip) && ticket.peer.source_tcp_port == endpoint.port()
+        }) {
+            return None;
+        }
+        // Serialize admission with new ticket creation. No peer-registry
+        // operation enters the callback store while holding its lock.
+        self.peer_connections.buddy(endpoint)
+    }
+
     /// Reserve callback work before dispatching the corresponding network request.
     pub async fn reserve_callback_ticket(
         &self,
@@ -1318,6 +1647,15 @@ impl Ed2kTransferRuntime {
         now: Instant,
     ) -> bool {
         self.callback_tickets.lock().unwrap().cancel(permit, now)
+    }
+
+    /// Record a validated return before the upload and download drivers
+    /// choose a socket owner. Observation alone never takes the download.
+    pub(crate) fn observe_server_callback_hello(&self, hello: Ed2kCallbackHelloIdentity) {
+        let mut tickets = self.callback_tickets.lock().unwrap();
+        if !tickets.tickets.is_empty() {
+            tickets.observe_server_hello(hello, Instant::now());
+        }
     }
 
     /// Lease all pending A4AF work proven to belong to an inbound HELLO identity.
@@ -1509,6 +1847,77 @@ mod tests {
             peer_ip: Some(Ipv4Addr::new(192, 0, 2, 1)),
             tcp_port: 4662,
         }
+    }
+
+    #[tokio::test]
+    async fn callback_blocks_incoming_buddy_only_at_known_source_tcp_endpoint() {
+        let runtime =
+            Ed2kTransferRuntime::load_or_create(&unique_test_dir("buddy-callback")).unwrap();
+        let udp = "192.0.2.1:4672".parse().unwrap();
+        let tcp = "192.0.2.1:4662".parse().unwrap();
+        let server = "192.0.2.10:4661".parse().unwrap();
+        let permit = dispatch_permit(
+            runtime
+                .reserve_callback_ticket(direct_request(&runtime.metadata, udp, [0x48; 16], 1))
+                .await
+                .unwrap(),
+        );
+        runtime
+            .reserve_callback_ticket(server_request(&runtime.metadata, server, 19, 2))
+            .await
+            .unwrap();
+        assert!(runtime.try_reserve_inbound_buddy(udp).is_some());
+        assert!(runtime.try_reserve_inbound_buddy(server).is_some());
+        assert!(runtime.try_reserve_inbound_buddy(tcp).is_none());
+        assert!(runtime.try_reserve_kad_tcp_helper(tcp).is_some());
+        assert!(runtime.cancel_callback_ticket(permit).await);
+        assert!(runtime.try_reserve_inbound_buddy(tcp).is_some());
+    }
+
+    #[tokio::test]
+    async fn retiring_a_route_invalidates_late_hello_claim_and_dispatch_only_for_the_old_generation()
+     {
+        let runtime =
+            Ed2kTransferRuntime::load_or_create(&unique_test_dir("callback-drain")).unwrap();
+        let server = "192.0.2.10:4661".parse().unwrap();
+        let remote = hello(Some(server), 17, [0x55; 16]);
+        let ticket = || server_request(&runtime.metadata, server, 17, 1);
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(ticket()).await.unwrap());
+        let late = runtime.begin_callback_ticket_dispatch(permit).unwrap();
+        let old = runtime
+            .lease_callback_tickets(remote)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pending = runtime
+            .prepare_callback_download(download(&runtime.metadata, 2), Duration::from_secs(45))
+            .unwrap();
+        runtime.retire_callback_tickets();
+        assert!(matches!(
+            pending.availability().await.unwrap(),
+            super::super::Ed2kCallbackPreparationOutcome::Deferred
+        ));
+        assert!(
+            runtime
+                .lease_callback_tickets(remote)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(ticket()).await.unwrap());
+        let next = runtime.begin_callback_ticket_dispatch(permit).unwrap();
+        assert_ne!(late.ticket_id(), next.ticket_id());
+        drop(late);
+        assert_eq!(next.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed);
+        let current = runtime
+            .lease_callback_tickets(remote)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(old.token.generation, current.token.generation);
+        assert!(runtime.release_callback_claim(&old.token).await.is_err());
+        runtime.commit_callback_claim(&current.token).await.unwrap();
     }
 
     #[tokio::test]
@@ -1784,6 +2193,309 @@ mod tests {
             store.tickets[0].downloads,
             vec![download(&metadata, 1), download(&metadata, 2)]
         );
+    }
+
+    fn alternate_kad_requests(
+        metadata: &emulebb_metadata::MetadataStore,
+    ) -> [Ed2kCallbackTicketRequest; 2] {
+        let peer = [0x44; 16];
+        let direct = direct_request(metadata, "192.0.2.1:4672".parse().unwrap(), peer, 1);
+        let mut via_buddy = direct.download.clone();
+        via_buddy.source.ip = "198.51.100.4".to_string();
+        via_buddy.source.tcp_port = 4663;
+        via_buddy.source.connect_options = Some(0x07);
+        let buddy = Ed2kCallbackTicketRequest::kad_buddy(
+            [0x22; 16],
+            Some("198.51.100.5:4673".parse().unwrap()),
+            23,
+            peer,
+            Ipv4Addr::new(198, 51, 100, 4),
+            4663,
+            via_buddy,
+            Duration::from_secs(45),
+        )
+        .unwrap();
+        [direct, buddy]
+    }
+
+    #[test]
+    fn kad_callback_at_a_shared_tcp_endpoint_requires_a_live_ticket_and_matching_hash() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let now = Instant::now();
+        let [direct, buddy] = alternate_kad_requests(&metadata);
+        for (request, route) in [
+            (direct, DownloadConnectionRoute::DirectUdpCallback),
+            (buddy, DownloadConnectionRoute::KadBuddyCallback),
+        ] {
+            let hash = request.peer.expected_user_hash.unwrap();
+            let observed = Ed2kCallbackHelloIdentity {
+                peer_ip: request.peer.source_ip,
+                tcp_port: request.peer.source_tcp_port,
+                ..hello(None, request.peer.client_id, hash)
+            };
+            let mut store = CallbackTicketStore::default();
+            let arm = |store: &mut CallbackTicketStore| {
+                let permit = dispatch_permit(store.reserve(request.clone(), now).unwrap());
+                assert_eq!(
+                    store.mark_dispatched(permit, now),
+                    Ed2kCallbackDispatchOutcome::Armed
+                );
+            };
+            arm(&mut store);
+            for user_hash in [[0x45; 16], [0; 16]] {
+                let wrong = Ed2kCallbackHelloIdentity {
+                    user_hash,
+                    ..observed
+                };
+                assert!(store.claim_session(wrong, now).unwrap().is_none());
+            }
+            let owner = store.claim_session(observed, now).unwrap().unwrap();
+            assert_eq!(owner.route, route);
+            let expected = (
+                request.download.clone(),
+                DownloadRouteSource::KadLowId(hash),
+            );
+            assert_eq!(store.session_current(&owner, now).unwrap(), Some(expected));
+            store
+                .acknowledge_session_download(&owner, &request.download, now)
+                .unwrap();
+            store.finish_session(&owner, now).unwrap();
+            assert!(store.claim_session(observed, now).unwrap().is_none());
+
+            arm(&mut store);
+            let deadline = now + request.valid_for;
+            assert!(store.claim_session(observed, deadline).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn alternate_kad_routes_preserve_one_live_claim_and_its_original_deadline() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let now = Instant::now();
+        let [direct, buddy] = alternate_kad_requests(&metadata);
+        for (first, second) in [(&direct, &buddy), (&buddy, &direct)] {
+            let mut store = CallbackTicketStore::default();
+            let permit = dispatch_permit(store.reserve(first.clone(), now).unwrap());
+            let id = permit.ticket_id;
+            let join = |store: &mut CallbackTicketStore, at: Instant| {
+                assert_eq!(
+                    store.reserve(second.clone(), at).unwrap(),
+                    Ed2kCallbackReservation::Joined { ticket_id: id },
+                    "an alternate must not dispatch behind a live owner"
+                );
+                assert_eq!(store.tickets.len(), 1);
+                assert_eq!(store.tickets[0].route, first.route);
+                assert_eq!(store.tickets[0].peer, first.peer);
+                assert_eq!(
+                    store.tickets[0].downloads.as_slice(),
+                    std::slice::from_ref(&first.download)
+                );
+            };
+            join(&mut store, now);
+            assert!(store.begin_dispatch(&permit, now));
+            let settled = now + Duration::from_secs(50);
+            join(&mut store, settled);
+            assert_eq!(
+                store.mark_dispatched(permit, settled),
+                Ed2kCallbackDispatchOutcome::Armed
+            );
+            let deadline = settled + first.valid_for;
+            join(&mut store, deadline - Duration::from_millis(1));
+            let next = dispatch_permit(store.reserve(second.clone(), deadline).unwrap());
+            assert_ne!(next.ticket_id, id);
+            assert_eq!(store.tickets.len(), 1);
+            assert_eq!(store.tickets[0].route, second.route);
+            assert_eq!(
+                store.tickets[0].downloads.as_slice(),
+                std::slice::from_ref(&second.download)
+            );
+        }
+    }
+
+    #[test]
+    fn alternate_kad_routes_respect_leases_and_leave_unrelated_requests_alone() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let now = Instant::now();
+        let [direct, buddy] = alternate_kad_requests(&metadata);
+        let mut store = CallbackTicketStore::default();
+        let first = dispatch_permit(store.reserve(direct, now).unwrap());
+        assert!(
+            store
+                .lease(hello(None, 17, [0x45; 16]), now)
+                .unwrap()
+                .is_none()
+        );
+        let lease = store
+            .lease(hello(None, 17, [0x44; 16]), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.reserve(buddy.clone(), now).unwrap(),
+            Ed2kCallbackReservation::Joined {
+                ticket_id: first.ticket_id
+            }
+        );
+        store.release(&lease.token, now).unwrap();
+        let mut next_file = buddy.clone();
+        next_file.download = download(&metadata, 2);
+        let independent = dispatch_permit(store.reserve(next_file, now).unwrap());
+        assert!(store.cancel(independent, now));
+        let mut other_peer = buddy.clone();
+        other_peer.peer.expected_user_hash = Some([0x45; 16]);
+        let other = dispatch_permit(store.reserve(other_peer, now).unwrap());
+        assert!(store.cancel(other, now));
+        assert!(store.cancel(first, now));
+        let _fallback = dispatch_permit(store.reserve(buddy, now).unwrap());
+    }
+
+    #[tokio::test]
+    async fn alternate_kad_routes_end_pending_ownership_without_crossing_preparations() {
+        let runtime =
+            Ed2kTransferRuntime::load_or_create(&unique_test_dir("alternate-kad-owners")).unwrap();
+        let [mut direct, mut buddy] = alternate_kad_requests(&runtime.metadata);
+        let token = direct.download.job_token;
+        let hash = direct.download.file_hash;
+        let pending = || runtime.pending_direct_callback_hashes(token, hash);
+        let first = dispatch_permit(
+            runtime
+                .reserve_callback_ticket(direct.clone())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(pending(), HashSet::from([[0x44; 16]]));
+        assert!(
+            runtime
+                .pending_direct_callback_hashes(token, download(&runtime.metadata, 2).file_hash)
+                .is_empty()
+        );
+        assert!(runtime.cancel_callback_ticket(first).await);
+        assert!(pending().is_empty());
+
+        let first = runtime
+            .prepare_callback_download(direct.download, direct.valid_for)
+            .unwrap();
+        direct.download = first.download().clone();
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(direct).await.unwrap());
+        let guard = runtime.begin_callback_ticket_dispatch(permit).unwrap();
+        assert_eq!(guard.mark_dispatched(), Ed2kCallbackDispatchOutcome::Armed);
+        assert!(pending().is_empty());
+        drop(first);
+        let next = runtime
+            .prepare_callback_download(buddy.download, buddy.valid_for)
+            .unwrap();
+        buddy.download = next.download().clone();
+        let permit = dispatch_permit(runtime.reserve_callback_ticket(buddy).await.unwrap());
+        assert!(runtime.cancel_callback_ticket(permit).await);
+    }
+
+    #[test]
+    fn a_return_between_validation_and_upload_admission_cannot_lose_the_download() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let server = "192.0.2.10:4661".parse().unwrap();
+        let hash = [0x55; 16];
+        let now = Instant::now();
+        let mut store = CallbackTicketStore::default();
+        let mut request = server_request(&metadata, server, 17, 1);
+        request.peer.expected_user_hash = Some(hash);
+        let permit = dispatch_permit(store.reserve(request, now).unwrap());
+        let receipt = permit.server_receipt().unwrap();
+        let deadline = permit.expires_at();
+        assert!(store.begin_dispatch(&permit, now));
+        store.observe_server_hello(hello(Some(server), 17, [0x33; 16]), now);
+        assert!(!receipt.peer_returned());
+        let peer = hello(Some(server), 17, hash);
+        store.observe_server_hello(peer, now);
+        assert!(receipt.peer_returned());
+        // The writer has proven the TCP request unnecessary before the
+        // listener has decided which direction will own this socket.
+        assert!(!store.cancel(permit, now));
+        assert_eq!(store.tickets[0].state, CallbackTicketState::Reserved);
+        assert_eq!(store.tickets[0].expires_at, deadline);
+        let work = store.lease(peer, now).unwrap().unwrap();
+        assert_eq!(work.downloads.len(), 1);
+        store.release(&work.token, now).unwrap();
+        store.reap(deadline);
+        assert!(store.tickets.is_empty());
+        assert!(!receipt.expired_without_peer(4662, Some(hash)));
+    }
+
+    #[test]
+    fn server_expiry_receipt_requires_an_unanswered_armed_dispatch() {
+        let now = Instant::now();
+        let server = "192.0.2.10:4661".parse().unwrap();
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum End {
+            Silent,
+            EarlyHello,
+            LateHello,
+            Cancelled,
+            Refused,
+            Retired,
+            Unsent,
+        }
+        use End::*;
+        for end in [
+            Silent, EarlyHello, LateHello, Cancelled, Refused, Retired, Unsent,
+        ] {
+            let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+            let mut store = CallbackTicketStore::default();
+            let reserve = |store: &mut CallbackTicketStore, hash| {
+                store
+                    .reserve(server_request(&metadata, server, 17, hash), now)
+                    .unwrap()
+            };
+            let permit = dispatch_permit(reserve(&mut store, 1));
+            let ticket = permit.ticket_id;
+            let observation = permit.server_receipt().unwrap();
+            assert_eq!(
+                reserve(&mut store, 2),
+                Ed2kCallbackReservation::Joined { ticket_id: ticket }
+            );
+            let returned = |store: &mut CallbackTicketStore, at| {
+                let claim = store
+                    .lease(hello(Some(server), 17, [0x55; 16]), at)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(claim.downloads.len(), 2);
+                store.release(&claim.token, at).unwrap();
+            };
+            if end != Unsent {
+                assert!(store.begin_dispatch(&permit, now));
+                if end == EarlyHello {
+                    returned(&mut store, now);
+                }
+                if end == Cancelled {
+                    assert!(store.cancel(permit, now));
+                } else {
+                    let settled = now + Duration::from_secs(2);
+                    assert_eq!(
+                        store.mark_dispatched(permit, settled),
+                        Ed2kCallbackDispatchOutcome::Armed
+                    );
+                    match end {
+                        LateHello => returned(&mut store, settled),
+                        Refused => assert!(store.refuse_server_callback(ticket, settled).is_some()),
+                        Retired => store.tickets.clear(),
+                        _ => {}
+                    }
+                }
+            }
+            store.reap(now + Duration::from_secs(46));
+            assert!(!observation.expired_without_peer(4662, None));
+            store.reap(now + Duration::from_secs(47));
+            assert!(store.tickets.is_empty());
+            assert_eq!(
+                observation.expired_without_peer(4662, None),
+                end == Silent,
+                "{end:?}"
+            );
+            assert!(!observation.expired_without_peer(4662, Some([0x55; 16])));
+            assert!(!observation.expired_without_peer(4663, None));
+            assert_eq!(
+                observation.peer_returned(),
+                matches!(end, EarlyHello | LateHello)
+            );
+        }
     }
 
     #[test]
@@ -2132,12 +2844,12 @@ mod tests {
         );
         assert_eq!(
             claim.current().unwrap(),
-            Some((download(&metadata, 1), Some(key)))
+            Some((download(&metadata, 1), key))
         );
         claim.acknowledge_download(&download(&metadata, 1)).unwrap();
         assert_eq!(
             claim.current().unwrap(),
-            Some((download(&metadata, 2), Some(key)))
+            Some((download(&metadata, 2), key))
         );
         assert_eq!(
             claim.connection_route(),
@@ -2324,6 +3036,48 @@ mod tests {
                 .unwrap(),
         );
         assert_ne!(permit.ticket_id, previous_ticket_id);
+    }
+
+    #[test]
+    fn residual_server_redispatch_tracks_the_peers_new_low_id_and_port() {
+        let metadata = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        let now = Instant::now();
+        let server = "192.0.2.10:4661".parse().unwrap();
+        let hash = [0x55; 16];
+        let mut store = CallbackTicketStore::default();
+        let old = dispatch_permit(
+            store
+                .reserve(server_request(&metadata, server, 17, 1), now)
+                .unwrap(),
+        );
+        let owner = store
+            .claim_session(hello(Some(server), 17, hash), now)
+            .unwrap()
+            .unwrap();
+        store.finish_session(&owner, now).unwrap();
+        assert!(old.server_receipt().unwrap().peer_returned());
+
+        let mut next = server_request(&metadata, server, 21, 2);
+        next.peer.expected_user_hash = Some(hash);
+        next.peer.source_tcp_port = 5662;
+        let fresh = dispatch_permit(store.reserve(next, now).unwrap());
+        assert!(store.begin_dispatch(&fresh, now));
+        assert_eq!(store.tickets.len(), 1);
+        let ticket = &store.tickets[0];
+        assert_eq!(ticket.id, fresh.ticket_id);
+        assert_ne!(ticket.id, old.ticket_id);
+        assert_eq!(ticket.peer.client_id, 21);
+        assert_eq!(ticket.peer.source_tcp_port, 5662);
+        assert_eq!(ticket.peer.expected_user_hash, Some(hash));
+        assert_eq!(ticket.downloads.len(), 2);
+        let receipt = fresh.server_receipt().unwrap();
+        assert_eq!(
+            store.mark_dispatched(fresh, now),
+            Ed2kCallbackDispatchOutcome::Armed
+        );
+        store.reap(now + Duration::from_secs(45));
+        assert!(receipt.expired_without_peer(5662, Some(hash)));
+        assert!(!receipt.expired_without_peer(4662, Some(hash)));
     }
 
     #[test]

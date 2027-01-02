@@ -67,7 +67,7 @@ impl UdpTransport {
     /// plain bind (no tunnel resolved). Fails closed if egress pinning cannot be
     /// applied, matching eMule's `ApplyConfiguredIpv4UnicastInterface`.
     pub async fn bind_pinned(addr: SocketAddr, if_index: Option<u32>) -> Result<Self, NetError> {
-        let socket = UdpSocket::bind(addr).await?;
+        let socket = UdpSocket::bind(addr).await.map_err(NetError::Bind)?;
         crate::socket_opts::apply_p2p_socket_options(
             socket2::SockRef::from(&socket),
             if_index,

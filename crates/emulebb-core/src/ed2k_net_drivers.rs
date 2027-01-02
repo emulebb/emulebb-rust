@@ -1,14 +1,8 @@
 //! Background eD2k network reachability/sync drivers.
 //!
-//! The spawned loops that keep the eD2k network reachable: the STUN public-IP
-//! fallback probe, the one-shot NAT mapping-behavior health probe, the
-//! advertised TCP/UDP external-port sync (with rate-limited reactive re-login),
-//! and the UDP-reask re-engage consumer; plus the URL fetch helper used for
-//! server.met / nodes.dat import and the eD2k NAT mapping spec builder. Moved
-//! verbatim out of `lib.rs` during the maintainability restructuring; they
-//! carry no behavior beyond what they had inline. Re-exported `pub(crate)` from
-//! the crate root so the network-startup spawn sites, the URL-import handlers,
-//! and the test module reach them by their bare names.
+//! The STUN public-IP fallback, mapping-behavior probe, UDP reask consumer,
+//! server-list feedback and helpers for discovery imports and NAT mappings.
+//! Only the eD2k session that advertised a callback port can refresh its login.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -19,9 +13,7 @@ use std::{
     time::Duration,
 };
 
-use emulebb_ed2k::ed2k_server::{
-    Ed2kServerControlHandle, Ed2kServerListEvent, Ed2kServerListEventReceiver,
-};
+use emulebb_ed2k::ed2k_server::{Ed2kServerListEvent, Ed2kServerListEventReceiver};
 use emulebb_ed2k::ed2k_tcp::{
     Ed2kCallbackSessionHandle, Ed2kCallbackSessionOrigin, Ed2kCallbackSessionRequest,
 };
@@ -93,11 +85,10 @@ const ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS: u64 = 120;
 const ED2K_PUBLIC_IP_PROBE_KNOWN_SECS: u64 = 20 * 60;
 
 fn reuse_guard_stun(
-    state: &crate::vpn_guard::EgressProbeState,
-    binding: &emulebb_ed2k::networking::EgressBinding,
+    observation: Option<(std::net::Ipv4Addr, tokio::time::Instant)>,
     writer: &RuntimeReachabilityWriter,
 ) -> Option<tokio::time::Instant> {
-    let (ip, observed_at) = state.verified_stun_for(binding)?;
+    let (ip, observed_at) = observation?;
     // WHY: Reusing a recent reply must not postpone refresh or extend expiry.
     // A stale, absent or unusable round keeps the independent fallback probe.
     let refresh_at = observed_at + Duration::from_secs(ED2K_PUBLIC_IP_PROBE_KNOWN_SECS);
@@ -109,18 +100,14 @@ fn reuse_guard_stun(
     Some(refresh_at)
 }
 
-async fn wait_for_stun_refresh(success: bool) {
+fn next_stun_refresh(success: bool) -> tokio::time::Instant {
     let secs = if success {
         ED2K_PUBLIC_IP_PROBE_KNOWN_SECS
     } else {
         ED2K_PUBLIC_IP_PROBE_UNKNOWN_SECS
     };
-    tokio::time::sleep(Duration::from_secs(secs)).await;
+    tokio::time::Instant::now() + Duration::from_secs(secs)
 }
-/// Minimum spacing between reactive server re-logins triggered by an advertised
-/// external-port change, so a flapping UPnP mapping cannot spam server reconnects
-/// (server-ban-safe, in the spirit of the live-wire ≤1-connect/5min guard).
-const ED2K_RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(300);
 
 /// STUN-probe the data-plane egress and refresh independent fallback public-IP
 /// evidence. The reask obfuscation key is our public IP (eMule
@@ -132,26 +119,50 @@ const ED2K_RELOGIN_MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// provider failures can recover before the last observation expires.
 pub(crate) async fn run_ed2k_public_ip_probe(
     binding: emulebb_ed2k::networking::EgressBinding,
-    bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
+    mut bindings: tokio::sync::watch::Receiver<crate::vpn_guard::EgressProbeState>,
     public_ip: ExternalReachability,
     public_ip_writer: RuntimeReachabilityWriter,
+    mut stun: Option<StunPublicIpProbe>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut stun = StunPublicIpProbe::default();
     while !shutdown.load(Ordering::Relaxed) {
-        let refresh_at = reuse_guard_stun(&bindings.borrow(), &binding, &public_ip_writer);
-        if let Some(refresh_at) = refresh_at {
-            tokio::time::sleep_until(refresh_at).await;
+        // Publishing an exit can synchronously revoke this registration.
+        // Never retain the watch read lock across that callback.
+        let observation = bindings.borrow_and_update().verified_stun_for(&binding);
+        let reused = reuse_guard_stun(observation, &public_ip_writer);
+        // A guard-only subscription has no probe client. Do not resolve public
+        // hosts or schedule retries when a report expires or is revoked.
+        let Some(stun) = stun.as_mut() else {
+            if bindings.changed().await.is_err() {
+                return;
+            }
             continue;
+        };
+        let refresh_at = if let Some(at) = reused {
+            at
+        } else {
+            let dns = bindings.borrow().binding.dns_for(&binding);
+            let probe = stun.probe(binding.clone(), dns.as_ref()).await;
+            if let Ok(ip) = probe.as_ref()
+                && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
+            {
+                tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");
+            }
+            next_stun_refresh(probe.is_ok() && public_ip.is_known())
+        };
+        // WHY: The guard may verify a different allowed exit well before
+        // fallback refresh. Consume that observation without another probe.
+        tokio::select! {
+            () = tokio::time::sleep_until(refresh_at) => {}
+            next = bindings.wait_for(|state| {
+                let next = state.verified_stun_for(&binding);
+                next.is_some() && next != observation
+            }) => {
+                if next.is_err() {
+                    return;
+                }
+            }
         }
-        let dns = bindings.borrow().binding.dns_for(&binding);
-        let probe = stun.probe(binding.clone(), dns.as_ref()).await;
-        if let Ok(ip) = probe.as_ref()
-            && public_ip_writer.set_fallback_public_ip(*ip) == ReachabilityUpdate::Changed
-        {
-            tracing::info!("ED2K fallback public IP refreshed via STUN: {ip}");
-        }
-        wait_for_stun_refresh(probe.is_ok() && public_ip.is_known()).await;
     }
 }
 
@@ -178,44 +189,8 @@ pub(crate) async fn run_ed2k_stun_mapping_sample(
     }
 }
 
-/// Request a rate-limited server re-login when the advertised callback port changes.
-pub(crate) async fn run_ed2k_nat_relogin(
-    reachability: ExternalReachability,
-    server_control: Ed2kServerControlHandle,
-    internal_tcp_port: u16,
-    shutdown: Arc<AtomicBool>,
-) {
-    // Baseline = the external port already mapped by the awaited initial reconcile
-    // (the port the first login announced); only a *later* remap is a change worth
-    // re-logging for, rate-limited so a flapping mapping cannot spam reconnects.
-    let mut last_advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
-    let mut last_relogin: Option<std::time::Instant> = None;
-    while !shutdown.load(Ordering::Relaxed) {
-        // Reactive re-login: if the advertised TCP port (the HighID callback port)
-        // changed and the rate limit allows, signal the server loop to reconnect.
-        let advertised_tcp = reachability.advertised_tcp_port(internal_tcp_port);
-        if advertised_tcp != last_advertised_tcp {
-            let now = std::time::Instant::now();
-            let allowed = last_relogin
-                .is_none_or(|previous| now.duration_since(previous) >= ED2K_RELOGIN_MIN_INTERVAL);
-            if allowed {
-                tracing::info!(
-                    "ED2K advertised TCP port changed {last_advertised_tcp} -> {advertised_tcp}; requesting server re-login"
-                );
-                server_control.request_reconnect();
-                last_relogin = Some(now);
-                last_advertised_tcp = advertised_tcp;
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(10)).await;
-    }
-}
-
-/// Re-engage consumer: drains [`ReaskEvent`]s the reask loop raises and reconnects
-/// the named transfer over TCP *now*, reusing the normal download attempt (whose
-/// job-attempt guard debounces duplicates). The loop only raises
-/// `SourceReady` when a source's queue rank is imminent, so this claims the slot
-/// instead of waiting for the periodic download cycle.
+/// Return released waiters to the normal job-attempt scheduler. Its job
+/// guard debounces multiple peers becoming eligible in one tick.
 pub(crate) async fn run_ed2k_reask_reengage(
     core: EmulebbCore,
     mut events: ReaskEventReceiver,
@@ -250,6 +225,9 @@ async fn handle_reask_event(
     direct_callback: ReaskReengageContext,
 ) {
     match event {
+        // The token fences cancellation and replacement. A queued row
+        // without an owner has no notifier and keeps its normal UDP clock.
+        ReaskEvent::BuddyRankReady { job_token } => core.download_attempts.wake(job_token),
         ReaskEvent::DirectCallbackReq {
             requester_ip,
             tcp_port,
@@ -270,7 +248,11 @@ async fn handle_reask_event(
             file_hash,
             source_tcp_endpoint,
             source_user_hash,
+            lease_id,
         } => {
+            let Some(lease_id) = lease_id else {
+                return;
+            };
             // A detached source UDP-answered OP_FILENOTFOUND (oracle
             // UDPReaskFNF): dead-list the (source, file) pair for the 45-minute
             // block BEFORE the SourceReleased that follows frees its lease, so
@@ -280,33 +262,48 @@ async fn handle_reask_event(
                 file_hash,
                 source_tcp_endpoint,
                 source_user_hash,
+                Some(lease_id),
             )
             .await;
         }
         ReaskEvent::SourceReleased {
             job_token,
             endpoint,
+            lease_id,
+            retry_tcp,
+            preferred_swap,
         } => {
-            // The reask loop dropped a detached source: free the lease it kept
-            // (active_download_peer_endpoints + the registry) so the next
-            // download cycle — or the SourceReady that follows — can re-acquire
-            // and reconnect this endpoint over TCP. Without this the endpoint
-            // stays leased forever and acquire_direct_download_source_leases
-            // defers it, leaking the lease and killing re-engage. `endpoint` is
-            // the source's TCP endpoint (the loop carries core's lease key,
-            // RUST-PAR-017 DL-11), so it matches these TCP-keyed sets directly.
-            core.release_direct_download_source_leases(job_token, &[endpoint])
-                .await;
-        }
-        ReaskEvent::SourceReady {
-            file_hash,
-            job_token,
-        } => {
+            // Buddy discovery never owned a direct lease. Its imminent-rank
+            // signal can wake the job but must not release a TCP endpoint.
+            if let Some(id) = lease_id
+                && !core
+                    .settle_reask_release(job_token, endpoint, id, retry_tcp)
+                    .await
+            {
+                return;
+            }
+            let Some(file_hash) = retry_tcp else {
+                if lease_id.is_some() {
+                    core.download_attempts.wake(job_token);
+                }
+                return;
+            };
             let Ok(Some(transfer)) = core.selected_transfer(job_token).await else {
                 return;
             };
-            if transfer.hash == file_hash.to_string() && transfer.state == "downloading" {
-                core.queue_ed2k_download_attempt(transfer);
+            if transfer.hash == file_hash.to_string()
+                && super::should_retry_download_attempt_state(&transfer.state)
+                && !core.has_download_route(job_token, endpoint)
+            {
+                if let Some(preferred) = preferred_swap
+                    && let Some(target) = core
+                        .queued_swap_target(job_token, endpoint, file_hash, preferred)
+                        .await
+                {
+                    core.queue_ed2k_download_attempt(target);
+                } else {
+                    core.queue_ed2k_download_attempt(transfer);
+                }
             }
         }
     }
@@ -414,6 +411,12 @@ pub(crate) async fn run_ed2k_server_list_events(
                 core.note_ed2k_server_connect_succeeded(&endpoint, obfuscation_tcp_port)
                     .await;
             }
+            Ed2kServerListEvent::TcpListenerAdvertised { endpoint, port } => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                core.note_ed2k_server_tcp_listener(&endpoint, port).await;
+            }
             Ed2kServerListEvent::MetadataUpdated {
                 endpoint,
                 udp_evidence,
@@ -501,21 +504,32 @@ pub(crate) async fn run_ed2k_server_list_events(
     }
 }
 
+pub(crate) fn requires_fixed_external_port(network: &Ed2kNetworkConfig) -> bool {
+    network.listen_port == network.kad_bind_addr.port()
+        || network.nat_config.external_ip_override.is_some()
+        || network.vpn_guard.mode.is_blocking()
+        || crate::vpn_guard::interface_confirmed(network)
+}
+
 pub(crate) fn ed2k_nat_mappings(network: &Ed2kNetworkConfig) -> Vec<MappingSpec> {
+    // TCP and UDP settings bind local sockets. In automatic UPnP mode only
+    // their external numbers may change. Preserve a shared number and leave
+    // guarded or operator-specified forwarding strictly on the requested port.
+    let strict = requires_fixed_external_port(network);
     vec![
         MappingSpec {
             name: "ed2k_tcp".to_string(),
             local_addr: SocketAddr::new(IpAddr::V4(network.bind_ip), network.listen_port),
             protocol: TransportProtocol::Tcp,
             exposure: MappingExposure::Required,
-            preferred_external_port: Some(network.listen_port),
+            preferred_external_port: strict.then_some(network.listen_port),
         },
         MappingSpec {
             name: "kad_udp".to_string(),
             local_addr: network.kad_bind_addr,
             protocol: TransportProtocol::Udp,
             exposure: MappingExposure::Preferred,
-            preferred_external_port: Some(network.kad_bind_addr.port()),
+            preferred_external_port: strict.then_some(network.kad_bind_addr.port()),
         },
     ]
 }
@@ -568,25 +582,50 @@ mod tests {
             ..Default::default()
         };
         let udp = Ipv4Addr::new(8, 8, 8, 8);
-        state.report.stun = leg(udp);
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
-        state.report.http = leg(Ipv4Addr::new(1, 1, 1, 1));
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
-        state.report.http = leg(Ipv4Addr::new(8, 8, 8, 9));
+        let publish = |state: &mut EgressProbeState, tcp: Option<Ipv4Addr>| {
+            let (ticket, _) = state.begin_or_join();
+            assert!(state.finish(
+                ticket,
+                crate::vpn_guard::EgressProbeReport {
+                    stun: leg(udp),
+                    http: tcp.map(leg).unwrap_or_default(),
+                }
+            ));
+        };
+        publish(&mut state, None);
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            None
+        );
+        publish(&mut state, Some(Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            None
+        );
+        publish(&mut state, Some(Ipv4Addr::new(8, 8, 8, 9)));
         for other in [
             EgressBinding::new(binding.address, EgressRoute::DirectSystemRoute),
             EgressBinding::new(Ipv4Addr::LOCALHOST, binding.route.clone()),
         ] {
-            assert_eq!(reuse_guard_stun(&state, &other, &writer), None);
+            assert_eq!(
+                reuse_guard_stun(state.verified_stun_for(&other), &writer),
+                None
+            );
         }
         assert_eq!(authority.reader().get(), None);
         advance(Duration::from_secs(30)).await;
         let due = at + Duration::from_secs(20 * 60);
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), Some(due));
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            Some(due)
+        );
         assert_eq!(authority.reader().get(), Some(udp));
         assert!(!authority.reader().udp_port_is_peer_confirmed());
         advance(due - Instant::now()).await;
-        assert_eq!(reuse_guard_stun(&state, &binding, &writer), None);
+        assert_eq!(
+            reuse_guard_stun(state.verified_stun_for(&binding), &writer),
+            None
+        );
         assert_eq!(authority.reader().get(), Some(udp));
         state.invalidate();
         assert!(state.verified_stun_for(&binding).is_none());
@@ -596,7 +635,7 @@ mod tests {
     async fn stun_refresh_waits_twenty_minutes_on_success_and_two_on_failure() {
         for (success, seconds) in [(true, 20 * 60), (false, 2 * 60)] {
             let start = tokio::time::Instant::now();
-            wait_for_stun_refresh(success).await;
+            tokio::time::sleep_until(next_stun_refresh(success)).await;
             assert_eq!(start.elapsed(), Duration::from_secs(seconds));
         }
     }

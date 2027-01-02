@@ -63,6 +63,7 @@ fn tcp_ask(now: Instant, at_s: i64, proof: Option<u8>) -> Ed2kUploadTcpAsk {
         requested_at: now,
         requested_at_s: at_s,
         verified_public_key: proof.map(|marker| vec![marker; 8]),
+        expected_wait: None,
     }
 }
 
@@ -97,6 +98,107 @@ fn late_authenticated_tcp_ask_applies_the_same_file_wait_once_before_ranking() {
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0].elapsed_wait_s, SAVED_AGE + 2);
     assert_eq!(observations[0].last_tcp_reask_at_s, 100);
+}
+
+#[test]
+fn upload_queue_unrelated_or_live_claims_cannot_take_a_verified_wait() {
+    let start = Instant::now();
+    let mut queue = queue_with_dormant_wait(start, 90);
+    let key = admission_key(RESUMING_PEER, FILE, true);
+    let proof = Some(RESUMING_PEER);
+    let (original, first) = admit(
+        &mut queue,
+        key.clone(),
+        3,
+        start,
+        Some(tcp_ask(start, 100, proof)),
+    );
+    assert_eq!(first, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    let id = queue.sessions[&key].public_id;
+    let now = start + Duration::from_secs(1);
+    let (_, concurrent) = admit(
+        &mut queue,
+        key.clone(),
+        4,
+        now,
+        Some(tcp_ask(now, 101, proof)),
+    );
+    assert_eq!(concurrent, Ed2kUploadSessionStatus::Rejected);
+    queue.release_session(&original, now);
+
+    let mut missing_hash = key.clone();
+    missing_hash.peer.user_hash = None;
+    for (claimant, ask) in [
+        (key.clone(), None),
+        (key.clone(), Some(tcp_ask(now, 101, None))),
+        (key.clone(), Some(tcp_ask(now, 101, Some(99)))),
+        (
+            key.clone(),
+            Some(tcp_ask(start - Duration::from_secs(1), 99, proof)),
+        ),
+        (
+            admission_key(RESUMING_PEER, FILE, false),
+            Some(tcp_ask(now, 101, proof)),
+        ),
+        (
+            admission_key(RESUMING_PEER, FILE + 1, true),
+            Some(tcp_ask(now, 101, proof)),
+        ),
+        (missing_hash, Some(tcp_ask(now, 101, proof))),
+    ] {
+        let (_, status) = admit(&mut queue, claimant, 5, now, ask);
+        assert_eq!(status, Ed2kUploadSessionStatus::Rejected);
+        let row = &queue.sessions[&key];
+        assert_eq!(row.public_id, id);
+        assert!(!row.connected);
+        assert_eq!(row.last_activity, start);
+    }
+
+    // Each refusal leaves the old timeout intact. A legitimate new request
+    // after expiry starts a new wait, even with the correct key.
+    let after = start + Duration::from_secs(31);
+    let (_, status) = admit(
+        &mut queue,
+        key.clone(),
+        6,
+        after,
+        Some(tcp_ask(after, 131, proof)),
+    );
+    assert_eq!(status, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    assert_ne!(queue.sessions[&key].public_id, id);
+    assert_eq!(queue.sessions[&key].waiting_age_at(after), Duration::ZERO);
+}
+
+#[test]
+fn upload_queue_verified_reconnect_keeps_the_consumed_checkpoint_once() {
+    let start = Instant::now();
+    let mut queue = queue_with_dormant_wait(start, 90);
+    let _ = admit(&mut queue, admission_key(2, FILE, false), 2, start, None);
+    let key = admission_key(RESUMING_PEER, FILE, true);
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let (handle, first) = admit(
+        &mut queue,
+        key.clone(),
+        3,
+        at(1),
+        Some(tcp_ask(at(1), 100, Some(RESUMING_PEER))),
+    );
+    assert_eq!(first, Ed2kUploadSessionStatus::Waiting { rank: 1 });
+    let id = queue.sessions[&key].public_id;
+    queue.release_session(&handle, at(2));
+    let (_, second) = admit(
+        &mut queue,
+        key.clone(),
+        4,
+        at(3),
+        Some(tcp_ask(at(3), 102, Some(RESUMING_PEER))),
+    );
+    assert_eq!(second, first);
+    assert_eq!(queue.sessions[&key].public_id, id);
+    let rows = queue.upload_wait_observations(at(3), 102, false).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].elapsed_wait_s, SAVED_AGE + 2);
+    assert_eq!(rows[0].last_tcp_reask_at_s, 102);
 }
 
 #[test]

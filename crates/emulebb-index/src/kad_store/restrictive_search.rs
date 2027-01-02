@@ -1,9 +1,10 @@
 use std::io::{Cursor, Read};
 
-use emulebb_kad_proto::{Tag, TagName, TagValue, kad_lowercase, tag_name};
+use emulebb_kad_proto::{
+    Tag, TagName, TagValue, kad_lowercase, tag_name, tokenize_opt_quoted_search_term,
+};
 
 const MAX_SEARCH_EXPR_DEPTH: u8 = 24;
-const INVALID_KAD_KEYWORD_CHARS: &str = " ()[]{}<>,._-!?:;\\/\"";
 
 pub(super) const DEFAULT_RESTRICTIVE_SEARCH_LIMITS: RestrictiveSearchLimits =
     RestrictiveSearchLimits {
@@ -472,45 +473,6 @@ fn file_size_tag_value(
     }))
 }
 
-fn tokenize_opt_quoted_search_term(value: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    let chars = value.chars().collect::<Vec<_>>();
-    let mut index = 0;
-
-    while index < chars.len() {
-        if chars[index] == '"' {
-            let start = index + 1;
-            if let Some(relative_end) = chars[start..]
-                .iter()
-                .position(|character| *character == '"')
-            {
-                let end = start + relative_end;
-                if end > start {
-                    terms.push(chars[start..end].iter().collect());
-                }
-                index = end + 1;
-            } else {
-                index = start;
-            }
-            continue;
-        }
-
-        let start = index;
-        while index < chars.len() && !INVALID_KAD_KEYWORD_CHARS.contains(chars[index]) {
-            index += 1;
-        }
-        if index > start {
-            terms.push(chars[start..index].iter().collect());
-        }
-        if index < chars.len() && chars[index] == '"' {
-            continue;
-        }
-        index += 1;
-    }
-
-    terms
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +488,9 @@ mod tests {
         ];
         let payloads = [
             string_payload("ubuntu"),
+            string_payload("ubuntu-linux"),
+            string_payload("\"ubuntu-linux\""),
+            string_payload("\"ubuntu-linux"),
             meta_string_payload("video", 0xF1),
             numeric_payload(100, 0x01, tag_name::FILESIZE),
             boolean_payload(

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from functools import partial
 import importlib.util
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import yaml
 
 
 CHECKER_PATH = Path(__file__).resolve().parents[1] / "check_rust_client_policy.py"
@@ -11,6 +15,23 @@ SPEC = importlib.util.spec_from_file_location("check_rust_client_policy", CHECKE
 assert SPEC is not None and SPEC.loader is not None
 CHECKER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECKER)
+dump_workflow = partial(yaml.dump, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper))
+
+
+class TestWorkflowParsing(unittest.TestCase):
+    def test_workflow_values_match_portable_safe_yaml(self) -> None:
+        paths = sorted((CHECKER.ROOT / ".github/workflows").glob("*.y*ml"))
+        self.assertTrue(paths)
+        for path in paths:
+            with self.subTest(workflow=path.name):
+                source = path.read_bytes()
+                parsed = CHECKER.load_workflow_yaml(source)
+                self.assertEqual(parsed, yaml.safe_load(source))
+                self.assertEqual(CHECKER.load_workflow_yaml(dump_workflow(parsed)), parsed)
+
+    def test_nonstandard_tags_remain_unsupported(self) -> None:
+        with self.assertRaises(yaml.constructor.ConstructorError):
+            CHECKER.load_workflow_yaml("jobs: !unsupported {}")
 
 
 class TestBehaviorAuthority(unittest.TestCase):
@@ -37,10 +58,15 @@ class TestBehaviorAuthority(unittest.TestCase):
 
 
 class TestMaintainabilityAdvisories(unittest.TestCase):
-    def test_toolchain_version_matches_workspace_minor(self) -> None:
-        self.assertTrue(CHECKER.toolchain_versions_match("1.97.0", "1.97"))
-        self.assertFalse(CHECKER.toolchain_versions_match("stable", "1.97"))
-        self.assertFalse(CHECKER.toolchain_versions_match("1.96.1", "1.97"))
+    def test_toolchain_covers_the_exact_bsd_compiler_at_the_workspace_minimum(self) -> None:
+        matches = CHECKER.toolchain_versions_match
+        self.assertTrue(matches("1.98.1", "1.98", "1.98.1"))
+        self.assertTrue(matches("1.101.0", "1.98", "1.98.1"))
+        self.assertFalse(matches("stable", "1.98", "1.98.1"))
+        self.assertFalse(matches("1.98.0", "1.98", "1.98.1"))
+        self.assertFalse(matches("1.101.0", "1.101", "1.98.1"))
+        self.assertFalse(matches("1.101.0", "1.98", "1.98"))
+        self.assertFalse(matches("1.101.0", "1.98", ""))
 
     def test_test_path_classification_covers_supported_layouts(self) -> None:
         self.assertTrue(CHECKER.is_test_path("crates/example/tests/scenario.rs"))
@@ -77,6 +103,31 @@ mod tests {
         advisories = CHECKER.changed_file_advisories("production", files, changed)
         self.assertEqual(len(advisories), CHECKER.CHANGED_FILES_REPORTED)
         self.assertIn("changed production file: src/file_24.rs", advisories[0])
+
+
+class TestUnsafeBoundaries(unittest.TestCase):
+    def test_new_libraries_and_programs_require_the_guard(self) -> None:
+        for target in ("src/lib.rs", "src/main.rs", "src/bin/run.rs", "src/bin/run/main.rs", "build.rs"):
+            with self.subTest(target=target):
+                self.assertTrue(CHECKER.requires_unsafe_guard(f"crates/example/{target}"))
+
+    def test_a_native_library_does_not_exempt_its_other_targets(self) -> None:
+        self.assertFalse(CHECKER.requires_unsafe_guard(r"crates\emulebb-ed2k\src\lib.rs"))
+        self.assertTrue(CHECKER.requires_unsafe_guard("crates/emulebb-ed2k/build.rs"))
+        self.assertTrue(CHECKER.requires_unsafe_guard("crates/emulebb-ed2k/src/bin/probe.rs"))
+        self.assertFalse(CHECKER.requires_unsafe_guard("crates/emulebb-ed2k/src/bin/probe/parse.rs"))
+        self.assertFalse(CHECKER.requires_unsafe_guard("crates/emulebb-index/tests/fixture.rs"))
+
+    def test_compiler_ban_must_be_active_at_the_crate_root(self) -> None:
+        target = "crates/example/src/lib.rs"
+        guard = "#![forbid(unsafe_code)]"
+        expected = [f"{target} must start with {guard}"]
+        with patch.object(CHECKER, "tracked_files", return_value=[target]):
+            for source in ("pub fn ok() {}", f"// {guard}", "#![cfg_attr(test, forbid(unsafe_code))]"):
+                with self.subTest(source=source), patch.object(Path, "read_text", return_value=source + "\n"):
+                    self.assertEqual(CHECKER.check_lint_suppressions(), expected)
+            with patch.object(Path, "read_text", return_value=f"{guard}\n\npub fn ok() {{}}\n"):
+                self.assertEqual(CHECKER.check_lint_suppressions(), [])
 
 
 class TestLintSuppressions(unittest.TestCase):
@@ -120,7 +171,7 @@ fn open() {
 
         self.assertGreaterEqual(len(errors), 4)
         self.assertTrue(any("reset helper" in error for error in errors))
-        self.assertTrue(any("fresh profile" in error for error in errors))
+        self.assertTrue(any("daemon upgrade path" in error for error in errors))
         self.assertTrue(any("ALTER TABLE" in error for error in errors))
         self.assertFalse(any("Python" in error for error in errors))
 
@@ -182,6 +233,38 @@ class TestActionPins(unittest.TestCase):
         self.assertFalse(CHECKER.action_ref_is_immutable("v4"))
         self.assertFalse(CHECKER.action_ref_is_immutable("A" * 40))
         self.assertFalse(CHECKER.action_ref_is_immutable("a" * 39))
+
+
+class TestPackageVersions(unittest.TestCase):
+    def test_docker_version_must_match_cargo_and_precede_all_stages(self) -> None:
+        version = "0.1.2"
+        global_arg = f"ARG VERSION={version}\n"
+        stages = "FROM example\nARG VERSION\nFROM example\nARG VERSION\n"
+        for filename in ("Dockerfile", "Dockerfile.alpine"):
+            self.assertEqual(CHECKER.check_docker_version(global_arg + stages, version, filename), [])
+            for recipe in (stages, stages + global_arg, global_arg + stages + global_arg,
+                           "ARG VERSION=0.1.0\n" + stages):
+                with self.subTest(filename=filename, recipe=recipe):
+                    error, = CHECKER.check_docker_version(recipe, version, filename)
+                    self.assertIn(filename, error)
+                    self.assertIn(version, error)
+
+    def test_webui_version_checks_only_root_package(self) -> None:
+        version = "0.1.2"
+        manifest = {"version": version}
+        lock = {"version": version, "packages": {"": manifest, "node_modules/example": {"version": "0.1.1"}}}
+        check = CHECKER.check_webui_package_versions
+        self.assertEqual(check(version, manifest, lock), [])
+        for package, metadata, source in (
+            ({"version": "0.1.1"}, lock, "webui/package.json"),
+            (manifest, {**lock, "version": "0.1.1"}, "webui/package-lock.json"),
+            (manifest, {**lock, "packages": {"": {"version": "0.1.1"}}}, "packages['']"),
+            (manifest, {"version": version}, "packages['']"),
+        ):
+            with self.subTest(source=source):
+                error, = check(version, package, metadata)
+                self.assertIn(source, error)
+                self.assertIn(version, error)
 
 
 class TestSecurityPolicy(unittest.TestCase):
@@ -296,11 +379,10 @@ run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
 class TestRequiredCiGates(unittest.TestCase):
     def test_expensive_jobs_cannot_start_before_workflow_lint(self) -> None:
-        import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
-        ci = yaml.safe_load(path.read_text(encoding="utf-8"))
+        ci = CHECKER.load_workflow_yaml(path.read_text(encoding="utf-8"))
         ci["jobs"]["quality"]["needs"] = "single-active-pr"
-        errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci))
+        errors = CHECKER.check_required_ci_gates(dump_workflow(ci))
         self.assertTrue(any("quality must wait for workflow-lint" in error for error in errors))
 
     def test_current_workflows_expose_stable_aggregate_checks(self) -> None:
@@ -320,15 +402,59 @@ class TestRequiredCiGates(unittest.TestCase):
         errors = CHECKER.check_required_ci_gates(ci.replace('"$BUILD_LINUX_RESULT"', '"success"'))
         self.assertTrue(any("Linux build result verification" in error for error in errors))
 
+    def test_contract_checks_cannot_be_decoupled_from_the_selected_revisions(self) -> None:
+        workflows = CHECKER.ROOT / ".github/workflows"
+        for fault, expected in (
+            ("missing-gate", "compilation must depend"), ("other-branch", "source contracts at the caller SHA"),
+            ("forced-success", "read-only and unconditional"), ("write", "read-only and unconditional"),
+            ("floating-pin", "release.yml validator"), ("unchecked-manual", "requested SHA"),
+            ("rest-skipped", "check_rest_contract"), ("no-history", "release.yml validator"),
+            ("missing-workspace", "hosted Harness workspace"),
+            ("missing-validator-deps", "requirements-release-preflight.txt"),
+            ("missing-profile-test", "pinned profile suite"), ("missing-pytest-config", "pinned profile suite"),
+        ):
+            with self.subTest(fault=fault):
+                gates = CHECKER.load_workflow_yaml((workflows / "ci-preflight.yml").read_bytes())
+                contracts = CHECKER.load_workflow_yaml((workflows / "ci-contracts.yml").read_bytes())
+                steps = contracts["jobs"]["contracts"]["steps"]
+                if fault == "missing-gate":
+                    del gates["jobs"]["preflight"]["needs"]
+                elif fault == "other-branch":
+                    gates["jobs"]["contracts"]["with"]["expected_source_sha"] = "a" * 40
+                elif fault == "forced-success":
+                    steps[-1]["continue-on-error"] = True
+                elif fault == "write":
+                    contracts["permissions"]["contents"] = "write"
+                elif fault == "floating-pin":
+                    steps[-2]["with"]["ref"] = "main"
+                elif fault == "unchecked-manual":
+                    steps[0]["run"] = "true"
+                elif fault == "rest-skipped":
+                    steps.remove(next(step for step in steps if "check_rest_contract.py" in step.get("run", "")))
+                elif fault == "no-history":
+                    del steps[-2]["with"]["fetch-depth"]
+                elif fault == "missing-workspace":
+                    del contracts["jobs"]["contracts"]["env"]["EMULEBB_WORKSPACE_ROOT"]
+                elif fault in ("missing-profile-test", "missing-pytest-config"):
+                    files = next(step["with"] for step in steps
+                                 if step.get("with", {}).get("repository") == "emulebb/emulebb-build-tests")
+                    name = "/pyproject.toml" if fault == "missing-pytest-config" else "/tests/python/test_profile_import_job.py"
+                    files["sparse-checkout"] = files["sparse-checkout"].replace(name, "")
+                elif fault == "missing-validator-deps":
+                    install = next(step for step in steps if "pip install" in step.get("run", ""))
+                    install["run"] = "python -m pip install -r tools/requirements-ci.txt"
+                errors = CHECKER.check_required_ci_gates(preflight_text=dump_workflow(gates),
+                                                         contracts_text=dump_workflow(contracts))
+                self.assertTrue(any(expected in error for error in errors), errors)
+
     def test_preflight_cannot_be_skipped_waived_or_bypassed_by_fanout(self) -> None:
-        import yaml
         path = CHECKER.ROOT / ".github/workflows/ci.yml"
         preflight_path = CHECKER.ROOT / ".github/workflows/ci-preflight.yml"
         for fault in ("missing-needs", "always-fanout", "waived-check", "conditional-check", "late-lock", "missing-aggregate",
                       "wrong-pin", "dynamic-pin", "caller-input", "missing-optional-edge", "draft-protected-name"):
             with self.subTest(fault=fault):
-                ci = yaml.safe_load(path.read_text(encoding="utf-8"))
-                preflight = yaml.safe_load(preflight_path.read_text(encoding="utf-8"))
+                ci = CHECKER.load_workflow_yaml(path.read_text(encoding="utf-8"))
+                preflight = CHECKER.load_workflow_yaml(preflight_path.read_text(encoding="utf-8"))
                 jobs = ci["jobs"]
                 if fault == "missing-needs":
                     jobs["build-test"]["needs"].remove("preflight")
@@ -365,7 +491,7 @@ class TestRequiredCiGates(unittest.TestCase):
                 else:
                     jobs["required-ci"]["name"] = "Required CI"
                     expected = "keep draft feedback out"
-                errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci), preflight_text=yaml.safe_dump(preflight))
+                errors = CHECKER.check_required_ci_gates(dump_workflow(ci), preflight_text=dump_workflow(preflight))
                 self.assertTrue(any(expected in error for error in errors), errors)
 
     def test_android_failure_cannot_be_omitted_from_optional_outcomes(self) -> None:
@@ -374,27 +500,25 @@ class TestRequiredCiGates(unittest.TestCase):
         self.assertTrue(any("Android build result verification" in error for error in errors))
 
     def test_manual_macos_shutdown_cannot_replace_ordinary_platform_checks(self) -> None:
-        import yaml
-        optional = yaml.safe_load((CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
+        optional = CHECKER.load_workflow_yaml((CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8"))
         jobs = optional["jobs"]
         jobs["macos-shutdown"]["if"] = "${{ inputs.lane == 'macos-shutdown' }}"
         jobs["change-scope"]["if"] = "${{ false }}"
         jobs["optional-platform-ci"]["if"] = "${{ false }}"
-        errors = CHECKER.check_required_ci_gates(optional_text=yaml.safe_dump(optional))
+        errors = CHECKER.check_required_ci_gates(optional_text=dump_workflow(optional))
         self.assertTrue(any("one isolated native ARM64 job" in error for error in errors), errors)
         self.assertTrue(any("retain read-only trusted classification" in error for error in errors), errors)
         self.assertTrue(any("aggregate must always evaluate trusted classification" in error for error in errors), errors)
 
     def test_native_arm64_cannot_move_from_mandatory_to_optional_ci(self) -> None:
-        import yaml
-        ci = yaml.safe_load((CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        optional = yaml.safe_load(
+        ci = CHECKER.load_workflow_yaml((CHECKER.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        optional = CHECKER.load_workflow_yaml(
             (CHECKER.ROOT / ".github/workflows/optional-platforms.yml").read_text(encoding="utf-8")
         )
         matrix = ci["jobs"]["build-test"]["strategy"]["matrix"]
         matrix["runner"] = matrix["runner"].replace(',"windows-11-arm"', "")
         optional["jobs"]["build-macos"]["strategy"]["matrix"]["runner"].append("windows-11-arm")
-        errors = CHECKER.check_required_ci_gates(yaml.safe_dump(ci), optional_text=yaml.safe_dump(optional))
+        errors = CHECKER.check_required_ci_gates(dump_workflow(ci), optional_text=dump_workflow(optional))
         self.assertTrue(any("mandatory CI must preserve native Windows/Linux" in error for error in errors))
 
 
@@ -509,13 +633,12 @@ ref: main
 
 class TestReleaseCiGate(unittest.TestCase):
     def test_managed_release_workflow_launch_and_checkout_must_match_the_validator(self) -> None:
-        import yaml
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
         for name, (filename, argument) in CHECKER.RELEASE_BUILDER_LAUNCHES.items():
             for mutation in ("workflow", "checkout", "both"):
                 with self.subTest(job=name, mutation=mutation):
-                    workflow = yaml.safe_load(text)
+                    workflow = CHECKER.load_workflow_yaml(text)
                     job = workflow["jobs"][name]
                     other = "a" * 40
                     if mutation in {"workflow", "both"}:
@@ -523,10 +646,9 @@ class TestReleaseCiGate(unittest.TestCase):
                     if mutation in {"checkout", "both"}:
                         job["with"][argument] = other
                     self.assertIn(f"{name} must launch and check out the pinned release validator revision",
-                                  CHECKER.check_release_input_preflight(yaml.safe_dump(workflow)))
+                                  CHECKER.check_release_input_preflight(dump_workflow(workflow)))
 
     def test_release_inputs_cannot_use_the_wrong_roles_or_bypass_preflight(self) -> None:
-        import yaml
         text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertEqual(CHECKER.check_release_input_preflight(text), [])
         for mutation in ("wrong-checkout", "wrong-image", "missing-edge", "waived-policy", "inputs-after-source",
@@ -535,7 +657,7 @@ class TestReleaseCiGate(unittest.TestCase):
                          "fixtures-wrong-builder", "fixtures-before-checkout", "fixtures-after-checks",
                          "fixtures-missing-version"):
             with self.subTest(mutation=mutation):
-                workflow = yaml.safe_load(text)
+                workflow = CHECKER.load_workflow_yaml(text)
                 steps = workflow["jobs"]["verify-source"]["steps"]
                 gate = next(step for step in steps if "tools/check_release_preflight.py" in step.get("run", ""))
                 media = next(step for step in steps if "tools/check_release_access.py" in step.get("run", ""))
@@ -588,7 +710,7 @@ class TestReleaseCiGate(unittest.TestCase):
                 else:
                     steps.remove(gate)
                     steps.append(gate)
-                self.assertTrue(CHECKER.check_release_input_preflight(yaml.safe_dump(workflow)))
+                self.assertTrue(CHECKER.check_release_input_preflight(dump_workflow(workflow)))
 
     def test_current_workflow_requires_all_green_source_checks(self) -> None:
         self.assertEqual(CHECKER.check_release_ci_gate(), [])
@@ -664,7 +786,8 @@ class TestReleaseControlTrust(unittest.TestCase):
         for filename, keyword, jobs in (
             ("release.yml", "workflow_text", ("prepare", "verify-source", "native-package", "musl-package", "android-package",
                                              "image-candidate", "native-package-smoke", "linux-profile-upgrade",
-                                             "image-native-validation", "assemble-candidate", "seal-distributions", "publish-image",
+                                             "image-native-validation", "assemble-candidate", "seal-distributions",
+                                             "hold-stable-candidate", "verify-publication-release", "publish-image",
                                              "publish-native", "publish-nightly-channel", "cleanup-nightlies")),
             ("nightly.yml", "nightly_text", ("prepare", "verify-source")),
         ):
@@ -717,15 +840,14 @@ class TestNightlyCoordination(unittest.TestCase):
                       CHECKER.check_nightly_coordination(workflow_text=implicit))
 
     def test_api28_requires_exact_caller_permission_ceiling(self) -> None:
-        import yaml
 
-        workflow = yaml.safe_load((CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8"))
+        workflow = CHECKER.load_workflow_yaml((CHECKER.ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8"))
         permissions = workflow["jobs"]["android-api28-candidate"]["permissions"]
         for scope, access in (("packages", "read"), ("actions", "write"), ("issues", "write")):
             with self.subTest(scope=scope):
                 original = permissions.copy()
                 permissions[scope] = access
-                errors = CHECKER.check_nightly_coordination(workflow_text=yaml.safe_dump(workflow))
+                errors = CHECKER.check_nightly_coordination(workflow_text=dump_workflow(workflow))
                 self.assertTrue(any("exact reusable permission ceiling" in error for error in errors))
                 permissions.clear()
                 permissions.update(original)
@@ -738,6 +860,41 @@ class TestNightlyCoordination(unittest.TestCase):
 
         self.assertTrue(any("workflow revision selection" in error for error in errors))
         self.assertTrue(any("existing-version publication rejection" in error for error in errors))
+
+
+class TestStableTagGate(unittest.TestCase):
+    def test_current_approval_path(self) -> None:
+        self.assertEqual(CHECKER.check_stable_tag_gate(), [])
+
+    def test_cannot_bypass_approval_or_substitute_other_evidence(self) -> None:
+        text = (CHECKER.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        for section, old, new in (
+            ("await_stable_tag", "default: false", "default: true"),
+            ("prepare", "stable_tag_gate.py absent", "stable_tag_gate.py confirm"),
+            ("prepare", "AWAIT_STABLE_TAG: ${{ inputs.await_stable_tag || false }}", "AWAIT_STABLE_TAG: false"),
+            ("hold-stable-candidate", "contents: read", "contents: write"),
+            ("hold-stable-candidate", "timeout-minutes: 150", "timeout-minutes: 360"),
+            ("hold-stable-candidate", "needs: [prepare, seal-distributions]", "needs: [prepare]"),
+            ("hold-stable-candidate", "needs.seal-distributions.result == 'success'", "always()"),
+            ("hold-stable-candidate", "needs.seal-distributions.outputs", "needs.assemble-candidate.outputs"),
+            ("hold-stable-candidate", "run: python -I", "continue-on-error: true\n        run: python -I"),
+            ("verify-publication-release", "needs.hold-stable-candidate.result == 'success'", "true"),
+            ("verify-publication-release", "!inputs.await_stable_tag && ", ""),
+            ("verify-publication-release", "stable_tag_gate.py confirm", "stable_tag_gate.py absent"),
+            ("publish-image", "needs.verify-publication-release.result == 'success'", "always()"),
+            ("publish-image", "- *confirm-sealed-tag", "- run: echo skipped"),
+            ("publish-native", "needs.publish-image.result == 'success'", "always()"),
+            ("publish-native", "VERIFIED_CANDIDATE_SHA: ${{ needs.publish-image.outputs", "VERIFIED_CANDIDATE_SHA: ${{ inputs"),
+            ("publish-native", " CANDIDATE_SHA: ${{ needs.publish-image.outputs", " CANDIDATE_SHA: ${{ inputs"),
+            ("publish-image", "ASSEMBLED_CANDIDATE_SHA: ${{ (", "ASSEMBLED_CANDIDATE_SHA: ${{ false || ("),
+            ("verify-publication-release", ", hold-stable-candidate]", "]"),
+            ("publish-native", "- *confirm-published-image-tag", "- run: echo skipped"),
+        ):
+            with self.subTest(section=section, old=old):
+                before, after = text.split(section + ":\n", 1)
+                mutated = before + section + ":\n" + after.replace(old, new, 1)
+                self.assertNotEqual(text, mutated)
+                self.assertTrue(CHECKER.check_stable_tag_gate(mutated))
 
 
 class TestReleaseImagePromotion(unittest.TestCase):
@@ -1050,10 +1207,10 @@ class TestOmissionRegistry(unittest.TestCase):
 class TestHostedPackageSmokeInputs(unittest.TestCase):
     def setUp(self) -> None:
         path = CHECKER.ROOT / ".github/workflows/release.yml"
-        self.workflow = CHECKER.yaml.safe_load(path.read_text(encoding="utf-8"))
+        self.workflow = CHECKER.load_workflow_yaml(path.read_text(encoding="utf-8"))
 
     def errors(self) -> list[str]:
-        return CHECKER.check_hosted_package_smoke_inputs(CHECKER.yaml.safe_dump(self.workflow))
+        return CHECKER.check_hosted_package_smoke_inputs(dump_workflow(self.workflow))
 
     def test_current_release_binds_the_actual_smoke_inputs(self) -> None:
         self.assertEqual(self.errors(), [])
@@ -1108,7 +1265,7 @@ validate-emulebb-rust-image-ci
 path: ${{ runner.temp }}/emulebb-rust-out/release/rust-v0.1.0-beta.2
 assemble-emulebb-rust-release-ci
 needs: [prepare, native-package-smoke, musl-package, linux-profile-upgrade, native-nas-package, image-native-validation, android-package, android-apk-package, android-apk-admission, android-apk-qualification, android-apk-profile-upgrade]
-needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, bsd-packages]
+needs: [prepare, assemble-candidate, gluetun-controlled, optional-distributions, optional-fedora, optional-nas, optional-compose, optional-scoop, optional-windows-x86-package, windows-x86-guest, ibm-z-guest, loongarch-guest, gnu-armv7-guest, gnu-riscv64-guest, gnu-ppc64le-guest, gnu-i686-guest, bsd-packages]
 needs.bsd-packages.result == 'success' && needs.optional-windows-x86-package.result == 'success'
 needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.openbsd_arm64 == 'true'
 Unexpected OpenBSD ARM64 artifact or invalid release selection.
@@ -1153,7 +1310,7 @@ name: emulebb-rust-release-documents
         )
 
         errors = CHECKER.check_release_output_paths(
-            workflow + "\nrepository: emulebb/ed2k-server\n"
+            workflow + "\nrepository: andrey23127/ed2k-server\n"
         )
 
         self.assertTrue(any("must not reference ed2k-server" in error for error in errors))

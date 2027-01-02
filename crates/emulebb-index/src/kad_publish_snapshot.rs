@@ -167,13 +167,24 @@ fn keyword_publish_from_metadata(
         publish.size_bytes == crate::kad_store::keyword_cache_size(&tags),
         "stored keyword identity differs from its wire tags"
     );
+    let publisher_observations = decode_publisher_observations(&publish.publisher_observations)?;
+    let observed_at = timestamp_s(publish.observed_at_s, "Kad keyword observed_at_s")?;
+    // SQLite stores the row clock in seconds, while votes retain nanoseconds.
+    // Recover the fraction only for a matching second so a valid publisher
+    // survives a restart until its exact expiry without extending older rows.
+    let observed_at = publisher_observations
+        .iter()
+        .map(|vote| vote.last_seen)
+        .max()
+        .filter(|latest| latest.unix_timestamp() == publish.observed_at_s)
+        .unwrap_or(observed_at);
     Ok(KadKeywordPublishSnapshot {
-        observed_at: timestamp_s(publish.observed_at_s, "Kad keyword observed_at_s")?,
+        observed_at,
         target: publish.target_node_id.parse()?,
         file_hash: publish.file_hash.parse()?,
         tags,
         load: publish.load,
-        publisher_observations: decode_publisher_observations(&publish.publisher_observations)?,
+        publisher_observations,
     })
 }
 
@@ -527,6 +538,80 @@ mod tests {
     }
 
     #[test]
+    fn keyword_cache_restores_live_siblings_beside_empty_and_expired_publisher_lists() {
+        let target = NodeId::from_bytes([1; 16]);
+        let row = |id: u8, seen: Option<OffsetDateTime>| KadKeywordPublishSnapshot {
+            observed_at: ts(10),
+            target,
+            file_hash: Ed2kHash::from_bytes([id; 16]),
+            tags: vec![
+                Tag::filename("Sample.bin"),
+                Tag::new_short(tag_name::FILESIZE, TagValue::U8(123)),
+            ],
+            load: None,
+            publisher_observations: seen
+                .map(|at| KadKeywordPublisherObservation {
+                    publisher: Ipv4Addr::new(192, 0, 2, id),
+                    name: None,
+                    first_seen: at,
+                    last_seen: at,
+                    aich_root: Some([id; 20]),
+                })
+                .into_iter()
+                .collect(),
+        };
+        // The two stale siblings must never occupy a slot or evict the first row.
+        let last_vote = ts(5) + Duration::from_millis(750);
+        let mut live = row(1, Some(last_vote));
+        let cache = metadata_from_publish_snapshot(&KadPublishCacheSnapshot {
+            keyword_publishes: vec![live.clone(), row(2, None), row(3, Some(ts(1)))],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cache.keyword_publishes[1].publisher_observations.is_empty());
+        let database = emulebb_metadata::MetadataStore::in_memory().unwrap();
+        database.replace_kad_publish_cache(&cache).unwrap();
+        let snapshot = publish_snapshot_from_metadata(database.load_kad_publish_cache().unwrap())
+            .expect("a legacy empty publisher blob is readable");
+        let mut store = KadLocalStore::new(config());
+        store.merge_publish_snapshot(snapshot, ts(61));
+        assert_eq!(store.keyword_entry_count(), 1);
+        assert!(store.take_publish_cache_reconciliation_request());
+        live.observed_at = last_vote;
+        let snapshot = store.publish_snapshot(ts(61));
+        assert_eq!(
+            snapshot.keyword_publishes.as_slice(),
+            std::slice::from_ref(&live)
+        );
+
+        // Reopen the corrected row in its final second. A later vote must
+        // never lift an older cache timestamp into a different second.
+        let cache = metadata_from_publish_snapshot(&snapshot).unwrap();
+        assert_eq!(cache.keyword_publishes[0].observed_at_s, 5);
+        let mut older = cache.keyword_publishes[0].clone();
+        older.observed_at_s = 4;
+        assert_eq!(
+            keyword_publish_from_metadata(older).unwrap().observed_at,
+            ts(4)
+        );
+        database.replace_kad_publish_cache(&cache).unwrap();
+        let snapshot =
+            publish_snapshot_from_metadata(database.load_kad_publish_cache().unwrap()).unwrap();
+        let mut reopened = KadLocalStore::new(config());
+        let before = ts(65) + Duration::from_millis(250);
+        reopened.merge_publish_snapshot(snapshot, before);
+        assert_eq!(reopened.publish_snapshot(before).keyword_publishes, [live]);
+        assert!(!reopened.take_publish_cache_reconciliation_request());
+        let expiry = last_vote + Duration::from_secs(60);
+        assert!(
+            reopened
+                .publish_snapshot(expiry)
+                .keyword_publishes
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn publish_snapshot_hydrates_keyword_search_response() {
         let target = NodeId::from_bytes([1; 16]);
         let file_hash = Ed2kHash::from_bytes([2; 16]);
@@ -542,7 +627,13 @@ mod tests {
                         Tag::filesize(123),
                     ],
                     load: None,
-                    publisher_observations: Vec::new(),
+                    publisher_observations: vec![KadKeywordPublisherObservation {
+                        publisher: Ipv4Addr::new(192, 0, 2, 1),
+                        name: None,
+                        first_seen: ts(1),
+                        last_seen: ts(1),
+                        aich_root: None,
+                    }],
                 }],
                 source_publishes: Vec::new(),
                 note_publishes: Vec::new(),

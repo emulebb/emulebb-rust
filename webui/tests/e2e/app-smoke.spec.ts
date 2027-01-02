@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
-import { installMockApi, mockDownloadFixture, mockSnapshotFixture, type RecordedApiRequest } from "../fixtures/mockApi";
+import ipFilterStatus from "../fixtures/ip-filter.json" with { type: "json" };
+import { installMockApi, mockDownloadFixture, mockSnapshotFixture, uploadFixture, type RecordedApiRequest } from "../fixtures/mockApi";
 import { emptySearchLocalEvidence } from "../fixtures/searchLocalEvidence";
 
 const longSharedRoot =
@@ -158,7 +159,157 @@ test("Search refreshes download state on the exact claim and offers it again aft
   await expect(results.getByRole("button", { name: "Download", exact: true })).toHaveCount(2);
 });
 
-test("Search refresh keeps results visible and reads once per cadence despite event bursts", async ({ page }) => {
+for (const [layout, width] of [["desktop", 1280], ["phone workflow", 390]] as const) {
+  test(`${layout} queues only selected search claims across a sort and a stale result`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    const mock = installMockApi([]);
+    const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    const search = { id: "7", query: "Sample", status: "completed", resultCount: 4 };
+    const job = { ...mockDownloadFixture()[0], id: "31", name: "Sample 13", hash: "a".repeat(32),
+      state: "stopped", intent: "stopped", progress: 0, downloadRateBytesPerSecond: 0 };
+    const results = ["11", "12", "13", "14"].map((id) => ({
+      id, displayName: `Sample ${id}`, hash: id === "13" ? job.hash : id.repeat(16),
+      sizeBytes: "4096", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence
+    }));
+    const posts: { path: string; body: unknown }[] = [];
+    let releaseFirst!: () => void;
+    const pending = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    await page.route("**/api/v1/**", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      const path = url.pathname.slice("/api/v1/".length);
+      if (path === "searches") return route.fulfill({ json: { data: [search], meta } });
+      if (path === "searches/7") return route.fulfill({ json: { data: search } });
+      if (path === "searches/7/results") {
+        const data = url.searchParams.get("sort") === "displayName" ? [...results].reverse() : results;
+        return route.fulfill({ json: { data, meta } });
+      }
+      if (request.method() === "POST" && path.startsWith("searches/")) {
+        posts.push({ path, body: request.postDataJSON() });
+        if (path === "searches/7/results/11/download") await pending;
+        if (path === "searches/7/results/13/download") {
+          results[2].local = { ...emptySearchLocalEvidence, downloadId: job.id };
+          return route.fulfill({ status: 201, json: { data: job } });
+        }
+        return route.fulfill({ status: 404, json: { error: { code: "NOT_FOUND", message: "Missing result" } } });
+      }
+      return mock(route);
+    });
+    await page.goto("/searches/7");
+    const table = page.getByRole("table", { name: "Search results", exact: true });
+    await table.getByRole("checkbox", { name: "Select Sample 11" }).check();
+    await table.getByRole("checkbox", { name: "Select Sample 13" }).check();
+    await page.getByRole("combobox", { name: "Download destination" }).selectOption("Sample-Category");
+    await page.getByRole("checkbox", { name: "Queue paused" }).check();
+    try {
+      await page.getByRole("button", { name: "Download selected (2)" }).click();
+      await expect.poll(() => posts.length).toBe(1);
+      await page.getByRole("combobox", { name: "Sort search results" }).selectOption("displayName:desc");
+      await expect(table.getByRole("checkbox").first()).toHaveAccessibleName("Select Sample 14");
+    } finally {
+      releaseFirst();
+    }
+    await page.getByText("1 of 2 queued", { exact: true }).click();
+    const body = { category: "Sample-Category", intent: "stopped", redownload: false };
+    expect(posts).toEqual([
+      { path: "searches/7/results/11/download", body },
+      { path: "searches/7/results/13/download", body }
+    ]);
+    await expect(page.getByText("Sample 11 · Result no longer available", { exact: true })).toBeVisible();
+    await expect(page.getByText("Sample 13 · Queued", { exact: true })).toBeVisible();
+    await expect(table.getByRole("row").filter({ hasText: "Sample 13" })).toContainText("In downloads");
+  });
+}
+
+test("hidden views stop routine reads and refresh once on return without remounting selections", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  await page.route("**/api/v1/**", installMockApi(requests));
+  await page.clock.install();
+  await page.goto("/downloads/1");
+  const row = page.locator(".selected-row").filter({ hasText: "Sample Transfer.bin" });
+  await expect(row).toBeVisible();
+  await expect(page.locator(".workflow-facts")).toContainText("25.0%");
+  const reads = (path: string) => requests.filter((r) => r.method === "GET" && r.path === path).length;
+  await expect.poll(() => reads("events")).toBe(1);
+  const visibility = async (hidden: boolean) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await row.evaluate((item) => item.setAttribute("data-test-identity", "first"));
+  await visibility(true);
+  const count = requests.length;
+  await page.clock.fastForward(65_000);
+  expect(requests).toHaveLength(count);
+  await visibility(false);
+  await expect.poll(() => reads("downloads/1")).toBe(2);
+  await expect.poll(() => reads("events")).toBe(2);
+  await page.clock.fastForward(2_000);
+  expect(requests.filter(r => r.path === "snapshot").map(r => new URLSearchParams(r.query).get("limit"))).toEqual(["1", "1"]);
+  for (const path of ["downloads", "downloads/1", "snapshot", "categories", "events"]) {
+    expect(reads(path), path).toBe(2);
+  }
+  expect(requests.some((r) => r.path === "downloads" && new URLSearchParams(r.query).get("limit") === "12")).toBe(false);
+  await expect(row).toHaveAttribute("data-test-identity", "first");
+  await visibility(true);
+  await page.getByRole("button", { name: "Log out" }).click();
+  await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeVisible();
+  const afterLogout = requests.length;
+  await visibility(false);
+  await page.clock.fastForward(30_000);
+  expect(requests).toHaveLength(afterLogout);
+});
+
+test("download invalidations coalesce and resume from opaque cursors without refreshing unrelated reads", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  const mock = installMockApi(requests);
+  const cursors: (string | undefined)[] = [];
+  let release: (() => void) | undefined;
+  let downloads = 0;
+  const epoch = "00000000-0000-4000-8000-000000000001";
+  const cursor = epoch + ":9007199254740993";
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname.slice("/api/v1/".length);
+    if (path === "events") {
+      cursors.push(request.headers()["last-event-id"]);
+      if (cursors.length > 2) return route.fulfill({ status: 503 });
+      const events = cursors.length === 1
+        ? Array.from({ length: 40 }, (_, index) => ({
+          id: index + 1, type: index % 2 ? "download.changed" : "download.removed", downloadId: "7", epoch,
+        }))
+        : [{ id: 0, type: "sync.reset", reason: "epoch-changed", epoch: "new-epoch" }];
+      return route.fulfill({ contentType: "text/event-stream", body: events.map((event, index) =>
+        `id: ${index === 39 ? cursor : event.epoch + ":" + event.id}\ndata: ${JSON.stringify(event)}\n\n`).join("") });
+    }
+    if (path === "downloads" && ++downloads === 2) await new Promise<void>((resolve) => { release = resolve; });
+    return mock(route);
+  });
+  await page.clock.install();
+  const waitForEvents = () => page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/events");
+  const first = waitForEvents();
+  await page.goto("/downloads");
+  const row = page.getByRole("row").filter({ hasText: "Sample Transfer.bin" });
+  await expect(row).toBeVisible();
+  await (await first).finished();
+  await page.clock.fastForward(2_000);
+  await expect.poll(() => downloads).toBe(2);
+  const second = waitForEvents();
+  await page.clock.fastForward(1_200);
+  await (await second).finished();
+  expect(cursors).toEqual([undefined, cursor]);
+  await page.clock.fastForward(2_000);
+  expect(downloads).toBe(2);
+  release!();
+  await expect.poll(() => downloads).toBe(3);
+  await expect(row).toBeVisible();
+  for (const path of ["snapshot", "categories"]) expect(requests.filter((r) => r.path === path)).toHaveLength(1);
+  await page.clock.fastForward(10_000);
+  await expect.poll(() => downloads).toBe(4);
+});
+
+test("Search refresh keeps results visible without subscribing to download events", async ({ page }) => {
+  let subscriptions = 0;
   const search = { id: "1", query: "Sample", status: "running", resultCount: 2 };
   const results = [
     { id: "11", hash: "11".repeat(16), displayName: "First sample", sizeBytes: "1", rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence },
@@ -172,6 +323,7 @@ test("Search refresh keeps results visible and reads once per cadence despite ev
     const path = new URL(route.request().url()).pathname.slice("/api/v1/".length);
     if (path === "capabilities") return route.fulfill({ json: { data: { capabilities: ["downloads.sse"] } } });
     if (path === "events") {
+      subscriptions++;
       return route.fulfill({ contentType: "text/event-stream", body: [1, 2, 3].map((id) =>
         `id: ${id}\ndata: {"id":${id},"epoch":"test-epoch","type":"download.changed","downloadId":"1"}\n\n`).join("") });
     }
@@ -190,14 +342,12 @@ test("Search refresh keeps results visible and reads once per cadence despite ev
   });
   await page.setViewportSize({ width: 1280, height: 560 });
   await page.clock.install();
-  const eventResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/events");
   await page.goto("/searches/1");
   const rows = page.getByRole("table", { name: "Search results", exact: true }).locator("tbody tr");
   await expect(rows.first()).toContainText("First sample");
   await rows.first().scrollIntoViewIfNeeded();
   const scrollY = await page.evaluate(() => window.scrollY);
   const rowTop = await rows.first().evaluate((row) => row.getBoundingClientRect().top);
-  await (await eventResponse).finished();
   await page.clock.fastForward(6_000);
   expect(resultReads).toBe(1);
   await page.clock.fastForward(4_000);
@@ -215,6 +365,7 @@ test("Search refresh keeps results visible and reads once per cadence despite ev
   finishRead();
   await expect(rows.first()).toContainText("Second sample");
   await expect(page.locator(".update-warning").filter({ hasText: "Temporary results failure" })).toHaveCount(0);
+  expect(subscriptions).toBe(0);
 });
 
 test("a background Downloads read failure preserves the selected details and viewport", async ({ page }) => {
@@ -272,6 +423,25 @@ test("a background Downloads read failure preserves the selected details and vie
   await expect(panel.locator("pre").filter({ hasText: "Sample Transfer.bin" })).toBeVisible();
 });
 
+test("peer comments distinguish missing ratings from low votes", async ({ page }) => {
+  const mock = installMockApi([]);
+  await page.route("**/api/v1/**", async (route) => {
+    if (new URL(route.request().url()).pathname !== "/api/v1/downloads/1/comments") return mock(route);
+    const data = [0, 1, 5, 6, 255].map((rating, index) => ({
+      source: `Peer ${index}`, userName: null, fileName: "Sample Transfer.bin", rating, comment: `Reply ${index}`,
+    }));
+    await route.fulfill({ json: { data, meta: { apiVersion: "2.0.0", nextCursor: null, hasMore: false } } });
+  });
+  await page.goto("/downloads");
+  const row = page.getByRole("row").filter({ hasText: "Sample Transfer.bin" });
+  await row.getByRole("cell", { name: "2.0 KiB/s", exact: true }).click();
+  await page.locator("summary").filter({ hasText: /^Comments$/ }).click();
+  for (const [index, label] of ["Unrated", "1/5", "5/5", "Unrated", "Unrated"].entries()) {
+    const reply = page.getByRole("row").filter({ hasText: `Reply ${index}` });
+    await expect(reply.getByRole("cell", { name: label, exact: true })).toBeVisible();
+  }
+});
+
 test("preserves an eD2K handoff through sign-in and requires explicit confirmation", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   const link = "ed2k://|file|Sample%20%26%20Guide.bin|42|00112233445566778899aabbccddeeff|/";
@@ -319,7 +489,7 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(primaryViews.getByRole("link", { name: "Uploads", exact: true })).toHaveAccessibleDescription("2 active");
   await expect(topbar.locator(".header-transfer-rates")).toContainText("2.0 KiB/s");
   await expect(topbar.locator(".header-transfer-rates")).toContainText("1.0 KiB/s");
-  await expect(page).toHaveTitle("↓ 2.0 KiB/s · ↑ 1.0 KiB/s | eMuleBB WebUI");
+  await expect(page).toHaveTitle("↓ 2.0 KiB/s · ↑ 1.0 KiB/s (30 s) | eMuleBB WebUI");
   await expect(page.getByRole("button", { name: "Refresh", exact: true })).toHaveCount(0);
   const destinations = ["Dashboard", "Kad", "Servers", "Search", "Downloads", "Uploads", "Library",
     "Sharing", "Categories", "Peers", "Network", "Settings", "Diagnostics", "Logs"];
@@ -376,6 +546,75 @@ test("loads mocked dashboard data and navigates primary views", async ({ page })
   await expect(uploadQueue.getByRole("cell", { name: "0 B/s", exact: true })).toBeVisible();
 
   expect(requests.some((request) => request.path === "snapshot")).toBe(true);
+});
+
+test("scoped bans keep the other upload reachable and can be revoked after retirement", async ({ page }) => {
+  const fallback = installMockApi([]);
+  const identity = "ab".repeat(16);
+  const active = uploadFixture({ userHash: identity });
+  const placement = "12345678-1234-4234-8234-123456789aff";
+  const posts: Array<[string, unknown]> = [];
+  let retired = false;
+  let revoked = false;
+  let reads = 0;
+  await page.route("**/api/v1/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname.slice("/api/v1/".length);
+    const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    if (request.method() === "GET" && path === "uploads") {
+      return route.fulfill({ json: { data: retired ? [] : [active], meta: { ...meta, total: retired ? 0 : 1 } } });
+    }
+    if (request.method() === "GET" && path === "bans") {
+      reads++;
+      expect(url.searchParams.get("limit")).toBe("100");
+      return route.fulfill({ json: { data: retired && !revoked ? [
+        { id: placement, scope: "peer", target: identity, origin: "upload", expiresInSeconds: 3600 }
+      ] : [], meta } });
+    }
+    if (request.method() === "POST" && path.endsWith("/operations/ban")) {
+      posts.push([path, request.postDataJSON()]);
+      retired = true;
+      return route.fulfill({ json: {
+        data: { ok: true, scope: request.postDataJSON().scope, banned: true, changed: true, retiredUploads: 1 }, meta
+      } });
+    }
+    if (request.method() === "POST" && path === `bans/${placement}/operations/revoke`) {
+      posts.push([path, request.postDataJSON()]);
+      revoked = true;
+      return route.fulfill({ json: { data: { ok: true, scope: "peer", revoked: true }, meta } });
+    }
+    return fallback(route);
+  });
+  await page.goto("/uploads");
+  const activeTable = page.getByRole("table", { name: "Active Uploads" });
+  const queue = page.getByRole("table", { name: "Upload Queue" });
+  const dialog = page.getByRole("dialog", { name: "Manage bans" });
+  await activeTable.getByRole("button", { name: "Manage bans" }).click();
+  await expect(dialog.getByText(identity)).toBeVisible();
+  await expect(dialog.getByText("Affects every peer on this address.")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(posts).toEqual([]);
+  await activeTable.getByRole("button", { name: "Manage bans" }).click();
+  await dialog.getByRole("button", { name: "Ban peer", exact: true }).click();
+  await expect(activeTable.getByRole("button", { name: "Manage bans" })).toHaveCount(0);
+  expect(posts).toEqual([[`uploads/${active.id}/operations/ban`, { scope: "peer" }]]);
+  expect(reads).toBe(0);
+
+  await page.getByText("Active bans", { exact: true }).click();
+  const bans = page.getByRole("table", { name: "Active bans" });
+  await expect(bans.getByText(identity)).toBeVisible();
+  page.once("dialog", (confirm) => confirm.accept());
+  await bans.getByRole("button", { name: "Revoke" }).click();
+  await expect(bans.getByText("No active bans on this page.")).toBeVisible();
+  expect(posts[1]).toEqual([`bans/${placement}/operations/revoke`, {}]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await queue.getByRole("button", { name: "Manage bans" }).click();
+  await expect(dialog.getByRole("button", { name: "Ban peer", exact: true })).toBeDisabled();
+  await expect(dialog.getByText("192.0.2.11")).toBeVisible();
+  await dialog.getByRole("button", { name: "Ban IPv4", exact: true }).click();
+  await expect.poll(() => posts[2]).toEqual(["upload-queue/12345678-1234-4234-8234-123456789abd/operations/ban", { scope: "ipv4" }]);
 });
 
 test("keeps catalog progress live while the dashboard snapshot is busy", async ({ page }) => {
@@ -585,7 +824,17 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   await searchPanel.locator("select").nth(1).selectOption("arc");
   await expect(searchPanel.getByRole("group", { name: "Advanced search filters" })).toBeVisible();
   await searchPanel.getByPlaceholder("Extension").fill(" zip ");
-  await searchPanel.getByPlaceholder("Minimum complete sources").fill("2");
+  const minimumComplete = searchPanel.getByPlaceholder("Minimum complete sources");
+  await expect(minimumComplete).toBeDisabled();
+  const searchMethod = searchPanel.getByRole("combobox", { name: "Search method" });
+  await searchMethod.selectOption("automatic");
+  await minimumComplete.fill("2");
+  await searchMethod.selectOption("kad");
+  await expect(searchPanel.getByText(/Kad does not report complete sources/)).toBeVisible();
+  await expect(startSearch).toBeDisabled();
+  await searchMethod.selectOption("automatic");
+  await expect(minimumComplete).toHaveValue("2");
+  await expect(searchPanel.getByText(/Automatic search will use eD2K servers/)).toBeVisible();
   await searchPanel.getByPlaceholder("Minimum bitrate (kbps)").fill("192");
   await searchPanel.getByPlaceholder("Minimum length (seconds)").fill("180");
   await searchPanel.getByPlaceholder("Codec").fill(" deflate ");
@@ -602,7 +851,7 @@ test("search create form uses REST-native type tokens", async ({ page }) => {
   expect(searchPost).toBeDefined();
   expect(JSON.parse(searchPost?.body ?? "{}")).toEqual({
     query: "alpha beta",
-    method: "kad",
+    method: "automatic",
     type: "arc",
     extension: "zip",
     minCompleteSources: 2,
@@ -679,7 +928,7 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   const state: any = mockSnapshotFixture();
   state.status.servers = { connected: false, connecting: false, currentServer: null, ed2kIdState: "unknown", serverCount: 0 };
   let serverRows: any[] = [];
-  state.kad = { enabled: true, running: false, connected: false, firewalled: null, contactCount: 0 };
+  state.kad = { ...state.kad, running: false, connected: false, firewallState: "unknown", contactCount: 0, bootstrapProgress: 0 };
   state.searches = [{
     id: "1",
     parentSearchId: null,
@@ -737,14 +986,14 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
       record();
       state.status.servers = { connected: true, connecting: false, currentServer: serverRows[0], ed2kIdState: "low", serverCount: 1 };
       serverRows[0].connected = true;
-      await fulfill({ running: true, connected: true, firewalled: true });
+      await fulfill({ ...state.status.servers, operationQueued: true });
       return;
     }
     if (method === "POST" && path === "servers/1/operations/connect") {
       record();
       state.status.servers = { connected: true, connecting: false, currentServer: serverRows[0], ed2kIdState: "low", serverCount: 1 };
       serverRows[0].connected = true;
-      await fulfill({ running: true, connected: true, firewalled: true });
+      await fulfill({ ...state.status.servers, operationQueued: true });
       return;
     }
     if (method === "POST" && path === "servers/operations/disconnect") {
@@ -762,13 +1011,13 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
     }
     if (method === "POST" && path === "kad/operations/start") {
       record();
-      state.kad = { ...state.kad, running: true, connected: true, firewalled: false };
+      state.kad = { ...state.kad, running: true, connected: true, firewallState: "open", bootstrapProgress: 1 };
       await fulfill(state.kad);
       return;
     }
     if (method === "POST" && path === "kad/operations/stop") {
       record();
-      state.kad = { ...state.kad, running: false, connected: false, firewalled: null };
+      state.kad = { ...state.kad, running: false, connected: false, firewallState: "unknown", bootstrapProgress: 0 };
       await fulfill(state.kad);
       return;
     }
@@ -892,17 +1141,19 @@ test("runs the complete server, Kad, search, download, and reconnect workflow", 
   await page.getByRole("link", { name: "Servers" }).click();
   const serversPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Servers" }) });
   await expect(serversPanel.getByText(/Server network: Disconnected/)).toBeVisible();
-  await serversPanel.getByRole("button", { name: "Import" }).click();
+  await serversPanel.getByRole("button", { name: "Import", exact: true }).click();
   await expect(page.getByText("server.met imported; the server list is ready")).toBeVisible();
   await serversPanel.locator("tbody tr", { hasText: "192.0.2.10:4661" }).getByTitle("Connect").click();
   await expect(serversPanel.getByText(/Server network: LowID/)).toBeVisible();
+  await expect(serversPanel.getByText(/advertised TCP port in Settings/)).toBeVisible();
+  await expect(serversPanel.getByText(/Enable UPnP/)).toHaveCount(0);
   await expect(page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Servers" })).toHaveAccessibleDescription("LowID");
 
   await page.getByRole("link", { name: "Kad", exact: true }).click();
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
   await expect(kadPanel.getByText(/Kad network: Stopped/)).toBeVisible();
-  await kadPanel.getByRole("button", { name: "Import" }).click();
-  await expect(page.getByText("Kad contacts saved in your profile database")).toBeVisible();
+  await kadPanel.getByRole("button", { name: "Import", exact: true }).click();
+  await expect(page.getByText("Kad list imported. Bootstrap-only hints last until the daemon restarts.")).toBeVisible();
   await kadPanel.getByRole("button", { name: "Start" }).click();
   await expect(kadPanel.getByText(/Kad network: Connected/)).toBeVisible();
 
@@ -1125,15 +1376,18 @@ test("transfer add form validates eD2K link batches", async ({ page }) => {
   expect(requests.filter((request) => request.method === "POST" && request.path === "downloads").length).toBe(initialTransferPosts);
 
   await linkInput.fill(validLink);
+  const stopped = transfersPanel.getByRole("checkbox", { name: "Stopped", exact: true });
+  expect(await stopped.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
   await expect(transfersPanel.getByText(invalidLinkError)).toHaveCount(0);
   await expect(transfersPanel.getByText("Add links accepts at most 100 eD2K links.")).toHaveCount(0);
   await addLinks.click();
-  await expect(page.getByText("Downloads queued")).toBeVisible();
+  await expect(page.getByRole("list", { name: "Link results" })).toContainText("Sample.bin");
   const transferPost = requests.find((request) => request.method === "POST" && request.path === "downloads");
   expect(transferPost).toBeDefined();
   expect(JSON.parse(transferPost?.body ?? "{}")).toEqual({
     source: { type: "ed2k-link", link: validLink },
     intent: "started",
+    category: null,
     redownload: false
   });
 });
@@ -1189,6 +1443,69 @@ test("section resource operation forms validate endpoint addresses and ports", a
   expect(JSON.parse(bootstrapPost?.body ?? "{}")).toEqual({ address: "203.0.113.10", port: 4672 });
 });
 
+test("Dashboard and Kad use the daemon UDP verdict and index counts", async ({ page }) => {
+  await page.route("**/api/v1/**", installMockApi([]));
+  await page.goto("/");
+  await expect(page.getByText("Kad UDP firewall", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("firewalled");
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
+  const panel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
+  await expect(panel.getByText("UDP firewall", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("firewalled");
+  await expect(panel.getByText("Keywords", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("427");
+  await expect(panel.getByText("Sources", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("189");
+
+  const snapshot = mockSnapshotFixture();
+  snapshot.kad = { ...snapshot.kad, blockedByVpnGuard: true, running: false, connected: false, firewallState: "unknown" };
+  await page.route("**/api/v1/snapshot**", (route) => route.fulfill({ json: { data: snapshot } }));
+  await page.reload();
+  await expect(panel.getByText(/Kad network: Waiting for VPN Guard/)).toBeVisible();
+  await expect(panel.getByText("UDP firewall", { exact: true }).locator("xpath=following-sibling::strong[1]")).toHaveText("unknown");
+});
+
+test("local discovery validates bytes and sends the selected file to its own endpoint", async ({ page }) => {
+  await page.route("**/api/v1/**", installMockApi([]));
+  for (const [section, name, path] of [
+    ["Servers", "server.met", "servers/operations/import-met-file"],
+    ["Kad", "nodes.dat", "kad/operations/import-nodes-file"]
+  ] as const) {
+    const received: Buffer[] = [];
+    const outcomes = [
+      { recordsRead: 0, recordsAccepted: 0, bootstrapOnly: false },
+      { recordsRead: 2, recordsAccepted: 0, bootstrapOnly: false },
+      { recordsRead: 3, recordsAccepted: 2, bootstrapOnly: name === "nodes.dat" },
+    ];
+    await page.route("**/api/v1/" + path, async (route) => {
+      const request = route.request();
+      expect(request.method()).toBe("POST");
+      expect(request.headers()["content-type"]).toBe("application/octet-stream");
+      received.push(request.postDataBuffer()!);
+      await route.fulfill({ json: { data: { ok: true, ...outcomes[received.length - 1] } } });
+    });
+    await page.goto("/");
+    await page.getByRole("link", { name: section, exact: true }).click();
+    const file = page.getByLabel("Local " + name, { exact: true });
+    const submit = page.getByRole("button", { name: "Import local file" });
+    await expect(submit).toBeDisabled();
+    const mimeType = "application/octet-stream";
+    await file.setInputFiles({ name, mimeType, buffer: Buffer.alloc(8193) });
+    await expect(file).toHaveAttribute("aria-invalid", "true");
+    await expect(submit).toBeDisabled();
+    const buffer = Buffer.from(name === "server.met" ? [0xe0, 0, 0, 0, 0] : [0, 0, 0, 0]);
+    await file.setInputFiles({ name, mimeType, buffer });
+    await submit.click();
+    await expect(page.getByText(/Empty list confirmed/)).toBeVisible();
+    await expect(file).toHaveValue("");
+    await expect(submit).toBeDisabled();
+    await file.setInputFiles({ name, mimeType, buffer });
+    await submit.click();
+    await expect(page.getByText(/read 2 records and accepted 0\. Choose another list/)).toBeVisible();
+    await file.setInputFiles({ name, mimeType, buffer });
+    await submit.click();
+    await expect(page.getByText(/read 3 records and accepted 2/)).toBeVisible();
+    await expect(page.getByText(/Kad will use these hints until restart/)).toHaveCount(name === "nodes.dat" ? 1 : 0);
+    expect(received).toEqual([buffer, buffer, buffer]);
+  }
+});
+
 test("section resource import forms validate HTTP URLs", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   await page.route("**/api/v1/**", installMockApi(requests));
@@ -1197,7 +1514,7 @@ test("section resource import forms validate HTTP URLs", async ({ page }) => {
 
   await page.getByRole("link", { name: "Servers" }).click();
   const serversPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Servers" }) });
-  const serverImportButton = serversPanel.getByRole("button", { name: "Import" });
+  const serverImportButton = serversPanel.getByRole("button", { name: "Import", exact: true });
   const initialServerImportPosts = requests.filter((request) => request.method === "POST" && request.path === "servers/operations/import-met-url").length;
   const urlImportError = "must start with http:// or https://, include a host, contain no whitespace or control characters, and be at most 2048 characters.";
   const serverUrlError = `server.met URL ${urlImportError}`;
@@ -1223,7 +1540,7 @@ test("section resource import forms validate HTTP URLs", async ({ page }) => {
 
   await page.getByRole("link", { name: "Kad", exact: true }).click();
   const kadPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Kad" }) });
-  const kadImportButton = kadPanel.getByRole("button", { name: "Import" });
+  const kadImportButton = kadPanel.getByRole("button", { name: "Import", exact: true });
   const initialKadImportPosts = requests.filter((request) => request.method === "POST" && request.path === "kad/operations/import-nodes-url").length;
   await expect(kadPanel.getByPlaceholder("nodes.dat URL")).toHaveValue("https://upd.emule-security.org/nodes.dat");
   await expect(kadImportButton).toBeEnabled();
@@ -1234,10 +1551,33 @@ test("section resource import forms validate HTTP URLs", async ({ page }) => {
   await kadPanel.getByPlaceholder("nodes.dat URL").fill("http://example.invalid/nodes.dat");
   await expect(kadPanel.getByText(kadUrlError)).toHaveCount(0);
   await kadImportButton.click();
-  await expect(page.getByText("Kad contacts saved in your profile database")).toBeVisible();
+  await expect(page.getByText("Kad list imported. Bootstrap-only hints last until the daemon restarts.")).toBeVisible();
   const kadImportPost = requests.find((request) => request.method === "POST" && request.path === "kad/operations/import-nodes-url");
   expect(kadImportPost).toBeDefined();
   expect(JSON.parse(kadImportPost?.body ?? "{}")).toEqual({ url: "http://example.invalid/nodes.dat" });
+});
+
+test("Kad reports a queued start and counts nodes beyond the first page", async ({ page }) => {
+  const snapshot = mockSnapshotFixture();
+  snapshot.kad = { ...snapshot.kad, running: false, connected: false, firewallState: "unknown" };
+  await page.route("**/api/v1/**", installMockApi([]));
+  await page.route("**/api/v1/snapshot**", (route) => route.fulfill({ json: { data: snapshot } }));
+  await page.route("**/api/v1/kad/operations/start", (route) =>
+    route.fulfill({ json: { data: { ...snapshot.kad, operationQueued: true } } }));
+  await page.route("**/api/v1/kad/nodes?*", (route) => {
+    const limit = Number(new URL(route.request().url()).searchParams.get("limit"));
+    const items = Array.from({ length: limit }, (_, i) => ({
+      nodeId: (i + 1).toString(16).padStart(32, "0"),
+      ip: "198.18." + Math.floor(i / 250) + "." + (1 + i % 250), udpPort: 4672, tcpPort: 4662,
+    }));
+    return route.fulfill({ json: { data: { items, total: 301, offset: 0, limit } } });
+  });
+  await page.goto("/");
+  await page.getByRole("link", { name: "Kad", exact: true }).click();
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await expect(page.getByText("Kad start queued.")).toBeVisible();
+  await page.getByRole("link", { name: "Network", exact: true }).click();
+  await expect(page.locator("section.metric").filter({ hasText: "Kad Nodes" }).locator("strong")).toHaveText("301");
 });
 
 test("Kad node dates display calendar seconds including epoch zero", async ({ page }) => {
@@ -1254,24 +1594,91 @@ test("Kad node dates display calendar seconds including epoch zero", async ({ pa
     const expected = await page.evaluate(time => new Date(time * 1000).toLocaleString(), seconds);
     await expect(page.getByRole("row").filter({ hasText: ip }).getByRole("cell").nth(7)).toHaveText(expected);
   }
+  const filter = page.getByPlaceholder("Filter Kad node, IP, host, state");
+  await filter.fill("192.0.2.11");
+  await expect(page.locator(".detail-split")).toContainText("112233445566778899aabbccddeeff00");
+  await filter.fill("192.0.2.12");
+  await expect(page.getByText("No matching Kad nodes.")).toBeVisible();
+  await expect(page.locator(".detail-split")).toHaveCount(0);
 });
 
-test("friends display nullable calendar seconds including epoch zero", async ({ page }) => {
-  await page.route("**/api/v1/**", installMockApi([]));
+test("Peers reads destinations only for an open browser and keeps stopped controls square", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  const mock = installMockApi(requests);
+  const peer = { id: "3", userHash: "aa".repeat(16), endpoint: "192.0.2.20:4662", friendName: null,
+    connected: true, browseAvailable: true, lastSeenAt: 100, lastAttemptAt: 120,
+    lastAttemptStatus: "complete", lastSuccessfulAt: 120 };
+  const file = { fileHash: "ab".repeat(16), displayName: "Peer sample.bin", sizeBytes: 12, directory: null };
+  await page.route("**/api/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    const meta = { apiVersion: "v1", nextCursor: null, hasMore: false };
+    if (path === "/api/v1/peers") return route.fulfill({ json: { data: [peer], meta } });
+    if (path === "/api/v1/peers/3/browse-snapshot") {
+      return route.fulfill({ json: { data: { savedAt: 120, files: [file], total: 1, offset: 0 }, meta } });
+    }
+    return mock(route);
+  });
+  await page.clock.install();
+  await page.goto("/friends");
+  const browse = page.getByRole("button", { name: "View saved files" });
+  await expect(browse).toBeVisible();
+  const reads = () => requests.filter(r => r.path === "categories").length;
+  expect(reads()).toBe(0);
+  await browse.click();
+  const destination = page.getByRole("combobox", { name: "Peer download destination" });
+  await expect(destination.getByRole("option", { name: "Download to Sample-Category" })).toHaveCount(1);
+  expect(reads()).toBe(1);
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const stopped = page.getByRole("checkbox", { name: "Add stopped" });
+    await expect(stopped).toBeVisible();
+    expect(await stopped.evaluate(box => box.clientWidth === box.clientHeight)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  }
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(destination).toHaveCount(0);
+  await page.clock.fastForward(10_000);
+  expect(reads()).toBe(1);
+});
+
+test("Known Clients skips Friends and category reads until needed and Friends shows epoch zero", async ({ page }) => {
+  const requests: RecordedApiRequest[] = [];
+  let reads = 0;
+  await page.route("**/api/v1/**", installMockApi(requests));
   await page.route("**/api/v1/friends", async route => {
+    reads++;
     await route.fulfill({ json: { data: { items: [
       { userHash: "00112233445566778899aabbccddeeff", name: "Epoch Peer", lastSeen: 0 },
       { userHash: "112233445566778899aabbccddeeff00", name: "Unknown Peer", lastSeen: null },
       { userHash: "2233445566778899aabbccddeeff0011", name: "Recent Peer", lastSeen: 1_800_000_000 },
     ] }, meta: { apiVersion: "v1" } } });
   });
+  await page.clock.install();
   await page.goto("/");
   await page.getByRole("link", { name: "Peers" }).click();
+  await expect(page.getByRole("heading", { name: "Known Clients" })).toBeVisible();
+  await page.clock.fastForward(10_000);
+  await page.clock.fastForward(10_000);
+  expect(reads).toBe(0);
+  expect(requests.filter(r => r.path === "categories")).toHaveLength(0);
   await page.getByRole("button", { name: "Friends", exact: true }).click();
+  await expect.poll(() => reads).toBe(1);
   for (const [name, seconds] of [["Epoch Peer", 0], ["Unknown Peer", null], ["Recent Peer", 1_800_000_000]] as const) {
     const expected = await page.evaluate(time => time == null ? "" : new Date(time * 1000).toLocaleString(), seconds);
     await expect(page.getByRole("row").filter({ hasText: name }).getByRole("cell").nth(3)).toHaveText(expected);
   }
+  const visibility = async (hidden: boolean) => page.evaluate(value => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await visibility(true);
+  await page.clock.fastForward(30_000);
+  expect(reads).toBe(1);
+  await visibility(false);
+  await expect.poll(() => reads).toBe(2);
+  await page.getByRole("button", { name: "Known Clients" }).click();
+  await page.clock.fastForward(10_000);
+  expect(reads).toBe(2);
 });
 
 test("friend create form validates hash and name", async ({ page }) => {
@@ -1368,12 +1775,13 @@ test("shared file metadata form validates rating and priority contract", async (
   await page.goto("/");
   await page.getByRole("link", { name: "Library" }).click();
   const metadataPanel = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "Metadata" }) });
-  await expect(metadataPanel.getByText("Published", { exact: true })).toBeVisible();
+  await expect(metadataPanel.getByText("Offered", { exact: true })).toBeVisible();
   await expect(metadataPanel.getByText("Partial", { exact: true })).toBeVisible();
   const epoch = await page.evaluate(() => new Date(0).toLocaleString());
   const success = await page.evaluate(() => new Date(1_700_000_000 * 1000).toLocaleString());
-  await expect(metadataPanel.locator("dd").filter({ hasText: "1/2 keywords" })).toHaveAttribute("title", `Last confirmed success: ${epoch}`);
-  await expect(metadataPanel.locator("dd").filter({ hasText: "Published" })).toHaveAttribute("title", `Sent to the connected server; eD2K servers do not acknowledge individual files. Last confirmed success: ${success}`);
+  await expect(metadataPanel.getByText(`Last successful publish · ${epoch}`, { exact: true })).toBeVisible();
+  await expect(metadataPanel.getByText(`Last offer · ${success}`, { exact: true })).toBeVisible();
+  await expect(metadataPanel.getByText(/eD2K servers do not acknowledge individual files/)).toBeVisible();
 
   await expect(metadataPanel.getByText("Publishing", { exact: true })).toBeVisible();
   await expect(metadataPanel.getByText("Shared Sample.bin")).toBeVisible();
@@ -1548,6 +1956,68 @@ test("library locations browse one cached copy page at a time", async ({ page })
   expect(new URLSearchParams(latest?.query ?? "").get("cursor")).toBe("location-next");
 });
 
+test("Settings guards document reload and canceled Forward without replacing the draft", async ({ page }) => {
+  await page.route("**/api/v1/**", installMockApi([]));
+  await page.goto("/settings");
+  const nickname = page.getByLabel("Nickname", { exact: true });
+  const logs = page.getByRole("navigation", { name: "Primary views" }).getByRole("link", { name: "Logs" });
+  await logs.click();
+  await page.goBack();
+  await page.getByLabel("Use default for Nickname").uncheck();
+  await nickname.fill("Unsaved nickname");
+
+  const beforeReload = page.waitForEvent("dialog");
+  await page.evaluate(() => { setTimeout(() => location.reload(), 0); });
+  const warning = await beforeReload;
+  expect(warning.type()).toBe("beforeunload");
+  await warning.dismiss();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+
+  const beforeForward = page.waitForEvent("dialog");
+  await page.evaluate(() => { setTimeout(() => history.forward(), 0); });
+  const leave = await beforeForward;
+  expect(leave.type()).toBe("confirm");
+  await leave.dismiss();
+  await expect(page).toHaveURL("/settings");
+  await expect(nickname).toBeFocused();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText("Settings saved", { exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL("/logs");
+  await page.goBack();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+  await page.reload();
+  await expect(nickname).toHaveValue("Unsaved nickname");
+});
+
+test("a rejected live Settings session clears private edits and the unload warning", async ({ page }) => {
+  const fallback = installMockApi([]);
+  let expired = false;
+  await page.route("**/api/v1/**", (route) => {
+    if (expired && new URL(route.request().url()).pathname === "/api/v1/snapshot") {
+      return route.fulfill({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "Session ended" } } });
+    }
+    return fallback(route);
+  });
+  await page.clock.install();
+  await page.goto("/settings");
+  const field = page.getByLabel("Nickname", { exact: true });
+  await page.getByLabel("Use default for Nickname").uncheck();
+  await field.fill("Private nickname");
+  expired = true;
+  await page.clock.fastForward(10_000);
+  await expect(page.getByRole("heading", { name: "Connect to the local daemon" })).toBeVisible();
+  await expect(field).toHaveCount(0);
+  expect(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
+  expect(await page.evaluate(() => sessionStorage.getItem("emulebb.webui.apiKey"))).toBeNull();
+  expired = false;
+  await page.getByPlaceholder("X-API-Key").fill("fixture");
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(field).toHaveValue("https://emulebb.org");
+  await expect(page.getByRole("button", { name: "Save", exact: true })).toBeDisabled();
+});
+
 test("settings preserve modes, exact revisions and application status", async ({ page }) => {
   const requests: RecordedApiRequest[] = [];
   await page.route("**/api/v1/**", installMockApi(requests));
@@ -1585,9 +2055,31 @@ test("settings preserve modes, exact revisions and application status", async ({
   expect(JSON.parse(reset.body ?? "{}")).toEqual({ expectedRevision: "9007199254740994", reset: ["storage.incomingDirectory"] });
   await expect(settingsPanel.getByText("Saved changes require a daemon restart.")).toHaveCount(0);
   const metricValue = (label: string) => page.locator(".metric").filter({ has: page.getByText(label, { exact: true }) }).locator("strong");
-  await settingsPanel.getByRole("button", { name: "Reload IP filter" }).click();
+  const filter = settingsPanel.locator('[data-settings-section="ipFilter"]');
+  await expect(filter.getByText(ipFilterStatus.path, { exact: true })).toBeVisible();
+  await expect(filter.getByText(ipFilterStatus.loadedSha256)).toBeVisible();
+  await expect(metricValue("Ranges")).toHaveText(String(ipFilterStatus.rangeCount));
+  await expect(metricValue("Level")).toHaveText(String(ipFilterStatus.level));
+  await settingsPanel.getByLabel("Use default for IP filter · File path").uncheck();
+  await settingsPanel.getByLabel("Not set for IP filter · File path").uncheck();
+  const nextPath = "C:\\Sample\\next-ipfilter.dat";
+  const filePath = settingsPanel.getByLabel("IP filter · File path", { exact: true });
+  await filePath.fill(nextPath);
+  await save.click();
+  await expect(filter.getByText(/Restart the daemon to apply saved IP filter changes/)).toBeVisible();
+  await filter.getByRole("button", { name: "Reload IP filter" }).click();
   await expect(page.getByText("IP filter reloaded")).toBeVisible();
-  expect(requests.some((request) => request.method === "POST" && request.path === "ip-filter/operations/reload")).toBe(true);
+  await expect(metricValue("Ranges")).toHaveText("42");
+  await expect(filter.getByText("ab".repeat(32))).toBeVisible();
+  await expect(filter.getByText(ipFilterStatus.path, { exact: true })).toBeVisible();
+  await expect(filePath).toHaveValue(nextPath);
+  expect(requests.filter((request) => request.path.startsWith("ip-filter")).map(({ method, path }) => [method, path])).toEqual([
+    ["GET", "ip-filter"], ["POST", "ip-filter/operations/reload"]
+  ]);
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 720 });
+  await expect.poll(() => filter.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+  if (viewport) await page.setViewportSize(viewport);
   await settingsPanel.getByRole("button", { name: "Refresh NAT" }).click();
   await expect(page.getByText("NAT refresh completed")).toBeVisible();
   expect(requests.some((request) => request.method === "POST" && request.path === "nat/operations/refresh")).toBe(true);

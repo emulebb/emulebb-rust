@@ -1,7 +1,7 @@
 use super::{
-    SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES, SERVER_TCP_FLAG_NEWTAGS,
-    SERVER_TCP_FLAG_RELATEDSEARCH, SERVER_TCP_FLAG_TCPOBFUSCATION, SERVER_TCP_FLAG_TYPETAGINTEGER,
-    SERVER_TCP_FLAG_UNICODE,
+    SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_FIREWALL_RECHECK, SERVER_TCP_FLAG_LARGEFILES,
+    SERVER_TCP_FLAG_NEWTAGS, SERVER_TCP_FLAG_RELATEDSEARCH, SERVER_TCP_FLAG_TCPOBFUSCATION,
+    SERVER_TCP_FLAG_TYPETAGINTEGER, SERVER_TCP_FLAG_UNICODE,
 };
 
 pub(super) fn format_server_flags(flags: u32) -> String {
@@ -26,6 +26,9 @@ pub(super) fn format_server_flags(flags: u32) -> String {
     }
     if flags & SERVER_TCP_FLAG_TCPOBFUSCATION != 0 {
         enabled.push("tcp_obfuscation");
+    }
+    if flags & SERVER_TCP_FLAG_FIREWALL_RECHECK != 0 {
+        enabled.push("firewall_recheck");
     }
     if enabled.is_empty() {
         format!("0x{flags:08X}")

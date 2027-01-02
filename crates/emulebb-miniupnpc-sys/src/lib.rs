@@ -68,6 +68,60 @@ pub struct IGDdatas {
     pub tmp: IGDdatas_service,
 }
 
+// WHY: Check both sides of the ABI at compile time, including cross builds where
+// target probes cannot run. Keep these expectations paired with src/layout.c.
+const _: () = {
+    use std::mem::offset_of;
+
+    const PTR_BYTES: usize = size_of::<*mut c_char>();
+
+    const fn width<T, F>(_: fn(&T) -> &F) -> usize {
+        size_of::<F>()
+    }
+
+    macro_rules! field {
+        ($ty:ty, $name:ident, $offset:expr, $bytes:expr) => {
+            assert!(offset_of!($ty, $name) == $offset);
+            assert!(width(|s: &$ty| &s.$name) == $bytes);
+        };
+    }
+
+    // Only the fixed prefix is borrowed. C allocates and frees the trailing buffer.
+    assert!(align_of::<UPNPDev>() == PTR_BYTES);
+    field!(UPNPDev, pNext, 0, PTR_BYTES);
+    field!(UPNPDev, descURL, PTR_BYTES, PTR_BYTES);
+    field!(UPNPDev, st, 2 * PTR_BYTES, PTR_BYTES);
+    field!(UPNPDev, usn, 3 * PTR_BYTES, PTR_BYTES);
+    field!(UPNPDev, scope_id, 4 * PTR_BYTES, 4);
+
+    assert!(size_of::<UPNPUrls>() == 5 * PTR_BYTES);
+    assert!(align_of::<UPNPUrls>() == PTR_BYTES);
+    field!(UPNPUrls, controlURL, 0, PTR_BYTES);
+    field!(UPNPUrls, ipcondescURL, PTR_BYTES, PTR_BYTES);
+    field!(UPNPUrls, controlURL_CIF, 2 * PTR_BYTES, PTR_BYTES);
+    field!(UPNPUrls, controlURL_6FC, 3 * PTR_BYTES, PTR_BYTES);
+    field!(UPNPUrls, rootdescURL, 4 * PTR_BYTES, PTR_BYTES);
+
+    assert!(size_of::<IGDdatas_service>() == 512);
+    assert!(align_of::<IGDdatas_service>() == 1);
+    field!(IGDdatas_service, controlurl, 0, 128);
+    field!(IGDdatas_service, eventsuburl, 128, 128);
+    field!(IGDdatas_service, scpdurl, 256, 128);
+    field!(IGDdatas_service, servicetype, 384, 128);
+
+    assert!(size_of::<IGDdatas>() == 2948);
+    assert!(align_of::<IGDdatas>() == 4);
+    field!(IGDdatas, cureltname, 0, 128);
+    field!(IGDdatas, urlbase, 128, 128);
+    field!(IGDdatas, presentationurl, 256, 128);
+    field!(IGDdatas, level, 384, 4);
+    field!(IGDdatas, cif, 388, 512);
+    field!(IGDdatas, first, 900, 512);
+    field!(IGDdatas, second, 1412, 512);
+    field!(IGDdatas, ipv6fc, 1924, 512);
+    field!(IGDdatas, tmp, 2436, 512);
+};
+
 unsafe extern "C" {
     pub fn upnpDiscover(
         delay: c_int,
@@ -125,6 +179,19 @@ unsafe extern "C" {
         proto: *const c_char,
         remoteHost: *const c_char,
         leaseDuration: *const c_char,
+    ) -> c_int;
+
+    pub fn UPNP_AddAnyPortMapping(
+        controlURL: *const c_char,
+        servicetype: *const c_char,
+        extPort: *const c_char,
+        inPort: *const c_char,
+        inClient: *const c_char,
+        desc: *const c_char,
+        proto: *const c_char,
+        remoteHost: *const c_char,
+        leaseDuration: *const c_char,
+        reservedPort: *mut c_char,
     ) -> c_int;
 
     pub fn UPNP_DeletePortMapping(

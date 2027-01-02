@@ -9,6 +9,7 @@ pub(in crate::ed2k_tcp) struct AcceptedFileProbeOptions<'a> {
     pub secure_ident: &'a Ed2kSecureIdent,
     pub runtime: &'a Ed2kTransferRuntime,
     pub dht: &'a emulebb_kad_dht::DhtNode,
+    pub upload: Option<(&'a mut PeerUploadFacet, &'a Ed2kPeerUploadContext)>,
     pub job_token: emulebb_metadata::JobToken,
     pub file_hash: Ed2kHash,
     pub file_size: u64,
@@ -30,6 +31,7 @@ pub(in crate::ed2k_tcp) enum AcceptedFileProbeOutcome {
 /// while this value is inspected or held for an admission decision.
 pub(in crate::ed2k_tcp) struct AcceptedFilePreparation {
     metadata: exchange::PreparedPeerMetadata,
+    pub(in crate::ed2k_tcp) useful: bool,
     _preparation: tokio::sync::OwnedSemaphorePermit,
 }
 impl AcceptedFilePreparation {
@@ -113,6 +115,7 @@ pub(in crate::ed2k_tcp) async fn probe_accepted_file(
             options.dispatcher,
             ProbeExchangeOptions {
                 peer_addr: options.peer_addr,
+                expected_user_hash: None,
                 file_hash: options.file_hash,
                 file_size: options.file_size,
                 verified_parts: &parts.verified_parts,
@@ -121,6 +124,7 @@ pub(in crate::ed2k_tcp) async fn probe_accepted_file(
                 secure_ident: options.secure_ident,
                 runtime: options.runtime,
                 parts: part_count,
+                upload: options.upload,
                 accepted_callback_dht: Some(options.dht),
             },
             state,
@@ -141,7 +145,17 @@ pub(in crate::ed2k_tcp) async fn probe_accepted_file(
             AcceptedFileProbeOutcome::FileNotFound(connection)
         }
         ProbeExchangeOutcome::Available(metadata) => {
+            let available = &metadata.availability.available_parts;
+            anyhow::ensure!(
+                available.len() == parts.verified_parts.len(),
+                "invalid callback availability geometry"
+            );
+            let useful = available
+                .iter()
+                .zip(&parts.verified_parts)
+                .any(|(offered, verified)| *offered && !*verified);
             AcceptedFileProbeOutcome::Available(Box::new(AcceptedFilePreparation {
+                useful,
                 metadata: *metadata,
                 _preparation: preparation,
             }))

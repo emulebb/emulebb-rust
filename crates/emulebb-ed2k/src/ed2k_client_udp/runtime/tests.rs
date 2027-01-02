@@ -1,22 +1,9 @@
+use super::super::service::TransferReaskInfo;
 use super::*;
+use crate::ed2k_transfer::test_support::admit_protocol_job as admitted_job;
 use crate::reachability::{ReachabilityRuntimeAuthority, ReachabilityRuntimeLease};
 
-fn admitted_job(hash: Ed2kHash) -> (emulebb_metadata::MetadataStore, emulebb_metadata::JobToken) {
-    let store = emulebb_metadata::MetadataStore::in_memory().unwrap();
-    let token = store
-        .admit_download_job(&emulebb_metadata::DownloadJobRequest {
-            file_hash: hash.to_string(),
-            display_name: "reask.bin".to_owned(),
-            expected_size_bytes: Some(16),
-            category_id: None,
-            intent: emulebb_metadata::DownloadIntent::Started,
-            piece_size: crate::ed2k_transfer::ED2K_PART_SIZE,
-        })
-        .unwrap()
-        .job
-        .token;
-    (store, token)
-}
+mod buddy_waiter;
 
 fn service() -> (ReaskService, ReachabilityRuntimeLease) {
     let authority = ReachabilityRuntimeAuthority::new();
@@ -64,7 +51,7 @@ async fn retirement_receipt_removes_only_its_execution_sources_and_reply_gates()
     assert!(!svc.mark_reask_sent(old_endpoint, None, now));
     assert_eq!(svc.source_token(next_endpoint), Some(next));
     assert!(
-        matches!(rx.try_recv(), Ok(ReaskEvent::SourceReleased { job_token, endpoint }) if job_token == old && endpoint == (old_endpoint.0, 4662))
+        matches!(rx.try_recv(), Ok(ReaskEvent::SourceReleased { job_token, endpoint, .. }) if job_token == old && endpoint == (old_endpoint.0, 4662))
     );
     assert!(rx.try_recv().is_err());
     let (completed, completion) = oneshot::channel();
@@ -332,21 +319,177 @@ async fn local_firewall_gate_blocks_buddy_reask_until_reachability_opens() {
     assert!(pending.send.is_empty());
 }
 
-#[tokio::test]
-async fn replaced_buddy_answer_command_sends_no_udp_response() {
+async fn reask_test_node() -> DhtNode {
     use emulebb_kad_dht::DhtConfig;
     use emulebb_kad_proto::NodeId;
-    use tokio::net::UdpSocket;
 
     let bind_ip = crate::test_bind_ip();
-    let dht = DhtNode::new(DhtConfig {
+    DhtNode::new(DhtConfig {
         bind_addr: Some(SocketAddr::from((bind_ip, 0))),
         node_id: NodeId::from_bytes([0x21; 16]),
         udp_key: 0x1122_3344,
         ..DhtConfig::default()
     })
     .await
-    .unwrap();
+    .unwrap()
+}
+
+// aMule's KadBuddyLifecycleIntegrationTest sends a zero-file reask with
+// a 0xA0 envelope. Enter through client UDP, including the stock Buddy ID
+// conversion, and inspect the actual held connection's outbound frame.
+#[tokio::test]
+async fn buddy_rendezvous_reaches_the_committed_connection() {
+    use crate::buddy_socket::ExpectedInboundBuddy;
+    use emulebb_kad_proto::NodeId;
+
+    let (mut svc, _lease) = service();
+    let (events, _replies) = reask_event_channel();
+    let dht = reask_test_node().await;
+    let root = tempfile::tempdir().unwrap();
+    let transfers = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let registry = BuddySocketRegistry::new();
+    let id = ExpectedInboundBuddy {
+        ip: Ipv4Addr::new(192, 0, 2, 17),
+        buddy_id: NodeId::from_bytes(*b"0123456789abcdef"),
+        user_hash: [0x72; 16],
+    };
+    assert!(
+        registry
+            .reserve_served_client(
+                &emulebb_kad_proto::FindBuddyReq {
+                    buddy_id: id.buddy_id,
+                    client_hash: emulebb_kad_proto::Ed2kHash::from_bytes(id.user_hash),
+                    tcp_port: 4662,
+                    connect_options: None,
+                    extensions: Vec::new()
+                },
+                std::net::SocketAddrV4::new(id.ip, 4672),
+                Some(0),
+                &IpFilter::default(),
+                &transfers,
+                || crate::buddy_socket::BuddyEligibility::Current
+            )
+            .unwrap()
+            .commit()
+    );
+    let peer = transfers.track_peer_endpoint(SocketAddr::from((id.ip, 4662)));
+    let mut link = registry
+        .attach_expected(&peer, id.user_hash, tokio::time::Instant::now())
+        .unwrap();
+
+    let mut request = vec![0xc5, 0x94];
+    request.extend_from_slice(b"32107654ba98fedc");
+    request.extend_from_slice(&[0; 16]);
+    request.push(0xa0);
+    request.extend_from_slice(&[0x53; 16]);
+    request.push(0x40);
+    request.extend_from_slice(&[0x64; 16]);
+    request.extend_from_slice(&[198, 51, 100, 7, 0x34, 0x12, 2]);
+    request.extend_from_slice(&[0x7e, 1, 0x65]);
+    let from = "198.51.100.7:4672".parse().unwrap();
+    handle_inbound_datagram(
+        &mut svc,
+        &dht,
+        &transfers,
+        &events,
+        &IpFilter::default(),
+        &registry,
+        &PortTestRegistry::new(),
+        true,
+        [0x10; 16],
+        4,
+        [203, 0, 113, 9],
+        &request,
+        from,
+    )
+    .await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), link.next_relay())
+        .await
+        .unwrap()
+        .unwrap();
+    // opcode + observed endpoint + 16 zero bytes + 34-byte core + tail + TLV
+    assert_eq!(
+        &frame[..12],
+        &[0xc5, 67, 0, 0, 0, 0x9a, 198, 51, 100, 7, 0x40, 0x12]
+    );
+    assert_eq!(&frame[12..62], &request[18..68]);
+    // The documentation address stays as the observed UDP source only.
+    // Never hand it back as a globally routable third-party endpoint.
+    assert_eq!(&frame[62..68], &[0; 6]);
+    assert_eq!(&frame[68..], &request[74..]);
+    let counters = registry.serving_status(&transfers, true);
+    assert_eq!(counters.reasks, 0);
+    assert_eq!(counters.rendezvous.queued, 1);
+    assert_eq!(counters.rendezvous.written, 0);
+    assert_eq!(counters.rendezvous.hints, 0);
+
+    // The same authoritative path must work after the existing UDP
+    // deobfuscator, and keep the independent 0xAD supplement opaque.
+    let source = "198.51.100.8:4672".parse().unwrap();
+    let wrapped = crate::ed2k_client_udp_obfuscation::obfuscate_client_udp(
+        &[0x10; 16],
+        [198, 51, 100, 8],
+        &request,
+    );
+    let mut companion = request[..35].to_vec();
+    companion[34] = 0xad;
+    companion.extend_from_slice(&[0x65; 16]);
+    companion.push(3);
+    let filter = IpFilter::default();
+    let port_test = PortTestRegistry::new();
+    for (payload, enabled) in [
+        (&request[..36], true),
+        (&wrapped[..], false),
+        (&wrapped[..], true),
+        (&companion[..], true),
+    ] {
+        handle_inbound_datagram(
+            &mut svc,
+            &dht,
+            &transfers,
+            &events,
+            &filter,
+            &registry,
+            &port_test,
+            enabled,
+            [0x10; 16],
+            4,
+            [203, 0, 113, 9],
+            payload,
+            source,
+        )
+        .await;
+    }
+    let protected = tokio::time::timeout(Duration::from_secs(2), link.next_delivery())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(protected.requester().unwrap().obfuscated);
+    assert_eq!(&protected.bytes[12..], &frame[12..]);
+    let supplement = tokio::time::timeout(Duration::from_secs(2), link.next_delivery())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(supplement.requester().is_none());
+    assert_eq!(&supplement.bytes[12..], &companion[18..]);
+    let counts = registry.serving_status(&transfers, true);
+    assert_eq!(counts.reasks, 1);
+    assert_eq!(
+        (
+            counts.rendezvous.received,
+            counts.rendezvous.malformed,
+            counts.rendezvous.queued
+        ),
+        (3, 1, 2)
+    );
+}
+
+#[tokio::test]
+async fn replaced_buddy_answer_command_sends_no_udp_response() {
+    use tokio::net::UdpSocket;
+
+    let bind_ip = crate::test_bind_ip();
+    let dht = reask_test_node().await;
     let receiver = UdpSocket::bind((bind_ip, 0)).await.unwrap();
     let destination = receiver.local_addr().unwrap();
     let temp_dir = tempfile::tempdir().unwrap();
@@ -402,6 +545,9 @@ fn register_command_adds_a_source_and_remove_drops_it() {
             endpoint,
             tcp_port: lease_endpoint.1,
             udp_version: 4,
+            source_exchange: None,
+            last_tcp_file_request: None,
+            lease_id: None,
             initial_reask_delay: Duration::ZERO,
             user_hash: Some([0x55; 16]),
             should_crypt: true,
@@ -428,6 +574,7 @@ fn register_command_adds_a_source_and_remove_drops_it() {
         ReaskEvent::SourceReleased {
             job_token: released_token,
             endpoint: released,
+            ..
         } => {
             assert_eq!(released_token, job_token);
             assert_eq!(
@@ -455,6 +602,9 @@ fn register_command_respects_initial_reask_delay() {
             endpoint,
             tcp_port: 4662,
             udp_version: 4,
+            source_exchange: None,
+            last_tcp_file_request: None,
+            lease_id: None,
             initial_reask_delay: crate::ed2k_client_udp::FILE_REASK_TIME,
             user_hash: None,
             should_crypt: false,
@@ -474,7 +624,7 @@ fn register_command_respects_initial_reask_delay() {
     });
     assert!(out.send.is_empty());
 
-    let due = Instant::now() + crate::ed2k_client_udp::FILE_REASK_TIME + Duration::from_secs(1);
+    let due = Instant::now() + crate::ed2k_client_udp::FILE_REASK_TIME - Duration::from_secs(90);
     let out = svc.tick(due, Duration::from_secs(20), |_| TransferReaskInfo {
         file_size: None,
         part_status: None,
@@ -565,61 +715,6 @@ fn remove_command_for_unknown_endpoint_releases_no_lease() {
 }
 
 #[test]
-fn reengage_releases_lease_before_signalling_source_ready() {
-    let file_hash = Ed2kHash::from_bytes([0x33; 16]);
-    let lease_endpoint = (Ipv4Addr::new(198, 51, 100, 9), 4662);
-    let (_job_store, job_token) = admitted_job(file_hash);
-    let events = routed_reply_events(
-        job_token,
-        ReaskAction::UpdatedRank(REENGAGE_RANK_THRESHOLD),
-        file_hash,
-        lease_endpoint,
-        None,
-    );
-    assert_eq!(events.len(), 2);
-    match &events[0] {
-        ReaskEvent::SourceReleased {
-            job_token: released_token,
-            endpoint: released,
-        } => {
-            assert_eq!(*released_token, job_token);
-            assert_eq!(
-                *released, lease_endpoint,
-                "the release must carry the TCP lease key, not the UDP routing endpoint"
-            )
-        }
-        other => panic!("expected SourceReleased first, got {other:?}"),
-    }
-    match &events[1] {
-        ReaskEvent::SourceReady {
-            job_token: ready_token,
-            file_hash: ready,
-        } => {
-            assert_eq!(*ready_token, job_token);
-            assert_eq!(*ready, file_hash)
-        }
-        other => panic!("expected SourceReady second, got {other:?}"),
-    }
-}
-
-#[test]
-fn deep_rank_keeps_source_and_releases_no_lease() {
-    let file_hash = Ed2kHash::from_bytes([0x44; 16]);
-    let (_job_store, job_token) = admitted_job(file_hash);
-    let events = routed_reply_events(
-        job_token,
-        ReaskAction::UpdatedRank(REENGAGE_RANK_THRESHOLD + 1),
-        file_hash,
-        (Ipv4Addr::new(198, 51, 100, 10), 4662),
-        None,
-    );
-    assert!(
-        events.is_empty(),
-        "deep rank must keep reasking, lease held"
-    );
-}
-
-#[test]
 fn dropped_source_is_dead_listed_then_releases_its_lease() {
     // UDP FNF (oracle UDPReaskFNF, DownloadClient.cpp:1774-1795): the source is
     // dead-listed BEFORE its lease is released, so the 45-minute block gates
@@ -632,8 +727,10 @@ fn dropped_source_is_dead_listed_then_releases_its_lease() {
     let events = routed_reply_events(
         job_token,
         ReaskAction::DropSource,
+        false,
         hash,
         lease_endpoint,
+        Some(71),
         Some(source_user_hash),
     );
     assert_eq!(events.len(), 2);
@@ -643,6 +740,7 @@ fn dropped_source_is_dead_listed_then_releases_its_lease() {
             file_hash,
             source_tcp_endpoint,
             source_user_hash: dead_user_hash,
+            lease_id: Some(71),
         } => {
             assert_eq!(*dead_token, job_token);
             assert_eq!(*file_hash, hash);
@@ -655,6 +753,9 @@ fn dropped_source_is_dead_listed_then_releases_its_lease() {
         ReaskEvent::SourceReleased {
             job_token: released_token,
             endpoint: released,
+            lease_id: Some(71),
+            retry_tcp: None,
+            preferred_swap: None,
         } => {
             assert_eq!(*released_token, job_token);
             assert_eq!(
@@ -666,51 +767,517 @@ fn dropped_source_is_dead_listed_then_releases_its_lease() {
     }
 }
 
-#[test]
-fn retry_tcp_timeout_releases_held_lease() {
+fn direct_waiter(
+    job_token: emulebb_metadata::JobToken,
+    file_hash: Ed2kHash,
+    start: Instant,
+) -> ReaskDetachArgs {
+    ReaskDetachArgs {
+        job_token,
+        file_hash,
+        endpoint: (Ipv4Addr::new(198, 51, 100, 12), 4672),
+        tcp_port: 4662,
+        udp_version: 4,
+        last_tcp_file_request: Some(start),
+        source_exchange: None,
+        initial_reask_delay: crate::ed2k_client_udp::FILE_REASK_TIME,
+        lease_id: Some(73),
+        user_hash: None,
+        should_crypt: false,
+        low_id: false,
+        buddy_endpoint: None,
+        buddy_id: None,
+    }
+}
+
+#[tokio::test]
+async fn queued_grant_claim_serializes_with_expiry_and_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(dir.path()).unwrap();
+    let (mut service, _lease) = service();
+    let (handle, mut commands) = reask_command_channel();
+    handle.bind_incoming_grants(&runtime);
+    let (events, mut receiver) = reask_event_channel();
+    let file = Ed2kHash([31; 16]);
+    let (_store, token) = admitted_job(file);
+    let now = reask_now();
+    let mut args = direct_waiter(token, file, now);
+    args.user_hash = Some([7; 16]);
+    let endpoint = args.endpoint;
+    let tcp = (endpoint.0, args.tcp_port);
+    apply_reask_command(&mut service, &events, ReaskCommand::Register(args.clone()));
+    assert!(runtime.queued_grants.claim(tcp, [0; 16]).await.is_none());
+    for (addr, hash) in [((tcp.0, tcp.1 + 1), [7; 16]), (tcp, [8; 16])] {
+        let (claim, ()) = tokio::join!(runtime.queued_grants.claim(addr, hash), async {
+            apply_reask_command(&mut service, &events, commands.recv().await.unwrap());
+        });
+        assert!(claim.is_none());
+        assert!(service.source(endpoint).is_some());
+    }
+
+    // A deadline that claimed the lease first prohibits an inbound handoff.
+    let due = now + crate::ed2k_client_udp::FILE_REASK_TIME;
+    let out = service.tick(due, REASK_REPLY_TIMEOUT, reask_info);
+    assert_eq!(out.retry_tcp.len(), 1);
+    let (late, ()) = tokio::join!(runtime.queued_grants.claim(tcp, [7; 16]), async {
+        apply_reask_command(&mut service, &events, commands.recv().await.unwrap());
+    });
+    assert!(late.is_none());
+    args.lease_id = Some(74);
+    args.last_tcp_file_request = Some(due);
+    apply_reask_command(&mut service, &events, ReaskCommand::Register(args));
+    let (claimed, ()) = tokio::join!(runtime.queued_grants.claim(tcp, [7; 16]), async {
+        apply_reask_command(&mut service, &events, commands.recv().await.unwrap());
+    });
+    let claim = claimed.unwrap();
+    assert_eq!(claim.source.lease_id, Some(74));
+    assert_eq!(service.source_count(), 0);
+    let mut drain = std::pin::pin!(handle.retire_execution(token));
+    tokio::select! {
+        result = &mut drain => panic!("retired before command receipt: {result:?}"),
+        command = commands.recv() => apply_reask_command(&mut service, &events, command.unwrap()),
+    }
+    tokio::select! {
+        result = &mut drain => panic!("retired before listener drain: {result:?}"),
+        () = claim.stop.cancelled() => {}
+    }
+    assert!(receiver.try_recv().is_err());
+    drop(claim);
+    drain.await.unwrap();
+    assert!(
+        matches!(receiver.try_recv(), Ok(ReaskEvent::SourceReleased {
+        endpoint: addr, lease_id: Some(74), retry_tcp: None, ..
+    }) if addr == tcp)
+    );
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn queued_tcp_preference_is_direct_and_rechecks_alternate_file_and_peer_clocks() {
+    use crate::ed2k_transfer::{SourceExchangePlan, test_support::admit_download_job};
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(root.path()).unwrap();
+    let file = Ed2kHash([0xe3; 16]);
+    let alternate = Ed2kHash([0xe4; 16]);
+    let current = admit_download_job(&runtime, file, "current.bin".into(), 16);
+    let other = admit_download_job(&runtime, alternate, "other.bin".into(), 16);
+    runtime.ensure_job(&current).await.unwrap();
+    runtime.ensure_job(&other).await.unwrap();
+    for i in 1..=4 {
+        assert!(runtime.note_download_source_queue_rank(
+            current.token,
+            SocketAddr::from(([192, 0, 2, i], 4662)),
+            7
+        ));
+    }
     let (mut svc, _reachability) = service();
-    let (events, mut rx) = reask_event_channel();
-    let file_hash = Ed2kHash::from_bytes([0x66; 16]);
-    let (_job_store, job_token) = admitted_job(file_hash);
-    let endpoint = (Ipv4Addr::new(198, 51, 100, 12), 4672);
-    let lease_endpoint = (Ipv4Addr::new(198, 51, 100, 12), 4662);
+    let (events, _rx) = reask_event_channel();
+    let now = reask_now();
+    let mut waiter = direct_waiter(current.token, file, now);
+    let endpoint = waiter.endpoint;
+    waiter.source_exchange = Some(SourceExchangePlan {
+        total: 12,
+        alternate: Some((other.token, alternate, 1)),
+    });
+    apply_reask_command(&mut svc, &events, ReaskCommand::Register(waiter));
+    let mut source = svc.source(endpoint).unwrap().clone();
+    assert_eq!(
+        queued_tcp_preference(&source, &runtime, now),
+        Some(current.token)
+    );
+    source.low_id = true;
+    assert_eq!(queued_tcp_preference(&source, &runtime, now), None);
+    source.low_id = false;
+    runtime
+        .note_source_exchange_answer(current.token, now)
+        .await;
+    assert_eq!(
+        queued_tcp_preference(&source, &runtime, now),
+        Some(other.token)
+    );
+    // Asking for the preferred target does not spend a peer request. A
+    // subsequent real TCP request on that endpoint supersedes both choices.
+    let tcp = SocketAddr::from(source.lease_endpoint);
+    runtime
+        .reserve_source_exchange(other.token, tcp, None, 2, None, now)
+        .unwrap()
+        .sent(now);
+    assert_eq!(queued_tcp_preference(&source, &runtime, now), None);
+    source.tcp_eligible_at = None;
+    assert_eq!(
+        queued_tcp_preference(&source, &runtime, now + Duration::from_secs(41 * 60)),
+        None
+    );
+}
+
+fn reask_info(_: &Ed2kHash) -> TransferReaskInfo {
+    TransferReaskInfo::default()
+}
+
+#[test]
+fn changed_local_ipv4_skips_direct_reask_without_penalty_until_the_tcp_deadline() {
+    use crate::ed2k_client_udp::FILE_REASK_TIME;
+    let hash = Ed2kHash([0x88; 16]);
+    let (_store, token) = admitted_job(hash);
+    for last in [9, 10] {
+        let (mut svc, lease) = service();
+        let (events, _rx) = reask_event_channel();
+        let start = reask_now();
+        let request = direct_waiter(token, hash, start);
+        let endpoint = request.endpoint;
+        apply_reask_command(&mut svc, &events, ReaskCommand::Register(request));
+        lease
+            .writer()
+            .set_fallback_public_ip(Ipv4Addr::new(203, 0, 113, last));
+        let deadline = start + FILE_REASK_TIME;
+        let due = deadline - Duration::from_secs(90);
+        let refresh = svc.tick(due, REASK_REPLY_TIMEOUT, reask_info);
+        assert_eq!(refresh.send.len(), usize::from(last == 9));
+        assert!(refresh.retry_tcp.is_empty());
+        assert!(svc.due_file_hashes(due).is_empty());
+        let source = svc.source(endpoint).unwrap();
+        assert_eq!(source.tcp_eligible_at, Some(deadline));
+        assert_eq!((source.udp_total, source.udp_failed), (0, 0));
+        let retry = svc.tick(deadline, REASK_REPLY_TIMEOUT, reask_info);
+        assert!(retry.send.is_empty() && retry.timed_out.is_empty());
+        assert_eq!(retry.retry_tcp.len(), 1);
+        assert_eq!(retry.retry_tcp[0].lease_id, Some(73));
+        assert_eq!(svc.source_count(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_deadline_survives_admission_skips_local_failures_and_lost_packets() {
+    #[derive(Clone, Copy)]
+    enum Attempt {
+        NoSlot,
+        Firewalled,
+        LocalError,
+        Lost,
+        Late,
+    }
+    use Attempt::*;
+    for attempt in [NoSlot, Firewalled, LocalError, Lost, Late] {
+        let (mut svc, _reachability) = service();
+        let (events, mut rx) = reask_event_channel();
+        let file_hash = Ed2kHash::from_bytes([0x66; 16]);
+        let (_job_store, job_token) = admitted_job(file_hash);
+        let start = reask_now();
+        let waiter = direct_waiter(job_token, file_hash, start);
+        let endpoint = waiter.endpoint;
+        let deadline = start + crate::ed2k_client_udp::FILE_REASK_TIME;
+        tokio::time::advance(Duration::from_secs(90)).await;
+        apply_reask_command(&mut svc, &events, ReaskCommand::Register(waiter));
+        assert_eq!(
+            svc.source(endpoint).unwrap().tcp_eligible_at,
+            Some(deadline)
+        );
+        assert!(
+            svc.due_file_hashes(deadline - Duration::from_secs(120))
+                .is_empty()
+        );
+        let before = if matches!(attempt, Late) { 2 } else { 119 };
+        tokio::time::advance((deadline - Duration::from_secs(before)) - reask_now()).await;
+        assert_eq!(svc.due_file_hashes(reask_now()), [file_hash]);
+        let now = reask_now();
+        let out = svc.tick_paced(now, REASK_REPLY_TIMEOUT, |hash| {
+            (!matches!(attempt, NoSlot)).then(|| reask_info(hash))
+        });
+        assert_eq!(out.send.len(), usize::from(!matches!(attempt, NoSlot)));
+        match attempt {
+            NoSlot | Firewalled => {}
+            LocalError => assert!(
+                settle_reask_send(&mut svc, endpoint, None, Err("local refusal"), now).is_err()
+            ),
+            Lost | Late => {
+                assert!(settle_reask_send(&mut svc, endpoint, None, Ok::<(), ()>(()), now).unwrap())
+            }
+        }
+        tokio::time::advance(Duration::from_secs(before - 1)).await;
+        let out = svc.tick(reask_now(), REASK_REPLY_TIMEOUT, reask_info);
+        assert!(out.send.is_empty() && out.retry_tcp.is_empty());
+        let queued = svc.source(endpoint).unwrap();
+        assert_eq!(queued.udp_failed, u32::from(matches!(attempt, Lost)));
+        assert_eq!(queued.tcp_eligible_at, Some(deadline));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let reply = [0xc5, super::super::codec::OP_REASKACK, 0, 0, 1, 0];
+        if matches!(attempt, Late) {
+            assert!(matches!(
+                svc.handle_inbound(&reply, SocketAddr::from(endpoint), reask_now()),
+                ReaskInboundOutcome::Ignored(ReaskIgnoredReason::UnsolicitedReply)
+            ));
+        }
+        let out = svc.tick_paced(reask_now(), REASK_REPLY_TIMEOUT, |_| None);
+        assert_eq!(out.retry_tcp.len(), 1);
+        release_waiter(&events, &out.retry_tcp[0], true, None);
+        assert!(matches!(rx.try_recv(), Ok(ReaskEvent::SourceReleased {
+            job_token: token, endpoint: tcp, lease_id: Some(73), retry_tcp: Some(hash), preferred_swap: None,
+        }) if token == job_token && tcp == (endpoint.0, 4662) && hash == file_hash));
+        assert!(
+            svc.tick(reask_now(), REASK_REPLY_TIMEOUT, reask_info)
+                .retry_tcp
+                .is_empty()
+        );
+        assert_eq!(svc.source_count(), 0);
+        assert!(svc.source(endpoint).is_none() && rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_udp_losses_survive_tcp_handoffs_then_a_quiet_route_recovers() {
+    let (mut svc, _reachability) = service();
+    let (events, _rx) = reask_event_channel();
+    let hash = Ed2kHash::from_bytes([0x69; 16]);
+    let (_job_store, token) = admitted_job(hash);
+    let interval = crate::ed2k_client_udp::FILE_REASK_TIME;
+    for cycle in 0..7u32 {
+        let start = reask_now();
+        let waiter = direct_waiter(token, hash, start);
+        let endpoint = waiter.endpoint;
+        apply_reask_command(&mut svc, &events, ReaskCommand::Register(waiter));
+        let source = svc.source(endpoint).unwrap();
+        let suppressed = matches!(cycle, 4 | 5);
+        assert_eq!(source.fallback_tcp_only, suppressed);
+        assert_eq!(source.udp_failed, if cycle >= 6 { 0 } else { cycle.min(4) });
+        tokio::time::advance(interval - Duration::from_secs(119)).await;
+        let out = svc.tick(reask_now(), REASK_REPLY_TIMEOUT, reask_info);
+        assert_eq!(out.send.len(), usize::from(!suppressed));
+        if !suppressed {
+            assert!(svc.mark_reask_sent(endpoint, None, reask_now()));
+        }
+        tokio::time::advance(Duration::from_secs(119)).await;
+        let out = svc.tick(reask_now(), REASK_REPLY_TIMEOUT, reask_info);
+        assert_eq!(out.retry_tcp.len(), 1);
+        assert_eq!(out.retry_tcp[0].tcp_eligible_at, Some(start + interval));
+        if cycle == 3 {
+            for changed in [0, 1, 2] {
+                let mut alternate = out.retry_tcp[0].clone();
+                alternate.udp_failed = 0;
+                alternate.udp_total = 0;
+                alternate.fallback_tcp_only = false;
+                match changed {
+                    0 => alternate.user_hash = Some([3; 16]),
+                    1 => alternate.lease_endpoint.1 += 1,
+                    _ => alternate.endpoint.1 += 1,
+                }
+                svc.restore_direct_history(&mut alternate, reask_now());
+                assert_eq!(alternate.udp_failed, 0);
+            }
+        }
+    }
+    svc.retire_execution(token, |_| panic!("already handed off"));
     apply_reask_command(
         &mut svc,
         &events,
-        ReaskCommand::Register(ReaskDetachArgs {
-            job_token,
-            file_hash,
-            endpoint,
-            tcp_port: lease_endpoint.1,
-            udp_version: 4,
-            initial_reask_delay: Duration::ZERO,
-            user_hash: None,
-            should_crypt: false,
-            low_id: false,
-            buddy_endpoint: None,
-            buddy_id: None,
-        }),
+        ReaskCommand::Register(direct_waiter(token, hash, reask_now())),
     );
-    // remove_source hands back the TCP lease key the release event must carry.
     assert_eq!(
-        svc.remove_source(endpoint.0, endpoint.1),
-        Some((job_token, lease_endpoint))
+        svc.source((Ipv4Addr::new(198, 51, 100, 12), 4672))
+            .unwrap()
+            .udp_failed,
+        0
     );
-    let _ = events.send(ReaskEvent::SourceReleased {
-        job_token,
-        endpoint: lease_endpoint,
-    });
-    match rx.try_recv().expect("a SourceReleased event") {
-        ReaskEvent::SourceReleased {
-            job_token: released_token,
-            endpoint: released,
-        } => {
-            assert_eq!(released_token, job_token);
-            assert_eq!(released, lease_endpoint);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_grant_ranks_renew_the_direct_deadline_then_retry_once_without_a_grant() {
+    use crate::ed2k_client_udp::FILE_REASK_TIME;
+    let dht = reask_test_node().await;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Ed2kTransferRuntime::load_or_create(dir.path()).unwrap();
+    let hash = Ed2kHash::from_bytes([0x65; 16]);
+    let (_store, job_token) = admitted_job(hash);
+    let firewall = resolve_tcp_firewall_verdict(false, None, false, None);
+    for rank in [0, 1, 4, 5] {
+        let (mut svc, _reachability) = service();
+        let (events, mut rx) = reask_event_channel();
+        let start = reask_now();
+        let mut waiter = direct_waiter(job_token, hash, start);
+        waiter.user_hash = Some([0x42; 16]);
+        let udp = waiter.endpoint;
+        apply_reask_command(&mut svc, &events, ReaskCommand::Register(waiter));
+        let mut deadline = start + FILE_REASK_TIME;
+        // Deliver the second rank one second before TCP eligibility. It
+        // must retire the old deadline even at the front of the queue.
+        for lead_seconds in [90, 3] {
+            let sent = deadline - Duration::from_secs(lead_seconds);
+            tokio::time::advance(sent - reask_now()).await;
+            let out = svc.tick(reask_now(), REASK_REPLY_TIMEOUT, reask_info);
+            assert_eq!(out.send.len(), 1);
+            assert!(out.retry_tcp.is_empty());
+            assert!(svc.mark_reask_sent(udp, None, reask_now()));
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let received = reask_now();
+            assert_eq!(deadline - received, Duration::from_secs(lead_seconds - 2));
+            deliver_rank_ack(&mut svc, &dht, &runtime, &events, [0x10; 16], udp, rank).await;
+            assert!(rx.try_recv().is_err(), "early TCP retry for rank {rank}");
+            let source = svc.source(udp).unwrap();
+            assert_eq!(source.last_rank, Some(rank));
+            assert!(!source.remote_queue_full);
+            assert_eq!(source.tcp_eligible_at, Some(received + FILE_REASK_TIME));
+            tokio::time::advance(deadline - reask_now()).await;
+            drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+            assert!(rx.try_recv().is_err());
+            deadline = received + FILE_REASK_TIME;
         }
-        other => panic!("expected SourceReleased, got {other:?}"),
+        // A missed grant and no eligible UDP slot still have a TCP deadline.
+        tokio::time::advance(deadline - Duration::from_secs(90) - reask_now()).await;
+        let suppressed = svc.tick_paced(reask_now(), REASK_REPLY_TIMEOUT, |_| None);
+        assert!(suppressed.send.is_empty() && suppressed.retry_tcp.is_empty());
+        tokio::time::advance(deadline - Duration::from_secs(1) - reask_now()).await;
+        drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+        assert!(rx.try_recv().is_err(), "premature fallback for rank {rank}");
+        assert_eq!(svc.source(udp).unwrap().tcp_eligible_at, Some(deadline));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+        assert!(matches!(rx.try_recv(), Ok(ReaskEvent::SourceReleased {
+            job_token: token, endpoint, lease_id: Some(73), retry_tcp: Some(file), preferred_swap: None,
+        }) if token == job_token && endpoint == (udp.0, 4662) && file == hash));
+        drive_reask_tick(&mut svc, &dht, &runtime, &events, firewall).await;
+        assert!(svc.source(udp).is_none() && rx.try_recv().is_err());
+        println!(
+            "rank {rank}: two ACKs, one retry after {:?}, no duplicate",
+            deadline - start
+        );
     }
-    assert_eq!(svc.remove_source(endpoint.0, endpoint.1), None);
+}
+
+#[test]
+fn timely_ack_owns_the_next_deadline_and_duplicate_registration_cannot_steal_it() {
+    let (mut svc, _reachability) = service();
+    let (events, mut rx) = reask_event_channel();
+    let hash = Ed2kHash::from_bytes([0x67; 16]);
+    let (_store, token) = admitted_job(hash);
+    let start = reask_now();
+    let waiter = direct_waiter(token, hash, start);
+    let endpoint = waiter.endpoint;
+    let deadline = start + crate::ed2k_client_udp::FILE_REASK_TIME;
+    apply_reask_command(&mut svc, &events, ReaskCommand::Register(waiter.clone()));
+    let sent = deadline - Duration::from_secs(90);
+    assert_eq!(
+        svc.tick(sent, REASK_REPLY_TIMEOUT, reask_info).send.len(),
+        1
+    );
+    assert!(svc.mark_reask_sent(endpoint, None, sent));
+    // A new Kad observation can name this same UDP endpoint via a Buddy.
+    // It has no direct lease and must not displace the pending TCP waiter.
+    let buddy = ReaskDetachArgs {
+        low_id: true,
+        lease_id: None,
+        last_tcp_file_request: None,
+        initial_reask_delay: Duration::ZERO,
+        buddy_endpoint: Some((Ipv4Addr::new(192, 0, 2, 4), 4672)),
+        buddy_id: Some(*b"0123456789abcdef"),
+        ..waiter.clone()
+    };
+    apply_reask_command(&mut svc, &events, ReaskCommand::Register(buddy));
+    assert!(rx.try_recv().is_err());
+    let owner = svc.source(endpoint).unwrap();
+    assert!(!owner.low_id);
+    assert_eq!(owner.tcp_eligible_at, Some(deadline));
+    let mut conflicting = waiter;
+    conflicting.file_hash = Ed2kHash::from_bytes([0x77; 16]);
+    conflicting.lease_id = Some(74);
+    apply_reask_command(&mut svc, &events, ReaskCommand::Register(conflicting));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ReaskEvent::SourceReleased {
+            lease_id: Some(74),
+            retry_tcp: None,
+            ..
+        })
+    ));
+    let received = sent + Duration::from_secs(2);
+    let ack = [0xc5, super::super::codec::OP_REASKACK, 0, 0, 12, 0];
+    let from = SocketAddr::from(endpoint);
+    assert!(matches!(
+        svc.handle_inbound(&ack, from, received),
+        ReaskInboundOutcome::RoutedReply {
+            lease_id: Some(73),
+            action: ReaskAction::UpdatedRank(12),
+            ..
+        }
+    ));
+    assert!(
+        svc.tick(deadline, REASK_REPLY_TIMEOUT, reask_info)
+            .retry_tcp
+            .is_empty()
+    );
+    let next = received + crate::ed2k_client_udp::FILE_REASK_TIME;
+    assert_eq!(svc.source(endpoint).unwrap().tcp_eligible_at, Some(next));
+    assert!(matches!(
+        svc.handle_inbound(&ack, from, deadline),
+        ReaskInboundOutcome::Ignored(_)
+    ));
+    assert_eq!(svc.source(endpoint).unwrap().tcp_eligible_at, Some(next));
+    apply_reask_command(
+        &mut svc,
+        &events,
+        ReaskCommand::Remove {
+            job_token: token,
+            endpoint,
+        },
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ReaskEvent::SourceReleased {
+            lease_id: Some(73),
+            retry_tcp: None,
+            ..
+        })
+    ));
+    assert!(
+        svc.tick(next, REASK_REPLY_TIMEOUT, reask_info)
+            .retry_tcp
+            .is_empty()
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn refused_registration_keeps_lease_with_tcp_caller() {
+    let hash = Ed2kHash::from_bytes([0x68; 16]);
+    let (_store, token) = admitted_job(hash);
+    let waiter = direct_waiter(token, hash, reask_now());
+    let (handle, rx) = reask_command_channel();
+    let bound = handle.for_direct_lease(token, hash, (waiter.endpoint.0, 4662), 73);
+    let mut alternate = waiter.clone();
+    alternate.file_hash = Ed2kHash::from_bytes([0x79; 16]);
+    assert!(!bound.detach(alternate));
+    for _ in 0..REASK_COMMAND_CHANNEL_BOUND {
+        assert!(bound.detach(waiter.clone()));
+    }
+    assert!(!bound.detach(waiter.clone()));
+    drop(rx);
+    assert!(!bound.detach(waiter));
+}
+
+#[test]
+fn reflected_callback_never_schedules_a_tcp_return_to_our_identity() {
+    use crate::ed2k_client_udp::codec::OP_DIRECTCALLBACKREQ;
+    use crate::ed2k_client_udp_obfuscation::obfuscate_client_udp_with;
+    use crate::port_test::PortTestRegistry;
+
+    let requester = std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672);
+    let our_hash = [0x10; 16];
+    let mut plain = vec![0xc5, OP_DIRECTCALLBACKREQ];
+    plain.extend_from_slice(&4662_u16.to_le_bytes());
+    plain.extend_from_slice(&our_hash);
+    plain.push(0x01);
+    let keyed = obfuscate_client_udp_with(&our_hash, requester.ip().octets(), &plain, 0x1357, 0x40);
+    for datagram in [plain, keyed] {
+        let (events, mut rx) = reask_event_channel();
+        let disposition = handle_reask_disabled_datagram(
+            &events,
+            &PortTestRegistry::new(),
+            our_hash,
+            4,
+            &datagram,
+            requester.into(),
+        );
+        assert!(rx.try_recv().is_err(), "reflected an outgoing callback");
+        assert_eq!(disposition.0, ClientUdpDumpOutcome::Dropped);
+    }
 }
 
 #[test]
@@ -815,6 +1382,9 @@ fn detach_handle_register_is_received_as_a_command() {
         endpoint: (Ipv4Addr::new(10, 0, 0, 1), 5000),
         tcp_port: 4662,
         udp_version: 4,
+        source_exchange: None,
+        last_tcp_file_request: None,
+        lease_id: None,
         initial_reask_delay: Duration::ZERO,
         user_hash: None,
         should_crypt: false,
@@ -850,6 +1420,9 @@ async fn diagnostic_wake_is_ordered_after_normal_registration() {
         endpoint: (Ipv4Addr::new(10, 0, 0, 1), 5000),
         tcp_port: 4662,
         udp_version: 4,
+        source_exchange: None,
+        last_tcp_file_request: None,
+        lease_id: None,
         initial_reask_delay: Duration::ZERO,
         user_hash: Some([0x66; 16]),
         should_crypt: false,

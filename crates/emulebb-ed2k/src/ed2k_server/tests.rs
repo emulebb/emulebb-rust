@@ -9,8 +9,8 @@ use super::types::{ServerSessionActivation, ServerSessionContext};
 
 use super::{
     BackgroundServerSearchRequest, CT_EMULE_VERSION, CT_NAME, CT_SERVER_FLAGS,
-    CT_SERVER_UDPSEARCH_FLAGS, CT_VERSION, ConfiguredServerEntry, ED2K_FILETYPE_PROGRAM,
-    EDONKEY_VERSION, EMULE_ENCRYPTION_METHOD_OBFUSCATION, EMULE_TCP_CRYPT_MAGIC_REQUESTER,
+    CT_SERVER_UDPSEARCH_FLAGS, CT_VERSION, ConfiguredServerEntry, EDONKEY_VERSION,
+    EMULE_ENCRYPTION_METHOD_OBFUSCATION, EMULE_TCP_CRYPT_MAGIC_REQUESTER,
     EMULE_TCP_CRYPT_MAGIC_SERVER, EMULE_TCP_CRYPT_MAGIC_SYNC, EMULE_UDP_CRYPT_MAGIC_SERVER_CLIENT,
     EMULE_UDP_CRYPT_MAGIC_SYNC_SERVER, EMULE_VERSION_MAJOR, EMULE_VERSION_MINOR,
     EMULE_VERSION_UPDATE, Ed2kBackgroundKeywordSearchOutcome, Ed2kFoundSource, Ed2kHash,
@@ -24,12 +24,11 @@ use super::{
     OP_GLOBFOUNDSOURCES, OP_GLOBGETSOURCES, OP_GLOBGETSOURCES2, OP_GLOBSEARCHREQ,
     OP_GLOBSEARCHREQ2, OP_GLOBSEARCHREQ3, OP_GLOBSEARCHRES, OP_GLOBSERVSTATRES, OP_IDCHANGE,
     OP_LOGINREQUEST, OP_OFFERFILES, OP_PACKEDPROT, OP_QUERY_MORE_RESULT, OP_REJECT,
-    OP_SEARCHREQUEST, OP_SEARCHRESULT, OP_SERVERIDENT, OP_SERVERSTATUS,
-    PendingBackgroundServerSearch, ResolvedServerEntry, SERVER_OBFUSCATION_PRIME_BYTES,
-    SERVER_OBFUSCATION_PUBLIC_KEY_LEN, SERVER_TCP_FLAG_COMPRESSION, SERVER_TCP_FLAG_LARGEFILES,
-    SERVER_TCP_FLAG_TCPOBFUSCATION, SERVER_TCP_FLAG_TYPETAGINTEGER, SERVER_UDP_FLAG_EXT_GETFILES,
-    SERVER_UDP_FLAG_EXT_GETSOURCES, SERVER_UDP_FLAG_EXT_GETSOURCES2, SERVER_UDP_FLAG_LARGEFILES,
-    SERVER_UDP_FLAG_TCPOBFUSCATION, SERVER_UDP_FLAG_UDPOBFUSCATION,
+    OP_SEARCHREQUEST, OP_SEARCHRESULT, OP_SERVERIDENT, OP_SERVERSTATUS, ResolvedServerEntry,
+    SERVER_OBFUSCATION_PRIME_BYTES, SERVER_OBFUSCATION_PUBLIC_KEY_LEN, SERVER_TCP_FLAG_COMPRESSION,
+    SERVER_TCP_FLAG_LARGEFILES, SERVER_TCP_FLAG_TCPOBFUSCATION, SERVER_TCP_FLAG_TYPETAGINTEGER,
+    SERVER_UDP_FLAG_EXT_GETFILES, SERVER_UDP_FLAG_EXT_GETSOURCES, SERVER_UDP_FLAG_EXT_GETSOURCES2,
+    SERVER_UDP_FLAG_LARGEFILES, SERVER_UDP_FLAG_TCPOBFUSCATION, SERVER_UDP_FLAG_UDPOBFUSCATION,
     SOURCE_OBFUSCATION_USER_HASH_PRESENT, ST_DESCRIPTION, ST_HARDFILES, ST_SERVERNAME,
     ST_SOFTFILES, ServerSession, ServerSessionRole, ServerTransportMode, ServerUdpPacket,
     TAG_SHORT_NAME_MASK, TAGTYPE_STR1, TAGTYPE_STRING, TAGTYPE_UINT8, TAGTYPE_UINT16,
@@ -42,12 +41,12 @@ use super::{
     encode_packet, encode_search_request, encode_server_udp_crypt_ping, encode_server_udp_datagram,
     encode_source_request, encode_udp_search_request, encode_udp_source_request_batch,
     format_server_flags, handle_background_udp_packet, handle_server_packet, ipv4_from_client_id,
-    login_identity_for_server_transport, new_ed2k_server_search_channel,
-    offer_files_catalog_fingerprint, run_one_server_session, run_server_transport_attempts,
-    search_keyword_via_background_session, search_source_batch_via_background_session,
-    search_source_via_background_session, server_capabilities, server_opcode_allows_compression,
-    server_transport_attempts, server_udp_crypt_ping_endpoint, server_udp_endpoint,
-    should_use_server_obfuscation, source_request_opcode, validate_found_sources,
+    new_ed2k_server_search_channel, offer_files_catalog_fingerprint, run_one_server_session,
+    run_server_transport_attempts, search_keyword_via_background_session,
+    search_source_batch_via_background_session, search_source_via_background_session,
+    server_capabilities, server_opcode_allows_compression, server_transport_attempts,
+    server_udp_crypt_ping_endpoint, server_udp_endpoint, should_use_server_obfuscation,
+    source_request_opcode, validate_found_sources,
 };
 use crate::{
     NatManager,
@@ -208,6 +207,7 @@ fn test_server(obfuscation_port_tcp: u16, udp_flags: u32) -> ResolvedServerEntry
             soft_files: 0,
             hard_files: 0,
             priority: "normal".to_string(),
+            tried_tcp_obfuscation: false,
             static_server: false,
         },
         ip: Ipv4Addr::LOCALHOST,
@@ -231,6 +231,7 @@ fn test_udp_obfuscated_server() -> ResolvedServerEntry {
             soft_files: 0,
             hard_files: 0,
             priority: "normal".to_string(),
+            tried_tcp_obfuscation: false,
             static_server: false,
         },
         ip: Ipv4Addr::LOCALHOST,
@@ -316,6 +317,7 @@ async fn connected_id_change_fixture() -> (
     let reachability_authority = ReachabilityRuntimeAuthority::new();
     let context = ServerSessionContext {
         egress_route: crate::networking::EgressRoute::StrictInterface,
+        probes: Arc::default(),
         bind_ip: Ipv4Addr::LOCALHOST,
         nat: Arc::new(NatManager::default()),
         hello_identity: Ed2kHelloIdentity {
@@ -332,6 +334,7 @@ async fn connected_id_change_fixture() -> (
         nickname: "test".to_string(),
         last_client_id: Arc::new(AtomicU32::new(0)),
         smart_id: Arc::default(),
+        tcp_history: Arc::default(),
         probe_search_term: None,
         shared_catalog: Arc::new(RwLock::new(shared_catalog)),
         state: Arc::new(RwLock::new(Ed2kServerState::default())),
@@ -339,10 +342,13 @@ async fn connected_id_change_fixture() -> (
         keepalive_interval: None,
         connect_timeout: Duration::from_secs(25),
         rotation_interval: None,
+        callback_relogin_after: None,
+        reconnect_plan: None,
         shutdown: Arc::new(AtomicBool::new(false)),
         session_cancel: CancellationToken::new(),
         public_ip: reachability_authority.reader(),
         udp_poll_schedule: Arc::default(),
+        poll_sessions: tokio::sync::watch::Sender::new(None),
         udp_status_interval: super::session_driver::SERVER_UDP_STATUS_TICK,
         activation: ServerSessionActivation::active(),
         server_list_events: Some(server_list_events),
@@ -432,8 +438,7 @@ async fn zero_id_preserves_last_successful_id_for_the_next_login() {
     assert_eq!(state.client_id, None);
     drop(state);
 
-    let mut next_login_identity =
-        login_identity_for_server_transport(&context.hello_identity, false);
+    let mut next_login_identity = context.hello_identity.clone();
     next_login_identity.client_id = context
         .last_client_id
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -448,6 +453,84 @@ async fn zero_id_preserves_last_successful_id_for_the_next_login() {
         u32::from_le_bytes(next_login[16..20].try_into().unwrap()),
         successful_id
     );
+}
+
+#[tokio::test]
+async fn only_the_accepted_server_enables_kernel_tcp_keepalive() {
+    let (mut session, mut peer, _events, context, authority) = connected_id_change_fixture().await;
+    let reachability = active_server_reachability(&authority);
+    assert!(context.keepalive_interval.is_none());
+    session.socket_for_test().set_keepalive(false).unwrap();
+    for id in [0, 0x0102_0304] {
+        handle_server_packet(
+            &mut session,
+            id_change_packet(id, 0, None),
+            &context,
+            &reachability.writer,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session.socket_for_test().keepalive().unwrap(),
+            id != 0,
+            "kernel probes should start only with the first accepted login"
+        );
+    }
+    read_single_offer_file(&mut peer, 0x0102_0304).await;
+    assert!(context.keepalive_interval.is_none());
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let socket = session.socket_for_test();
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
+    }
+
+    // Even a new assigned ID on the same socket must not reapply options.
+    session.socket_for_test().set_keepalive(false).unwrap();
+    handle_server_packet(
+        &mut session,
+        id_change_packet(0x0102_0305, 0, None),
+        &context,
+        &reachability.writer,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!session.socket_for_test().keepalive().unwrap());
+}
+
+#[tokio::test]
+async fn retired_server_login_never_enables_kernel_tcp_keepalive() {
+    let (mut session, _peer, _events, context, authority) = connected_id_change_fixture().await;
+    let reachability = active_server_reachability(&authority);
+    session.socket_for_test().set_keepalive(false).unwrap();
+    let _replacement = authority.begin_runtime();
+    let error = handle_server_packet(
+        &mut session,
+        id_change_packet(0x0102_0304, 0, None),
+        &context,
+        &reachability.writer,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("route retired during login"));
+    assert!(!session.socket_for_test().keepalive().unwrap());
 }
 
 #[tokio::test]
@@ -581,4 +664,6 @@ pub(super) async fn bind_status_poll_test_server() -> (TcpListener, tokio::net::
 
 mod background;
 mod decoders;
+mod guard;
+mod id_change;
 mod protocol;

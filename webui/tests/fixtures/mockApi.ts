@@ -1,4 +1,6 @@
 import type { Category, Upload, LibraryFileDetail, SearchItem } from "../../src/api";
+import ipFilterStatus from "./ip-filter.json" with { type: "json" };
+import kadSnapshot from "./kad.json" with { type: "json" };
 import { settingsFixture, settingsSurfaceFixture, applySettingsFixture } from "./settings";
 import type { Route } from "@playwright/test";
 
@@ -42,7 +44,7 @@ const snapshot = {
         completedReadBytes: 12288,
         readRateBytesPerSec: 4096
       },
-      ed2kPublish: { phase: "published" },
+      ed2kPublish: { phase: "published", publishedEntries: 1 },
       kadPublish: { phase: "waiting" },
       downloadEvents: {
         enabled: true,
@@ -72,7 +74,7 @@ const snapshot = {
   },
   downloads: { unfinished: 1, completed: 0 },
   searches: [],
-  kad: { enabled: true, connected: true, firewalled: false },
+  kad: kadSnapshot,
 };
 
 const uploadPages = {
@@ -110,6 +112,10 @@ export function mockDownloadFixture() {
 /** Fresh mutable dashboard state for stateful browser workflow tests. */
 export function mockSnapshotFixture(): typeof snapshot {
   return structuredClone(snapshot);
+}
+
+export function mockLibraryFileFixture(): LibraryFileDetail {
+  return structuredClone(firstLibraryFile);
 }
 
 export function installMockApi(requests: RecordedApiRequest[]) {
@@ -326,6 +332,9 @@ export function installMockApi(requests: RecordedApiRequest[]) {
 const eventStream = Symbol("eventStream");
 
 function dataFor(method: string, path: string): unknown {
+  if (method === "POST" && path === "ip-filter/operations/reload") {
+    return { ...ipFilterStatus, rangeCount: 42, loadedSha256: "ab".repeat(32) };
+  }
   if (method !== "GET") {
     return {};
   }
@@ -445,22 +454,24 @@ function dataFor(method: string, path: string): unknown {
     case "friends":
       return { items: [] };
     case "ip-filter":
-      return {
-        configured: true,
-        reloadable: true,
-        path: "C:\\Sample\\ipfilter.dat",
-        level: 127,
-        rangeCount: 3
-      };
+      return ipFilterStatus;
     case "network":
       return {
         diagnostics: {
           readiness: "ready",
+          buddyServing: { eligible: true, capacity: 8, limitingFactor: "hardCeiling", active: 2, pending: 1, available: 5, oldestSecs: 70,
+            admitted: 3, refused: 1, expired: 0, callbacks: 3, reasks: 1, dropped: 2, limited: 1, written: 3, forwardedBytes: 120,
+          rendezvous: { received: 12, queued: 5, written: 4, hints: 2, punches: 2, failures: 2,
+            incompatible: 2, refused: 1, unknown: 1, limited: 2, malformed: 1, expired: 1 } },
+          forwardedPort: { source: "configured", status: "configured", port: null, bindConflict: false,
+          lastConfirmedAtUnixSecs: null, lastChangedAtUnixSecs: null },
           egress: {
             ed2kServer: { source: "ed2k_server", publicIp: "203.0.113.10", observedAtUnixSecs: 1_800_000_000 },
             stun: null
           },
           ed2kServerVerdict: "high_id",
+          ed2kCallbackRefreshPending: false,
+          kadTcpVerdict: "open", kadUdpVerdict: "open",
           endpoints: [
             { role: "ed2k_peer_tcp", localAddress: "192.0.2.10:20019", advertisedPort: 20019,
               gatewayGrant: null, inbound: { status: "unknown" } },

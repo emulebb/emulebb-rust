@@ -718,6 +718,27 @@ fn test_search_res_entry_id_uses_kad_chunk_byte_order() {
 
 #[test]
 fn test_search_res_decodes_legacy_cp1252_strings() {
+    for (bytes, cp1252) in [
+        (b"T\xE9st", "Tést"),
+        (b"\xFF\xFEAB", "ÿþAB"),
+        (b"\xFE\xFFAB", "þÿAB"),
+    ] {
+        if cfg!(windows) {
+            assert_search_filename(bytes, &crate::decode_legacy_text(bytes));
+        } else {
+            assert_search_filename(bytes, cp1252);
+        }
+    }
+}
+
+#[test]
+fn search_res_keeps_valid_utf8_and_leading_bom() {
+    for name in ["Sample.txt", "Tést.txt", "\u{FEFF}Tést.txt"] {
+        assert_search_filename(name.as_bytes(), name);
+    }
+}
+
+fn assert_search_filename(raw: &[u8], expected: &str) {
     let mut bytes = vec![OP_KADEMLIAHEADER, opcode::SEARCH_RES];
     bytes.extend_from_slice(&[0x11; 16]); // sender_id
     bytes.extend_from_slice(&[0x22; 16]); // target
@@ -727,8 +748,8 @@ fn test_search_res_decodes_legacy_cp1252_strings() {
     bytes.push(0x02); // string tag
     bytes.extend_from_slice(&1u16.to_le_bytes()); // canonical one-byte name length
     bytes.push(crate::constants::tag_name::FILENAME);
-    bytes.extend_from_slice(&4u16.to_le_bytes());
-    bytes.extend_from_slice(&[b'T', 0xE9, b's', b't']); // "Tést" in cp1252
+    bytes.extend_from_slice(&u16::try_from(raw.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(raw);
 
     let decoded = KadPacket::decode(&bytes).expect("decode search res");
     let KadPacket::SearchRes(search_res) = decoded else {
@@ -740,7 +761,52 @@ fn test_search_res_decodes_legacy_cp1252_strings() {
         "33333333333333333333333333333333".parse().unwrap()
     );
     assert_eq!(search_res.results[0].tags.len(), 1);
-    assert_eq!(search_res.results[0].tags[0], Tag::filename("Tést"));
+    assert_eq!(search_res.results[0].tags[0], Tag::filename(expected));
+}
+
+fn stock_keyword_entry() -> (KadPacket, Vec<u8>) {
+    // Stock Search.cpp writes the keyword target unchanged, then a count
+    // and a CUInt128 for each file. A symmetric hash hides word reversal.
+    let target = [0x91, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let canonical = [
+        0x89, 0xbb, 0xfa, 0x54, 0xdd, 0x63, 0x3d, 0x67, 0x2a, 0xc1, 0x1e, 0x8f, 0x33, 0xf4, 0x7f,
+        0xd7,
+    ];
+    let mut bytes = vec![0xe4, 0x43];
+    bytes.extend_from_slice(&target);
+    bytes.extend_from_slice(&[
+        1, 0, 0x54, 0xfa, 0xbb, 0x89, 0x67, 0x3d, 0x63, 0xdd, 0x8f, 0x1e, 0xc1, 0x2a, 0xd7, 0x7f,
+        0xf4, 0x33,
+    ]);
+    bytes.extend_from_slice(&[1, 2, 1, 0, 1, 1, 0, b'x']);
+    (
+        KadPacket::PublishKeyReq(PublishKeyReq {
+            target: NodeId::from_bytes(target),
+            entries: vec![PublishEntry {
+                hash: Ed2kHash::from_bytes(canonical),
+                tags: vec![Tag::filename("x")],
+            }],
+        }),
+        bytes,
+    )
+}
+
+#[test]
+fn keyword_entry_encodes_stock_file_identity() {
+    let (packet, bytes) = stock_keyword_entry();
+    assert_eq!(packet.encode().unwrap(), bytes);
+}
+
+#[test]
+fn keyword_entry_decodes_stock_file_identity() {
+    let (packet, bytes) = stock_keyword_entry();
+    let KadPacket::PublishKeyReq(expected) = packet else {
+        unreachable!()
+    };
+    let KadPacket::PublishKeyReq(decoded) = KadPacket::decode(&bytes).unwrap() else {
+        panic!("unexpected opcode")
+    };
+    assert_eq!(decoded, expected);
 }
 
 #[test]
@@ -867,35 +933,39 @@ fn firewalled_req_rejects_stock_exact_size_trailing_bytes() {
     assert!(KadPacket::decode(&bytes).is_err());
 }
 
-#[test]
-fn test_firewalled2_req_roundtrip() {
-    let pkt = KadPacket::Firewalled2Req(Firewalled2Req {
+fn stock_firewalled2_req() -> (Firewalled2Req, [u8; 21]) {
+    // eMule and aMule write the user hash as a CUInt128 between
+    // the little-endian TCP port and the one-byte connect options.
+    let request = Firewalled2Req {
         tcp_port: 4662,
-        user_hash: Ed2kHash::from_bytes([0x11; 16]),
+        user_hash: Ed2kHash::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
         connect_options: 0x07,
-    });
-    let pkt2 = roundtrip(&pkt);
-    if let KadPacket::Firewalled2Req(f) = pkt2 {
-        assert_eq!(f.tcp_port, 4662);
-        assert_eq!(f.user_hash, Ed2kHash::from_bytes([0x11; 16]));
-        assert_eq!(f.connect_options, 0x07);
-    } else {
-        panic!("wrong type");
-    }
+    };
+    let bytes = [
+        0xe4, 0x53, 0x36, 0x12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 0x07,
+    ];
+    (request, bytes)
 }
 
 #[test]
-fn firewalled2_req_tolerates_stock_min_size_trailing_bytes() {
-    let mut bytes = vec![0xE4, opcode::FIREWALLED2_REQ];
-    bytes.extend_from_slice(&4662u16.to_le_bytes());
-    bytes.extend_from_slice(&[0x11; 16]);
-    bytes.push(0x07);
-    bytes.push(0xAA);
+fn firewalled2_req_encodes_stock_client_identity() {
+    let (request, bytes) = stock_firewalled2_req();
+    assert_eq!(KadPacket::Firewalled2Req(request).encode().unwrap(), bytes);
+}
 
-    assert!(matches!(
-        KadPacket::decode(&bytes).unwrap(),
-        KadPacket::Firewalled2Req(_)
-    ));
+#[test]
+fn firewalled2_req_recovers_stock_callback_identity() {
+    let (expected, bytes) = stock_firewalled2_req();
+    assert!(KadPacket::decode(&bytes[..20]).is_err());
+    // Both native readers accept additional bytes after the required 19.
+    let mut extended = bytes.to_vec();
+    extended.push(0xaa);
+    for packet in [bytes.as_slice(), &extended] {
+        let KadPacket::Firewalled2Req(request) = KadPacket::decode(packet).unwrap() else {
+            panic!("expected a TCP firewall request");
+        };
+        assert_eq!(request, expected);
+    }
 }
 
 #[test]
@@ -1010,8 +1080,28 @@ fn test_find_buddy_req_roundtrip() {
         buddy_id: NodeId::from_bytes([0x21; 16]),
         client_hash,
         tcp_port: 4662,
+        connect_options: None,
+        extensions: Vec::new(),
     });
     let encoded = pkt.encode().unwrap();
+    assert_eq!(encoded.len(), 36, "legacy header and 34-byte body");
+    let mut extended = encoded.clone();
+    extended.extend_from_slice(&[0xc3, 0x7f, 1, 0xf2]);
+    let updated = KadPacket::decode(&extended).unwrap();
+    assert_eq!(updated.encode().unwrap(), extended);
+    let KadPacket::FindBuddyReq(req) = updated else {
+        panic!("wrong opcode");
+    };
+    assert_eq!(req.connect_options, Some(0xc3));
+    assert_eq!(req.extensions, &[0x7f, 1, 0xf2]);
+    extended.resize(37 + FindBuddyReq::MAX_EXTENSIONS + 1, 0);
+    let KadPacket::FindBuddyReq(mut req) = KadPacket::decode(&extended).unwrap() else {
+        panic!("wrong opcode");
+    };
+    assert_eq!(req.connect_options, Some(0xc3));
+    assert!(req.extensions.is_empty());
+    req.extensions = vec![1; FindBuddyReq::MAX_EXTENSIONS + 1];
+    assert!(KadPacket::FindBuddyReq(req).encode().is_err());
     assert_eq!(
         &encoded[18..34],
         &[
@@ -1080,6 +1170,45 @@ fn test_find_buddy_res_roundtrip_with_connect_options() {
 }
 
 #[test]
+fn callback_req_extension_is_optional_word_order_independent_and_bounded() {
+    let request = CallbackReq {
+        buddy_id: NodeId::from_bytes([0x56; 16]),
+        file_hash: Ed2kHash::from_bytes([0x12; 16]),
+        tcp_port: 0x3456,
+        crypt: None,
+    };
+    let classic = KadPacket::CallbackReq(request.clone()).encode().unwrap();
+    assert_eq!(classic.len(), 36);
+    let mut raw = classic.clone();
+    // Simulate an old writer's nonzero address hint. It is never trusted or copied.
+    raw.extend_from_slice(&[192, 0, 2, 5, 0x07]);
+    let hash: [u8; 16] = std::array::from_fn(|n| 0x20 + n as u8);
+    raw.extend_from_slice(&hash);
+    for len in classic.len()..raw.len() {
+        let KadPacket::CallbackReq(short) = KadPacket::decode(&raw[..len]).unwrap() else {
+            panic!("expected classic callback")
+        };
+        assert_eq!(short, request);
+    }
+    for count in [0, 5, 256, 257] {
+        let mut frame = raw.clone();
+        frame.resize(raw.len() + count, 0x4a);
+        let decoded = KadPacket::decode(&frame).unwrap();
+        let KadPacket::CallbackReq(req) = &decoded else {
+            panic!("expected a callback")
+        };
+        let crypt = req.crypt.as_ref().unwrap();
+        assert_eq!(crypt.user_hash, hash);
+        assert_eq!(crypt.connect_options, 0x07);
+        frame[36..40].fill(0);
+        if count > 256 {
+            frame.truncate(raw.len());
+        }
+        assert_eq!(decoded.encode().unwrap(), frame);
+    }
+}
+
+#[test]
 fn test_callback_req_roundtrip() {
     let file_hash = Ed2kHash::from_bytes([
         0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
@@ -1089,6 +1218,7 @@ fn test_callback_req_roundtrip() {
         buddy_id: NodeId::from_bytes([0x51; 16]),
         file_hash,
         tcp_port: 4662,
+        crypt: None,
     });
     let encoded = pkt.encode().unwrap();
     assert_eq!(

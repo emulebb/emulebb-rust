@@ -42,6 +42,16 @@ describe("WebUI routes", () => {
     expect(routeFromPathname("/library/ffee")).toBeNull();
   });
 
+  it("preserves a single exact root id on the Library and file detail routes", () => {
+    for (const path of ["/library", "/library/" + "ab".repeat(16)]) {
+      const query = "?rootId=9223372036854775807";
+      expect(pathForRoute(routeFromPathname(path, query)!)).toBe(path + query);
+      for (const invalid of ["0", "01", "1&rootId=2", "9223372036854775808", "x"]) {
+        expect(routeFromPathname(path, "?rootId=" + invalid)).toBeNull();
+      }
+    }
+  });
+
   it("rejects removed mobile routes", () => {
     for (const path of ["/mobile", "/mobile/more", "/mobile/searches", "/mobile/searches/17"]) {
       expect(routeFromPathname(path)).toBeNull();

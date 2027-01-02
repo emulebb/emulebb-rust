@@ -17,6 +17,39 @@ function TestSearchView(props: Omit<ComponentProps<typeof SearchView>, "pendingD
 }
 
 describe("SearchView", () => {
+  it("distinguishes observed local exclusions from empty pages and preserves the transport outcome", () => {
+    const item: SearchItem = {
+      id: "7", query: "sample", status: "stopped", statusReason: "Stopped by operator", resultCount: 0
+    };
+    const view = (observed?: number, filtered?: number, count = 0, total = 0) => {
+      const detail: SearchItem = { ...item, resultCount: count, progress: observed == null ? null : {
+        phase: "stopped", unit: "servers", completedUnits: 1, totalUnits: 3,
+        observedCandidates: observed, locallyFilteredCandidates: filtered
+      } };
+      return <TestSearchView
+        searches={[item]} selectedSearch={detail} selectedSearchId={item.id}
+        resultPage={{ data: [], meta: { apiVersion: "v1", nextCursor: null, hasMore: false, total } }}
+        resultCursor={null} sessionCursor={null} sessionNextCursor={null}
+        selectSearchSessionsPage={() => {}} categories={[]} client={new RestClient()}
+        run={async (operation) => { await operation(); }} selectSearch={() => {}}
+        searchSort="sources" searchOrder="desc" selectSearchSort={() => {}} selectSearchPage={() => {}}
+        onSearchCreated={() => {}} onSearchDeleted={() => {}} onSearchesCleared={() => {}} />;
+    };
+    const { rerender } = render(view(2, 2));
+    expect(screen.getByText(/Local filters excluded all 2 candidate observations/)).toBeInTheDocument();
+    expect(screen.getByText("Stopped by operator")).toBeInTheDocument();
+    rerender(view(0, 0));
+    expect(screen.getByText(/observed no candidate results/)).toBeInTheDocument();
+    for (const current of [view(2, 2, 1), view(0, 0, 0, 3)]) {
+      rerender(current);
+      expect(screen.getByText(/This page is empty/)).toBeInTheDocument();
+    }
+    for (const current of [view(3, 1), view(2), view()]) {
+      rerender(current);
+      expect(screen.getByText("No results.")).toBeInTheDocument();
+    }
+  });
+
   it("preserves a valid destination and requires a new choice after a deletion races with queueing", async () => {
     const client = new RestClient();
     const submit = vi.spyOn(client, "postWithStatus")
@@ -42,6 +75,18 @@ describe("SearchView", () => {
     const { rerender } = render(<TestSearchView {...props} />);
     const destination = screen.getByRole("combobox", { name: "Download destination" });
     const download = screen.getByRole("button", { name: "Download" });
+    const page = props.resultPage!;
+    rerender(<TestSearchView {...props} resultPage={{ ...page, data: [{
+      ...page.data[0], nameWarning: {
+        reason: "conflicting-titles", distinctTitles: 3, reportingNetworks: 6,
+        observationsReviewed: 32, truncated: true
+      }
+    }] }} />);
+    expect(screen.getByText(/3 conflicting titles/)).toHaveTextContent("6 networks");
+    expect(screen.getByText(/3 conflicting titles/)).toHaveTextContent("Sampled 32 observations");
+    expect(download).toBeEnabled();
+    rerender(<TestSearchView {...props} />);
+    expect(screen.queryByText(/conflicting titles/)).toBeNull();
     fireEvent.input(destination, { target: { value: "Videos" } });
     rerender(<TestSearchView {...props} categories={["Videos", "Other"]} />);
     expect(destination).toHaveValue("Videos");
@@ -301,6 +346,46 @@ describe("SearchView", () => {
     expect(selectSearchPage).toHaveBeenCalledWith(null);
   });
 
+  it("explains incomplete server coverage without hiding retained results", () => {
+    const search: SearchItem = {
+      id: "7", query: "sample", status: "completed", resolvedMethod: "global", resultCount: 1
+    };
+    const page: CursorPage<SearchResult> = {
+      data: [{ id: "11", hash: "11".repeat(16), displayName: "Found.bin", sizeBytes: "4096",
+        rating: null, reportedSourceCounts: null, local: emptySearchLocalEvidence }],
+      meta: { apiVersion: "v1", nextCursor: null, hasMore: false }
+    };
+    const client = new RestClient();
+    const scenario = (statusReason: string | null) => {
+      const item = { ...search, statusReason };
+      return <TestSearchView searches={[item]} selectedSearch={item} selectedSearchId={item.id}
+        resultPage={page} resultCursor={null} sessionCursor={null} sessionNextCursor={null}
+        selectSearchSessionsPage={vi.fn()} categories={[]} client={client} run={async () => {}}
+        selectSearch={vi.fn()} searchSort="sources" searchOrder="desc" selectSearchSort={vi.fn()}
+        selectSearchPage={vi.fn()} onSearchCreated={vi.fn()} onSearchDeleted={vi.fn()} onSearchesCleared={vi.fn()} />;
+    };
+    const view = render(scenario("server-continuation-timeout"));
+    expect(screen.getByText(/The next page timed out/)).toBeVisible();
+    expect(screen.getByText("server-continuation-timeout")).toBeInTheDocument();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+    view.rerender(scenario("server-page-limit"));
+    expect(screen.getByText(/more than six pages/)).toBeVisible();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+    view.rerender(scenario("server-timeout"));
+    expect(screen.getByText(/did not answer the search/)).toBeVisible();
+    view.rerender(scenario("server-continuation-timeout+global-udp-dispatch-failed"));
+    expect(screen.getByText(/The next page timed out.*could not send any UDP requests/)).toBeVisible();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+    view.rerender(scenario("global-udp-partial-dispatch+global-udp-receive-interrupted"));
+    expect(screen.getByText(/some eligible servers.*stopped receiving UDP replies early/)).toBeVisible();
+    view.rerender(scenario("global-udp-no-destinations"));
+    expect(screen.getByText(/No other servers were eligible/)).toBeVisible();
+    view.rerender(scenario(null));
+    expect(screen.queryByText(/No other servers were eligible/)).toBeNull();
+    expect(screen.queryByText(/Partial server results|did not answer the search/)).toBeNull();
+    expect(screen.getByText("Found.bin")).toBeVisible();
+  });
+
   it("presents search provenance and manages result ordering and sessions", async () => {
     const client = new RestClient();
     const deleteRequest = vi.spyOn(client, "delete").mockResolvedValue({});
@@ -451,6 +536,34 @@ describe("SearchView collection control", () => {
 
 
 describe("SearchView linked creation", () => {
+  it("keeps a complete-source minimum until the user clears it for Kad", async () => {
+    const client = new RestClient();
+    const run = vi.fn();
+    render(<TestSearchView searches={[]} selectedSearch={null}
+      resultPage={null} resultCursor={null} sessionCursor={null} sessionNextCursor={null}
+      selectSearchSessionsPage={vi.fn()} categories={[]} client={client}
+      run={run} selectSearch={vi.fn()} searchSort="sources" searchOrder="desc"
+      selectSearchSort={vi.fn()} selectSearchPage={vi.fn()} onSearchCreated={vi.fn()}
+      onSearchDeleted={vi.fn()} onSearchesCleared={vi.fn()} />);
+    const query = screen.getByPlaceholderText("Search query");
+    const method = screen.getByLabelText("Search method");
+    const minimum = screen.getByPlaceholderText("Minimum complete sources");
+    fireEvent.input(query, { target: { value: "sample" } });
+    fireEvent.input(minimum, { target: { value: "1" } });
+    expect(screen.getByText(/Automatic search will use eD2K servers/)).toBeVisible();
+    fireEvent.input(method, { target: { value: "kad" } });
+    expect(minimum).toBeDisabled();
+    expect(minimum).toHaveValue(1);
+    expect(screen.getByText(/Kad does not report complete sources/)).toBeVisible();
+    fireEvent.submit(query.closest("form")!);
+    expect(run).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Clear minimum" }));
+    expect(minimum).toHaveValue(null);
+    expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
+    fireEvent.submit(query.closest("form")!);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("prefills editable criteria and posts an exact parent ID through normal creation", async () => {
     const client=new RestClient();
     const search: SearchItem={id:"9007199254740993",query:"Parent query",requestedMethod:"server",type:"audio",status:"stopped",resultCount:12,

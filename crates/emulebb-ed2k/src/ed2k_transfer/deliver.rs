@@ -67,13 +67,72 @@ pub(super) const DELIVERY_PENDING_FILE_NAME: &str = "delivery.pending";
 #[cfg(test)]
 static DELIVERY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+/// Reserve one incremental copy on the actual destination volume. The native
+/// writer owns the lease until it exits, even when its async caller is dropped.
+pub trait DeliverySpace: Sync {
+    type Lease: Send + 'static;
+
+    fn reserve_copy(
+        &self,
+        token: JobToken,
+        directory: &Path,
+        bytes: u64,
+    ) -> impl Future<Output = Result<Option<Self::Lease>>> + Send;
+}
+
+/// No bytes were allocated. Retry the same journal entry after space returns.
+#[derive(Debug)]
+pub struct DeliverySpacePending;
+
+impl std::fmt::Display for DeliverySpacePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waiting for incoming delivery space")
+    }
+}
+
+impl std::error::Error for DeliverySpacePending {}
+
+#[cfg(test)]
+impl DeliverySpace for () {
+    type Lease = ();
+
+    async fn reserve_copy(&self, _: JobToken, _: &Path, _: u64) -> Result<Option<()>> {
+        Ok(Some(()))
+    }
+}
+
+/// A capacity hint never grants publication authority. Expiry lets a changed
+/// mount retry the rename path even when a second copy still would not fit.
+#[derive(Debug, Default)]
+pub(super) struct DirectCopyWaits(std::collections::VecDeque<(Uuid, Instant)>);
+
+impl DirectCopyWaits {
+    fn remember(&mut self, id: Uuid) {
+        if self.0.len() >= 128 {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, Instant::now()));
+    }
+
+    fn needs_copy(&self, id: Uuid) -> bool {
+        self.0.iter().any(|(attempt, since)| {
+            *attempt == id && since.elapsed() < std::time::Duration::from_secs(300)
+        })
+    }
+}
+
+mod recorded;
+pub use recorded::DisplacedDelivery;
+
 /// Outcome of a delivery attempt for one completed transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ed2kDeliveryOutcome {
     /// The exact execution was not ready to deliver during this pass.
     NotCompleted,
-    /// Delivery was durably recorded. Later external loss never creates a new copy.
+    /// A previously delivered output is still present and verified.
     AlreadyDelivered(PathBuf),
+    /// The recorded output was removed or replaced on its original volume.
+    Displaced(DisplacedDelivery),
     /// The payload was materialized to this path.
     Delivered(PathBuf),
 }
@@ -117,6 +176,16 @@ enum AttemptArtifactIdentity {
 }
 
 impl Ed2kTransferRuntime {
+    #[cfg(test)]
+    pub(super) async fn materialize_completed_payload(
+        &self,
+        token: JobToken,
+        incoming_fallback: &Path,
+    ) -> Result<Ed2kDeliveryOutcome> {
+        self.materialize_with_space(token, incoming_fallback, &())
+            .await
+    }
+
     /// Materialize a completed transfer's payload into the current category
     /// destination or `incoming_fallback` under its
     /// canonical name, recording the delivered path on the manifest so the
@@ -124,14 +193,16 @@ impl Ed2kTransferRuntime {
     ///
     /// Returns [`Ed2kDeliveryOutcome::NotCompleted`] when a download is not yet fully
     /// verified, [`Ed2kDeliveryOutcome::AlreadyDelivered`] when a previously
-    /// recorded delivered file still exists, or
+    /// recorded delivered file still exists, [`Ed2kDeliveryOutcome::Displaced`]
+    /// when the original name is confirmed missing or replaced, or
     /// [`Ed2kDeliveryOutcome::Delivered`] when a new file was created. The heavy
     /// link/copy runs WITHOUT the manifest IO lock held so a large cross-volume
     /// copy cannot stall other transfers' manifest checkpoints.
-    pub async fn materialize_completed_payload(
+    pub async fn materialize_with_space(
         &self,
         token: JobToken,
         incoming_fallback: &Path,
+        space: &impl DeliverySpace,
     ) -> Result<Ed2kDeliveryOutcome> {
         let lifecycle_guard = self.lock_lifecycle(token.job_id).await;
         let metadata = self.metadata.clone();
@@ -144,7 +215,7 @@ impl Ed2kTransferRuntime {
         if record.delivery_state == emulebb_metadata::MetadataTransferDeliveryState::Pending
             && record.finalized_at_s.is_none()
         {
-            self.recover_delivery_attempt_unlocked(token, &lifecycle_guard)
+            self.recover_delivery_attempt_unlocked(token, &lifecycle_guard, space)
                 .await?;
         }
         // Phase 1: snapshot what we need under the manifest IO lock, then
@@ -186,16 +257,19 @@ impl Ed2kTransferRuntime {
         };
 
         if let Some(recorded_path) = recorded_path {
+            let path = long_path(&recorded_path);
+            let fingerprint = recorded_fingerprint.clone();
             match self
-                .classify_delivery_output(
-                    &recorded_path,
-                    recorded_fingerprint.as_ref(),
-                    DeliveryPayloadIdentity {
-                        size: expected_size,
-                        hash: expected_hash,
-                    },
-                    &lifecycle_guard,
-                )
+                .run_delivery_io(&lifecycle_guard, move || {
+                    recorded::classify(
+                        &path,
+                        fingerprint.as_ref(),
+                        DeliveryPayloadIdentity {
+                            size: expected_size,
+                            hash: expected_hash,
+                        },
+                    )
+                })
                 .await
             {
                 Ok(DeliveredOutputIdentity::Matching(Some(current))) => {
@@ -227,10 +301,13 @@ impl Ed2kTransferRuntime {
                     );
                 }
                 Ok(DeliveredOutputIdentity::Missing | DeliveredOutputIdentity::Foreign) => {
-                    // Delivered is already a durable fact, even if a crash
-                    // precedes terminal retirement. Later loss/replacement never
-                    // authorizes another materialization for this job.
-                    return Ok(Ed2kDeliveryOutcome::AlreadyDelivered(recorded_path));
+                    // A durable delivery cannot authorize another materialization.
+                    return Ok(Ed2kDeliveryOutcome::Displaced(DisplacedDelivery {
+                        token,
+                        registered_path: long_path(&recorded_path),
+                        recorded: recorded_fingerprint
+                            .context("displaced output lacks recorded evidence")?,
+                    }));
                 }
                 Err(error) => {
                     return Err(error)
@@ -243,7 +320,6 @@ impl Ed2kTransferRuntime {
         // orders journal recovery, recorded-output verification and copying.
         self.prepare_new_delivery_storage(token, &lifecycle_guard)
             .await?;
-        let source = self.payload_path(token.job_id)?;
         let metadata = self.metadata.clone();
         super::local_mutation::withdrawal_path_charge(incoming_fallback)?;
         let incoming_fallback = incoming_fallback.to_owned();
@@ -258,7 +334,7 @@ impl Ed2kTransferRuntime {
         let installed = match self
             .deliver_payload_file(
                 token,
-                &source,
+                space,
                 &destination,
                 &display_name,
                 DeliveryPayloadIdentity {
@@ -448,13 +524,14 @@ impl Ed2kTransferRuntime {
     async fn deliver_payload_file(
         &self,
         token: JobToken,
-        source: &Path,
+        space: &impl DeliverySpace,
         destination: &DownloadDeliveryDestination,
         display_name: &str,
         expected: DeliveryPayloadIdentity,
         guard: &ScopedLockGuard<JobId>,
     ) -> Result<MetadataTransferDeliveryAttempt> {
-        validate_delivery_source(source, expected.size).await?;
+        let source = self.payload_path(token.job_id)?;
+        validate_delivery_source(&source, expected.size).await?;
         let dest_dir = destination.path();
         let preflight_error = |source| DeliveryPreflightError {
             destination: destination.clone(),
@@ -496,6 +573,10 @@ impl Ed2kTransferRuntime {
                 continue;
             }
 
+            let lease = space
+                .reserve_copy(token, dest_dir, expected.size)
+                .await?
+                .ok_or(DeliverySpacePending)?;
             let attempt_id = Uuid::new_v4();
             let staging_path = dest_dir.join(staging_leaf(attempt_id));
             self.begin_delivery_attempt(
@@ -512,6 +593,7 @@ impl Ed2kTransferRuntime {
             let metadata = self.metadata.clone();
             let (verified_staging, attempt) = self
                 .run_delivery_io(guard, move || {
+                    let _lease = lease;
                     stage_delivery_payload_blocking(&source, &staging, expected.size)?;
                     let verified = open_verified_staging_file(&staging, expected)?;
                     // WHY: A cancelled waiter must not leave a complete staging
@@ -533,7 +615,14 @@ impl Ed2kTransferRuntime {
             {
                 InstallOutcome::DirectCopyRequired(verified_staging) => {
                     let direct = self
-                        .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
+                        .publish_direct_copy(
+                            token,
+                            &attempt,
+                            verified_staging,
+                            expected,
+                            guard,
+                            space,
+                        )
                         .await?;
                     if let Some(published) = direct {
                         return Ok(published);
@@ -577,10 +666,24 @@ impl Ed2kTransferRuntime {
         verified: VerifiedStagingFile,
         expected: DeliveryPayloadIdentity,
         guard: &ScopedLockGuard<JobId>,
+        space: &impl DeliverySpace,
     ) -> Result<Option<MetadataTransferDeliveryAttempt>> {
         let attempt_id = attempt.attempt_id;
         let staging_path = &attempt.staging_path;
         let target_path = &attempt.target_path;
+
+        // WHY: The stage already occupies its bytes. Only a failed rename
+        // needs another copy, and a refusal must leave the Staged journal intact.
+        let directory = target_path
+            .parent()
+            .context("delivery target has no parent")?;
+        let Some(lease) = space.reserve_copy(token, directory, expected.size).await? else {
+            self.direct_copy_waits
+                .lock()
+                .expect("direct copy hints")
+                .remember(attempt_id);
+            return Err(DeliverySpacePending.into());
+        };
 
         // The pinned parent backs the durable reservation before any
         // partial final-looking file can exist.
@@ -592,33 +695,39 @@ impl Ed2kTransferRuntime {
                 let parent = DirectDeliveryParent::for_target(&registered_target)?;
                 let canonical_target = parent.canonical_target(&registered_target)?;
                 parent.validate_binding(&registered_target)?;
-                if !metadata.reserve_delivery_output(
+                let Some(scan) = metadata.begin_delivery_output_reservation(
                     token,
                     &registered_target,
                     attempt_id,
                     &canonical_target,
                     parent.identity(),
-                )? {
+                )?
+                else {
                     return Ok(None);
-                }
-                let reservation = metadata
-                    .delivery_output_reservation(token.job_id, attempt_id)?
-                    .context("delivery output reservation disappeared before creation")?;
-                Ok(Some((parent, reservation)))
+                };
+                Ok(Some((parent, scan)))
             })
             .await?;
-        let Some((parent, mut reservation)) = reservation else {
+        let Some((parent, mut scan)) = reservation else {
             drop(verified.file);
             self.remove_delivery_staging(staging_path, &verified.fingerprint, guard)
                 .await?;
             return Ok(None);
         };
-        self.refresh_complete_shared_catalog().await?;
-        let target = long_path(&reservation.path);
+        while scan.has_more() {
+            scan = self
+                .local_mutations
+                .submit_alias_withdrawal(self, guard.clone(), scan)?
+                .await
+                .context("delivery alias publication owner stopped")??;
+        }
         let retained_attempt = attempt.clone();
         let metadata = self.metadata.clone();
         let staging = long_path(staging_path);
         self.run_delivery_io(guard, move || {
+            let _lease = lease;
+            let mut reservation = scan.finish(&metadata)?;
+            let target = long_path(&reservation.path);
             parent.validate_binding(&requested_target)?;
             let mut output = match parent.create_output(&target) {
                 Ok(file) => file,
@@ -857,38 +966,39 @@ impl Ed2kTransferRuntime {
         &self,
         token: JobToken,
         guard: &ScopedLockGuard<JobId>,
+        space: &impl DeliverySpace,
     ) -> Result<()> {
         let Some(attempt) = self.delivery_attempt(token).await? else {
             return Ok(());
         };
         validate_delivery_attempt_paths(&attempt)?;
-        if let Some(reservation) = self
-            .metadata
-            .delivery_output_reservation(token.job_id, attempt.attempt_id)?
-        {
+        let metadata = self.metadata.clone();
+        let retained_attempt = attempt.clone();
+        self.run_delivery_io(guard, move || {
+            let Some(reservation) =
+                metadata.delivery_output_reservation(token.job_id, retained_attempt.attempt_id)?
+            else {
+                return Ok(());
+            };
             // A missing name only proves absence inside the reserved parent.
-            let metadata = self.metadata.clone();
-            let retained_attempt = attempt.clone();
-            self.run_delivery_io(guard, move || {
-                let target = &retained_attempt.target_path;
-                let parent = reopen_direct_delivery_parent(&reservation, target)?;
-                anyhow::ensure!(
-                    parent.confirm_absent(target)?,
-                    "direct delivery reservation remains pending for job {:?}",
-                    token.job_id
-                );
-                anyhow::ensure!(
-                    metadata.release_recovered_delivery_output(
-                        token,
-                        &reservation,
-                        Some(&retained_attempt)
-                    )?,
-                    "delivery reservation changed during recovery"
-                );
-                Ok(())
-            })
-            .await?;
-        }
+            let target = &retained_attempt.target_path;
+            let parent = reopen_direct_delivery_parent(&reservation, target)?;
+            anyhow::ensure!(
+                parent.confirm_absent(target)?,
+                "direct delivery reservation remains pending for job {:?}",
+                token.job_id
+            );
+            anyhow::ensure!(
+                metadata.release_recovered_delivery_output(
+                    token,
+                    &reservation,
+                    Some(&retained_attempt)
+                )?,
+                "delivery reservation changed during recovery"
+            );
+            Ok(())
+        })
+        .await?;
         let manifest = {
             let _manifest_guard = self.lock_manifest(token).await;
             self.load_manifest_unlocked(token).await?
@@ -980,6 +1090,28 @@ impl Ed2kTransferRuntime {
                     size: manifest.file_size,
                     hash: expected_hash,
                 };
+                // WHY: Rehashing a multi-GiB stage every maintenance pass while
+                // blocked on capacity can saturate a small disk. Probe cheaply
+                // first, then recheck at allocation after full verification.
+                if cfg!(target_os = "freebsd")
+                    || self
+                        .direct_copy_waits
+                        .lock()
+                        .expect("direct copy hints")
+                        .needs_copy(attempt.attempt_id)
+                {
+                    let directory = attempt
+                        .target_path
+                        .parent()
+                        .context("delivery target has no parent")?;
+                    if space
+                        .reserve_copy(token, directory, expected.size)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(DeliverySpacePending.into());
+                    }
+                }
                 let staging = attempt.staging_path.clone();
                 let verified_staging = self
                     .run_delivery_io(guard, move || {
@@ -997,7 +1129,14 @@ impl Ed2kTransferRuntime {
                 {
                     InstallOutcome::DirectCopyRequired(verified_staging) => {
                         if let Some(published) = self
-                            .publish_direct_copy(token, &attempt, verified_staging, expected, guard)
+                            .publish_direct_copy(
+                                token,
+                                &attempt,
+                                verified_staging,
+                                expected,
+                                guard,
+                                space,
+                            )
                             .await?
                         {
                             return self

@@ -2,24 +2,14 @@ use super::*;
 use crate::{
     DownloadCreate, DownloadCreateSource, DownloadWaitingReason,
     download_admission::MemorySampler,
-    tests::download_preparation::{local_preparation_core, local_preparation_core_with_port},
+    tests::download_preparation::{
+        connect_seed, local_preparation_core, local_preparation_core_with_port,
+    },
 };
 use emulebb_ed2k::ed2k_transfer::Ed2kSourceHint;
 use emulebb_metadata::DownloadIntent;
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::atomic::Ordering;
-
-async fn connect_seed(seed: &EmulebbCore) -> u16 {
-    seed.connect_ed2k().await.unwrap();
-    let runtime = seed.ed2k_runtime.lock().await;
-    runtime
-        .as_ref()
-        .unwrap()
-        .local_endpoints
-        .unwrap()
-        .ed2k_peer_tcp
-        .port()
-}
 
 #[tokio::test]
 async fn live_pressure_preserves_payload_owner_and_gradually_readmits_ready_work() {
@@ -448,6 +438,9 @@ async fn storage_pressure_releases_ready_source_and_retries_without_start() {
         detail.summary.waiting_reason,
         Some(DownloadWaitingReason::Resources)
     );
+    let wait = detail.waiting_detail.unwrap();
+    assert_eq!(wait.code, crate::DownloadWaitingCode::StorageUnavailable);
+    assert_eq!(receiver.download_storage_wait_count(), 1);
     drop(detail);
 
     std::fs::remove_file(&profile_probe).unwrap();

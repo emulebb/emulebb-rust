@@ -124,6 +124,7 @@ mod tests {
         ] {
             let response = persistence_error(error.into());
             assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key("retry-after"));
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
@@ -182,6 +183,7 @@ mod tests {
         ] {
             let response = persistence_error(error.into());
             assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key("retry-after"));
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();

@@ -1,11 +1,15 @@
 //! Source publisher identity, stored tags and result materialisation.
 
-use std::net::Ipv4Addr;
+use std::{
+    collections::{HashSet, VecDeque},
+    net::Ipv4Addr,
+};
 
 use emulebb_kad_proto::{Ed2kHash, NodeId, Tag, TagName, TagValue, tag_name};
+use emulebb_metadata::has_usable_peer_user_hash;
 use time::OffsetDateTime;
 
-use super::entry_store::FilePublish;
+use super::entry_store::{FileEntries, FileMatch, FilePublish};
 use super::size_tags::{stock_first_keyword_source_file_size, stock_stored_publish_tags};
 
 // aMule's KADEMLIAMAXSOURCESTRLEN applies to the served Buddy ID string.
@@ -19,6 +23,8 @@ pub(super) struct StoredSourcePublish {
     pub(super) source_ip: Ipv4Addr,
     pub(super) source_tcp_port: u16,
     pub(super) source_udp_port: u16,
+    /// Live datagram evidence only. SOURCEUPORT can name a different service.
+    pub(super) sender_udp_port: Option<u16>,
     pub(super) tags: Vec<Tag>,
 }
 
@@ -34,8 +40,145 @@ impl FilePublish for StoredSourcePublish {
     fn replaces(&self, previous: &Self) -> bool {
         self.source_ip == previous.source_ip
             && (self.source_tcp_port == previous.source_tcp_port
-                || self.source_udp_port == previous.source_udp_port)
+                || self.source_udp_port == previous.source_udp_port
+                || (self.same_sender(previous) && self.direct() && previous.direct()))
     }
+
+    fn resolve_match(&self, entries: &FileEntries<Self>, first: u64) -> FileMatch {
+        let mut owner = None;
+        let mut shared = None;
+        let direct = self.direct();
+        for (position, previous) in entries
+            .target(self.target)
+            .filter(|(_, row)| self.replaces(row))
+        {
+            let same_sender = self.same_sender(previous);
+            let same_peer = same_sender && self.publisher_id == previous.publisher_id;
+            // A Buddy or direct-callback record has no directly dialable TCP
+            // listener. Keep callback-only matches in one slot and require
+            // continuity before changing between direct and callback routes.
+            if direct != previous.direct() && !same_peer {
+                return FileMatch::Refuse;
+            }
+            if !direct {
+                continue;
+            }
+
+            // WHY: A shared UDP port can match A before an exact refresh of
+            // B. Resolve the complete endpoint before selecting a journal key.
+            if self.source_tcp_port == previous.source_tcp_port || same_peer {
+                if owner.replace((position, previous)).is_some() {
+                    return FileMatch::Refuse;
+                }
+            } else if same_sender || shared.replace(previous).is_some() {
+                return FileMatch::Refuse;
+            }
+        }
+        let Some(other) = shared else {
+            return FileMatch::Refresh(owner.map_or(first, |(key, _)| key));
+        };
+        if !self.complete_listener()
+            || !other.complete_listener()
+            || self.publisher_id == other.publisher_id
+        {
+            return FileMatch::Refuse;
+        }
+        if let Some((key, previous)) = owner
+            && previous.source_udp_port == self.source_udp_port
+        {
+            // Refreshing an existing pair does not need a second live
+            // observation from its sibling after restart.
+            return FileMatch::Refresh(key);
+        }
+        // A restored pair already had separate durable keys. A new split
+        // needs distinct live senders. Never infer one from an advertised port.
+        if self.sender_udp_port.is_some() != other.sender_udp_port.is_some() {
+            return FileMatch::Refuse;
+        }
+        // Allow one extra listener per file and IPv4, even if a publisher
+        // cycles declared UDP ports. Ordinary noncolliding records stay intact.
+        let mut ports = HashSet::new();
+        for (key, row) in entries.target(self.target) {
+            if row.source_ip == self.source_ip
+                && owner.is_none_or(|(position, _)| position != key)
+                && !ports.insert(row.source_udp_port)
+            {
+                return FileMatch::Refuse;
+            }
+        }
+        owner.map_or(
+            FileMatch::Additional {
+                restored: self.sender_udp_port.is_none(),
+            },
+            |(key, _)| FileMatch::Refresh(key),
+        )
+    }
+}
+
+impl StoredSourcePublish {
+    fn same_sender(&self, other: &Self) -> bool {
+        self.sender_udp_port.is_some() && self.sender_udp_port == other.sender_udp_port
+    }
+
+    fn direct(&self) -> bool {
+        self.tags
+            .iter()
+            .find(|tag| tag.name == TagName::Short(tag_name::SOURCETYPE))
+            .and_then(|tag| source_integer_value(&tag.value))
+            .is_some_and(|kind| matches!(kind, 1 | 4))
+    }
+
+    /// A conflicting or incomplete claim may never justify a second slot.
+    fn complete_listener(&self) -> bool {
+        if !has_usable_peer_user_hash(&self.publisher_id.to_be_bytes()) {
+            return false;
+        }
+        let mut kind = None;
+        let mut tcp = false;
+        for tag in &self.tags {
+            match tag.name {
+                TagName::Short(tag_name::SOURCETYPE) => {
+                    let Some(value @ (1 | 4)) = source_integer_value(&tag.value) else {
+                        return false;
+                    };
+                    if kind.replace(value).is_some_and(|first| first != value) {
+                        return false;
+                    }
+                }
+                TagName::Short(tag_name::SOURCEPORT) => {
+                    if source_port_tag_value(&tag.value) != Some(self.source_tcp_port) {
+                        return false;
+                    }
+                    tcp = true;
+                }
+                TagName::Short(tag_name::SOURCEUPORT)
+                    if source_port_tag_value(&tag.value) != Some(self.source_udp_port) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        kind.is_some() && tcp
+    }
+}
+
+/// Keep stock ordering for the first record at each UDP service. Additional
+/// listeners follow in the same order, before applying the paged search offset.
+pub(super) fn reply_order<'a>(
+    mut rows: impl Iterator<Item = (u64, &'a StoredSourcePublish)>,
+) -> impl Iterator<Item = &'a StoredSourcePublish> {
+    let mut seen = HashSet::new();
+    let mut deferred = VecDeque::new();
+    std::iter::from_fn(move || {
+        for (_, row) in rows.by_ref() {
+            if seen.insert((row.source_ip, row.source_udp_port)) {
+                return Some(row);
+            }
+            deferred.push_back(row);
+        }
+        deferred.pop_front()
+    })
 }
 
 pub(super) fn stock_stored_source_publish_tags(tags: &[Tag]) -> Vec<Tag> {

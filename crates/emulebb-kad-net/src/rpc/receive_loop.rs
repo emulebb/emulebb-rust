@@ -26,6 +26,7 @@ impl RpcManager {
             loop {
                 match inner.transport.recv_raw().await {
                     Ok((data, from)) => {
+                        let received_at = tokio::time::Instant::now();
                         // WHY: A datagram from a blocked sender must not satisfy a
                         // pending request, teach an obfuscation key or reach eD2K.
                         if let IpAddr::V4(ip) = from.ip()
@@ -34,6 +35,9 @@ impl RpcManager {
                             trace!(%from, "shared UDP datagram rejected by IP policy");
                             continue;
                         }
+                        let evidence_epoch = inner
+                            .udp_probe_epoch
+                            .load(std::sync::atomic::Ordering::SeqCst);
                         let peer_key_epoch = inner.obfuscation.peer_key_epoch();
                         let DecryptResult {
                             data: plain,
@@ -174,12 +178,26 @@ impl RpcManager {
                         let response_target = correlated_response_target(&packet);
                         let pending_correlation = {
                             let pending = inner.pending.lock();
-                            find_pending_correlation(
-                                &pending,
-                                from,
-                                response_opcode,
-                                response_target,
-                            )
+                            // A dropped fanout can race the final budget check
+                            // of another generation using the same endpoint.
+                            if is_publish_opcode(response_opcode)
+                                && response_target.is_some_and(|target| {
+                                    inner.destinations.lock().is_retired(
+                                        from.ip(),
+                                        response_opcode,
+                                        target,
+                                    )
+                                })
+                            {
+                                None
+                            } else {
+                                find_pending_correlation(
+                                    &pending,
+                                    from,
+                                    response_opcode,
+                                    response_target,
+                                )
+                            }
                         };
                         let tracked_correlation = if response_target.is_none() {
                             tracked_request_opcode_for_response(
@@ -437,14 +455,14 @@ impl RpcManager {
                                     "response",
                                     None,
                                 );
-                                let _ = tx.send(ReceivedKadPacket {
+                                let _ = tx.send((ReceivedKadPacket {
                                     packet: packet.clone(),
                                     from,
                                     was_obfuscated,
                                     sender_verify_key,
                                     receiver_verify_key_valid,
                                     key_epoch: peer_key_epoch,
-                                });
+                                }, received_at));
                                 Some((
                                     id,
                                     age_ms,
@@ -464,6 +482,10 @@ impl RpcManager {
                             )
                             .or(tracked_correlation)
                         };
+                        if matched.is_some() || tracked_request_opcode.is_some() {
+                            *inner.matched_reply.lock() =
+                                Some((evidence_epoch, tokio::time::Instant::now()));
+                        }
                         let dump_request_opcode = matched
                             .map(|(_, _, request_opcode, _)| request_opcode)
                             .or(tracked_request_opcode)

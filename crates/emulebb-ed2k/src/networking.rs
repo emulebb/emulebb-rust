@@ -1,7 +1,9 @@
 //! Local network interface inventory and bind selection helpers.
 
-use std::collections::{HashMap, HashSet};
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
+use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
 use std::net::SocketAddrV4;
 #[cfg(any(
     target_os = "dragonfly",
@@ -148,35 +150,110 @@ pub struct NetworkReport {
 
 /// Returns local network interfaces with address and common routing hints.
 pub fn detect_interfaces() -> Result<Vec<NetworkInterface>> {
-    let mut interfaces = detect_local_interfaces()?;
-    #[cfg(not(target_os = "android"))]
-    let routes = platform_default_route_interfaces();
-    #[cfg(target_os = "android")]
-    let routes = android_route_hint_interfaces(&interfaces, android_route_source);
-    for interface in &mut interfaces {
-        #[cfg(windows)]
-        {
-            interface.has_default_route = interface
-                .routing_id
-                .as_ref()
-                .is_some_and(|id| routes.contains(&id.index()));
-        }
-        #[cfg(not(windows))]
-        {
+    let interfaces = detect_local_interfaces()?;
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        Ok(with_default_routes(interfaces, true).interfaces)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let mut interfaces = interfaces;
+        #[cfg(not(target_os = "android"))]
+        let routes = platform_default_route_interfaces();
+        #[cfg(target_os = "android")]
+        let routes = kernel_route_hint_interfaces(&interfaces, kernel_route_source);
+        for interface in &mut interfaces {
             interface.has_default_route = routes.contains(&interface.name);
         }
+        Ok(interfaces)
     }
-    Ok(interfaces)
+}
+
+/// An immutable observation of local addresses and per-adapter IPv4 default gateways.
+/// An on-link default has an unspecified next hop. Explicit binding does not
+/// require an adapter to own the system default.
+#[derive(Default)]
+pub struct RouteInventory {
+    pub interfaces: Vec<NetworkInterface>,
+    pub gateways: HashMap<String, BTreeSet<Ipv4Addr>>,
+}
+
+impl RouteInventory {
+    /// Observe a daemon binding without spawning the BSD route utility on each tick.
+    pub fn observe(automatic: bool) -> Result<Self> {
+        let interfaces = detect_local_interfaces()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            Ok(with_default_routes(interfaces, automatic))
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let mut interfaces = interfaces;
+            if automatic {
+                let owners = kernel_route_hint_interfaces(&interfaces, kernel_route_source);
+                for interface in &mut interfaces {
+                    interface.has_default_route = owners.contains(&interface.name);
+                }
+            }
+            Ok(Self {
+                interfaces,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+type DefaultRoutes<K> = HashMap<K, BTreeSet<Ipv4Addr>>;
+
+#[cfg(any(windows, target_os = "linux"))]
+fn with_default_routes(mut interfaces: Vec<NetworkInterface>, automatic: bool) -> RouteInventory {
+    #[cfg(windows)]
+    let routes = windows_routes::default_routes().unwrap_or_else(|error| {
+        tracing::debug!(?error, "Windows IPv4 default route inventory unavailable");
+        DefaultRoutes::new()
+    });
+    #[cfg(target_os = "linux")]
+    let routes = std::fs::read_to_string("/proc/net/route")
+        .map(|routes| parse_linux_default_route_interfaces(&routes))
+        .unwrap_or_default();
+    let mut gateways = HashMap::new();
+    for interface in &mut interfaces {
+        #[cfg(windows)]
+        let selected = interface
+            .routing_id
+            .as_ref()
+            .and_then(|id| routes.get(&id.index()));
+        #[cfg(target_os = "linux")]
+        let selected = routes.get(&interface.name);
+        if let Some(next_hops) = selected {
+            interface.has_default_route = automatic;
+            let key = interface
+                .routing_id
+                .as_ref()
+                .map_or(interface.name.as_str(), |id| id.key());
+            gateways.insert(key.to_owned(), next_hops.clone());
+        }
+    }
+    RouteInventory {
+        interfaces,
+        gateways,
+    }
 }
 
 /// Read native adapter identity and addresses without collecting default-route hints.
 pub fn detect_local_interfaces() -> Result<Vec<NetworkInterface>> {
     let mut by_adapter = HashMap::<String, NetworkInterface>::new();
+    #[cfg(windows)]
+    let adapters = ipconfig::get_adapters().unwrap_or_default();
     for iface in get_if_addrs()? {
         let IfAddr::V4(ref v4) = iface.addr else {
             continue;
         };
-        let description = platform_description(&iface.name);
+        #[cfg(windows)]
+        let description = platform_description(&adapters, &iface.name);
+        #[cfg(not(windows))]
+        let description = None;
         let key = native_adapter_key(&iface);
         let entry = by_adapter
             .entry(key.to_string())
@@ -405,10 +482,9 @@ fn is_vpn_like(value: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn platform_description(interface_name: &str) -> Option<String> {
-    ipconfig::get_adapters()
-        .ok()?
-        .into_iter()
+fn platform_description(adapters: &[ipconfig::Adapter], interface_name: &str) -> Option<String> {
+    adapters
+        .iter()
         .find(|adapter| {
             adapter.friendly_name().eq_ignore_ascii_case(interface_name)
                 || adapter.adapter_name().eq_ignore_ascii_case(interface_name)
@@ -424,47 +500,27 @@ fn platform_description(interface_name: &str) -> Option<String> {
         })
 }
 
-#[cfg(not(windows))]
-fn platform_description(_interface_name: &str) -> Option<String> {
-    None
-}
-
-#[cfg(windows)]
-fn platform_default_route_interfaces() -> HashSet<u32> {
-    match windows_routes::default_route_indices() {
-        Ok(indices) => indices,
-        Err(error) => {
-            // WHY: route inventory failure must be visible without disabling a
-            // valid explicit bind, which needs interface addresses, not a default route.
-            tracing::warn!(error = ?error, "could not inspect Windows IPv4 default routes; configure an explicit P2P bind interface");
-            HashSet::new()
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_default_route_interfaces(routes: &str) -> DefaultRoutes<String> {
+    let mut defaults = DefaultRoutes::new();
+    for line in routes.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let mut hex = || u32::from_str_radix(fields.next()?, 16).ok();
+        let (Some(0), Some(gateway), Some(flags)) = (hex(), hex(), hex()) else {
+            continue;
+        };
+        let mask = fields
+            .nth(3)
+            .and_then(|raw| u32::from_str_radix(raw, 16).ok());
+        if mask == Some(0) && flags & 1 != 0 {
+            defaults
+                .entry(name.to_owned())
+                .or_default()
+                .insert(Ipv4Addr::from(gateway.to_ne_bytes()));
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn platform_default_route_interfaces() -> HashSet<String> {
-    std::fs::read_to_string("/proc/net/route")
-        .map(|routes| parse_linux_default_route_interfaces(&routes))
-        .unwrap_or_default()
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_default_route_interfaces(routes: &str) -> HashSet<String> {
-    routes
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let columns = line.split_whitespace().collect::<Vec<_>>();
-            if columns.len() < 8 {
-                return None;
-            }
-            let destination = u32::from_str_radix(columns[1], 16).ok()?;
-            let flags = u32::from_str_radix(columns[3], 16).ok()?;
-            let mask = u32::from_str_radix(columns[7], 16).ok()?;
-            (destination == 0 && mask == 0 && flags & 1 != 0).then(|| columns[0].to_string())
-        })
-        .collect()
+    defaults
 }
 
 #[cfg(target_os = "macos")]
@@ -515,8 +571,8 @@ fn parse_bsd_default_route_interface(route: &str) -> HashSet<String> {
         .collect()
 }
 
-#[cfg(target_os = "android")]
-fn android_route_source(destination: SocketAddrV4) -> std::io::Result<Ipv4Addr> {
+#[cfg(not(any(windows, target_os = "linux")))]
+fn kernel_route_source(destination: SocketAddrV4) -> std::io::Result<Ipv4Addr> {
     // WHY: Android restricts route-table access. UDP connect selects the native
     // per-UID kernel route without sending a datagram, DNS query or handshake.
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
@@ -528,8 +584,8 @@ fn android_route_source(destination: SocketAddrV4) -> std::io::Result<Ipv4Addr> 
     }
 }
 
-#[cfg(any(target_os = "android", test))]
-fn android_route_hint_interfaces(
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
+fn kernel_route_hint_interfaces(
     interfaces: &[NetworkInterface],
     mut lookup: impl FnMut(SocketAddrV4) -> std::io::Result<Ipv4Addr>,
 ) -> HashSet<String> {
@@ -584,8 +640,8 @@ mod tests {
     use super::{IfAddr, get_if_addrs};
     use super::{
         InterfaceAddressFamily, InterfaceSelectionState, NetworkInterface, NetworkInterfaceAddress,
-        ResolvedInterfaceBindingReport, android_route_hint_interfaces,
-        build_interface_binding_report, parse_bsd_default_route_interface,
+        ResolvedInterfaceBindingReport, build_interface_binding_report,
+        kernel_route_hint_interfaces, parse_bsd_default_route_interface,
         parse_linux_default_route_interfaces, recommend_interface, require_bind_if_index,
         resolve_bind_if_index, resolve_bind_ip,
     };
@@ -614,7 +670,11 @@ mod tests {
                       eth1 00000000 00000000 0001 0 0 0 00FFFFFF 0 0 0\n";
         assert_eq!(
             parse_linux_default_route_interfaces(routes),
-            ["eth0".to_string()].into()
+            [(
+                "eth0".to_string(),
+                [Ipv4Addr::from(0x0100000au32.to_ne_bytes())].into()
+            )]
+            .into()
         );
     }
 
@@ -647,7 +707,7 @@ mod tests {
             iface("wlan0", false, false, "192.0.2.15"),
         ];
         let mut queried = Vec::new();
-        let routes = android_route_hint_interfaces(&interfaces, |destination| {
+        let routes = kernel_route_hint_interfaces(&interfaces, |destination| {
             queried.push(destination);
             Ok(source)
         });
@@ -670,7 +730,7 @@ mod tests {
     fn android_route_hint_accepts_private_kernel_selected_sources() {
         let interfaces = [iface("tun0", true, false, "10.10.10.2")];
         assert_eq!(
-            android_route_hint_interfaces(&interfaces, |_| Ok(Ipv4Addr::new(10, 10, 10, 2))),
+            kernel_route_hint_interfaces(&interfaces, |_| Ok(Ipv4Addr::new(10, 10, 10, 2))),
             ["tun0".to_string()].into()
         );
     }
@@ -680,7 +740,7 @@ mod tests {
         let interfaces = [iface("wlan0", false, false, "192.0.2.15")];
         for failing_lookup in [0, 1] {
             let mut calls = 0;
-            let routes = android_route_hint_interfaces(&interfaces, |_| {
+            let routes = kernel_route_hint_interfaces(&interfaces, |_| {
                 let current = calls;
                 calls += 1;
                 if current == failing_lookup {
@@ -701,7 +761,7 @@ mod tests {
             iface("tun0", true, false, "10.10.10.2"),
         ];
         assert!(
-            android_route_hint_interfaces(&interfaces, |destination| {
+            kernel_route_hint_interfaces(&interfaces, |destination| {
                 Ok(if *destination.ip() == Ipv4Addr::new(1, 1, 1, 1) {
                     Ipv4Addr::new(192, 0, 2, 15)
                 } else {
@@ -721,12 +781,12 @@ mod tests {
             Ipv4Addr::new(224, 0, 0, 1),
         ] {
             let interfaces = [iface("invalid", false, false, &source.to_string())];
-            assert!(android_route_hint_interfaces(&interfaces, |_| Ok(source)).is_empty());
+            assert!(kernel_route_hint_interfaces(&interfaces, |_| Ok(source)).is_empty());
         }
         let source = Ipv4Addr::new(192, 0, 2, 15);
-        assert!(android_route_hint_interfaces(&[], |_| Ok(source)).is_empty());
+        assert!(kernel_route_hint_interfaces(&[], |_| Ok(source)).is_empty());
         assert!(
-            android_route_hint_interfaces(&[iface("wlan0", false, false, "192.0.2.16")], |_| Ok(
+            kernel_route_hint_interfaces(&[iface("wlan0", false, false, "192.0.2.16")], |_| Ok(
                 source
             ))
             .is_empty()
@@ -740,10 +800,10 @@ mod tests {
             iface("wlan0", false, false, "192.0.2.15"),
             iface("tun0", true, false, "192.0.2.15"),
         ];
-        assert!(android_route_hint_interfaces(&interfaces, |_| Ok(source)).is_empty());
+        assert!(kernel_route_hint_interfaces(&interfaces, |_| Ok(source)).is_empty());
         let mut loopback = iface("lo", false, false, "192.0.2.15");
         loopback.is_loopback = true;
-        assert!(android_route_hint_interfaces(&[loopback], |_| Ok(source)).is_empty());
+        assert!(kernel_route_hint_interfaces(&[loopback], |_| Ok(source)).is_empty());
     }
 
     #[test]
@@ -755,7 +815,7 @@ mod tests {
         });
         let before = interface.clone();
         assert_eq!(
-            android_route_hint_interfaces(std::slice::from_ref(&interface), |_| {
+            kernel_route_hint_interfaces(std::slice::from_ref(&interface), |_| {
                 Ok(Ipv4Addr::new(192, 0, 2, 15))
             }),
             ["wlan0".to_string()].into()

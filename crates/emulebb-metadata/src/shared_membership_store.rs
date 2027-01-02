@@ -13,6 +13,53 @@ use crate::{
     RootScanSuperseded, store::unix_s,
 };
 
+mod inventory;
+pub use inventory::{MetadataScanFile, MetadataScanInventory};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootScan {
+    Complete,
+    Incomplete,
+    WatchRecovery,
+}
+
+struct StagedRoot<'a> {
+    inventory: MetadataScanInventory,
+    aliases_ready: bool,
+    check_active: &'a dyn Fn() -> Result<()>,
+}
+
+#[derive(Debug)]
+struct ResolveScanAliases;
+impl std::fmt::Display for ResolveScanAliases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("staged root needs canonical reservation checks")
+    }
+}
+impl std::error::Error for ResolveScanAliases {}
+
+fn checked_relative_name(relative: &Path) -> Result<String> {
+    ensure!(
+        !relative.as_os_str().is_empty()
+            && !relative.is_absolute()
+            && relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "shared member must have a safe relative path"
+    );
+    Ok(NativePath::from(relative).display_path())
+}
+
+fn mark_complete_root(tx: &rusqlite::Transaction<'_>, root_id: i64, now: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE shared_directory_roots SET accessible=1, last_scanned_at_s=?2,
+                    scan_revision=scan_revision+1, scan_required=0
+                 WHERE id=?1",
+        params![root_id, now],
+    )?;
+    Ok(())
+}
+
 const LIBRARY_ROOT_SELECT: &str = "SELECT r.id,p.platform,p.native_path,r.watch_enabled,
     EXISTS(SELECT 1 FROM shared_directory_root_origins o WHERE o.root_id=r.id AND o.origin='implicit'),
     r.accessible,r.shareable,r.last_scanned_at_s,length(p.native_path),r.scan_required
@@ -135,37 +182,41 @@ impl MetadataStore {
         mut overlaps: impl FnMut(&Path, &Path) -> bool,
     ) -> Result<Option<crate::MetadataLibraryRoot>> {
         ensure!(path.is_absolute(), "root path must be absolute");
-        let mut conn = self.connection()?;
-        let tx = loop {
-            let observed = active_library_root_paths(&conn)?;
+        let mut observed = {
+            let conn = self.connection()?;
+            active_library_root_paths(&conn)?
+        };
+        loop {
+            // WHY: an offline volume can stall native alias checks. Keep both
+            // the shared connection and the writer transaction free meanwhile.
             let conflict = observed.iter().any(|existing| overlaps(path, existing));
-            // WHY: native observation can block on an offline volume. Keep it
-            // outside the writer lock while fencing concurrent root changes.
+            let mut conn = self.connection()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if active_library_root_paths(&tx)? != observed {
+            let current = active_library_root_paths(&tx)?;
+            if current != observed {
+                observed = current;
                 continue;
             }
             if conflict {
                 return Ok(None);
             }
-            break tx;
-        };
-        let path_id = crate::store::upsert_local_path(&tx, path)?;
-        let inserted = tx.execute(
-            "INSERT INTO shared_directory_roots(path_id,watch_enabled,accessible,created_at_s)
-             VALUES(?1,?2,?3,?4)
-             ON CONFLICT(path_id) WHERE deleted_at_s IS NULL DO NOTHING",
-            params![path_id, watch_enabled, accessible, unix_s()],
-        )?;
-        if inserted == 0 {
-            return Ok(None);
+            let path_id = crate::store::upsert_local_path(&tx, path)?;
+            let inserted = tx.execute(
+                "INSERT INTO shared_directory_roots(path_id,watch_enabled,accessible,created_at_s)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(path_id) WHERE deleted_at_s IS NULL DO NOTHING",
+                params![path_id, watch_enabled, accessible, unix_s()],
+            )?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+            let id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO shared_directory_root_origins(root_id,origin,monitor_owned,shareable,accessible) VALUES(?1,'explicit',0,1,?2)", params![id, accessible])?;
+            let root = library_root_on_connection(&tx, id)?;
+            ensure!(root.is_some(), "created root is not active");
+            tx.commit()?;
+            return Ok(root);
         }
-        let id = tx.last_insert_rowid();
-        tx.execute("INSERT INTO shared_directory_root_origins(root_id,origin,monitor_owned,shareable,accessible) VALUES(?1,'explicit',0,1,?2)", params![id, accessible])?;
-        let root = library_root_on_connection(&tx, id)?;
-        ensure!(root.is_some(), "created root is not active");
-        tx.commit()?;
-        Ok(root)
     }
 
     /// Page one exact root's content for bounded internal reconciliation.
@@ -617,7 +668,22 @@ impl MetadataStore {
     where
         M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
     {
-        self.commit_root_memberships(root, watermark, paths, false)
+        self.commit_root_memberships(root, watermark, paths, RootScan::Complete, None)
+            .map(|_| ())
+    }
+
+    /// Withdraw unverifiable paths without acknowledging a complete walk.
+    /// Preserve the cached identities so a later scan can readmit unchanged files.
+    pub fn apply_incomplete_root_scan<M>(
+        &self,
+        root: &Path,
+        watermark: &crate::MetadataRootScanWatermark,
+        paths: impl IntoIterator<Item = M>,
+    ) -> Result<()>
+    where
+        M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
+    {
+        self.commit_root_memberships(root, watermark, paths, RootScan::Incomplete, None)
             .map(|_| ())
     }
 
@@ -632,7 +698,49 @@ impl MetadataStore {
     where
         M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
     {
-        self.commit_root_memberships(root, watermark, paths, true)
+        self.commit_root_memberships(root, watermark, paths, RootScan::WatchRecovery, None)
+    }
+
+    /// Publish only a fully staged and revalidated inventory. The same
+    /// admission transaction arbitrates direct and staged observations.
+    /// The liveness check must be lock-free and must not call this store.
+    pub fn commit_scan_inventory_root(
+        &self,
+        root: &Path,
+        watermark: &MetadataRootScanWatermark,
+        inventory: MetadataScanInventory,
+        incomplete: bool,
+        check_active: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let scan = if incomplete {
+            RootScan::Incomplete
+        } else {
+            RootScan::Complete
+        };
+        let mut aliases_ready = false;
+        loop {
+            let result = self.commit_root_memberships(
+                root,
+                watermark,
+                std::iter::empty::<(PathBuf, PathBuf, NativeFileFingerprint)>(),
+                scan,
+                Some(StagedRoot {
+                    inventory,
+                    aliases_ready,
+                    check_active: &check_active,
+                }),
+            );
+            match result {
+                Err(error) if !aliases_ready && error.is::<ResolveScanAliases>() => {
+                    // The reservation snapshot required canonical paths. Drop
+                    // the transaction and connection before resolving them,
+                    // then reacquire and recheck every generation exactly once.
+                    self.resolve_scan_aliases(inventory, *watermark, &check_active)?;
+                    aliases_ready = true;
+                }
+                other => return other.map(|_| ()),
+            }
+        }
     }
 
     fn commit_root_memberships<M>(
@@ -640,7 +748,8 @@ impl MetadataStore {
         root: &Path,
         watermark: &crate::MetadataRootScanWatermark,
         paths: impl IntoIterator<Item = M>,
-        watched_recovery: bool,
+        scan: RootScan,
+        stage: Option<StagedRoot<'_>>,
     ) -> Result<Vec<[u8; 16]>>
     where
         M: Borrow<(PathBuf, PathBuf, NativeFileFingerprint)>,
@@ -659,29 +768,38 @@ impl MetadataStore {
             elapsed_ms = started.elapsed().as_millis(),
             "root admission"
         );
+        let acquired = std::time::Instant::now();
+        // From transaction entry onward the complete atomic unit settles.
+        if let Some(stage) = &stage {
+            (stage.check_active)()?;
+        }
+        let inventory = stage.map(|stage| (stage.inventory, stage.aliases_ready));
         let tx = conn.transaction()?;
         // Ignore edits advance this revision while holding the same connection
         // guard. A stale walk must neither admit paths nor retire memberships.
         self.ensure_shared_ignore_rules_revision(watermark.ignore_rules_revision)?;
-        let (root_id, loss_revision): (i64, i64) = tx.query_row(
-            "SELECT shared_directory_roots.id, shared_directory_roots.watch_loss_revision
+        let (root_id, loss_revision, scan_revision, available): (i64, i64, i64, bool) = tx.query_row(
+            "SELECT shared_directory_roots.id, shared_directory_roots.watch_loss_revision, shared_directory_roots.scan_revision,
+             shared_directory_roots.shareable=1 AND shared_directory_roots.accessible=1 AND shared_directory_roots.scan_required=0
              FROM shared_directory_roots
              JOIN local_paths ON local_paths.id = shared_directory_roots.path_id
              WHERE local_paths.platform = ?1 AND local_paths.native_path = ?2
                AND shared_directory_roots.enabled = 1
                AND shared_directory_roots.deleted_at_s IS NULL",
             params![NativePath::platform(), native_root.storage_bytes()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         ensure!(
             root_id == watermark.root_id,
             "root was replaced during scan"
         );
         ensure!(
-            loss_revision == watermark.watch_loss_revision,
+            loss_revision == watermark.watch_loss_revision
+                && scan_revision == watermark.scan_revision,
             RootScanSuperseded
         );
         ensure!(loss_revision < i64::MAX, "root loss revision exhausted");
+        let watched_recovery = scan == RootScan::WatchRecovery;
         let catalog_revision = if watched_recovery {
             let current = crate::library_scan_store::watched_root_recovery_watermark_on_connection(
                 &tx,
@@ -703,29 +821,42 @@ impl MetadataStore {
             None
         };
         let now = unix_s();
+        // WHY: reservations share this transaction's snapshot. An empty table
+        // needs one test per root, and a populated table needs at most one
+        // lookup for both identities plus one for the canonical path.
+        let has_exclusions = crate::delivery_exclusion_store::has_exclusions(&tx)?;
+        if let Some((stage, aliases_ready)) = inventory {
+            ensure!(!has_exclusions || aliases_ready, ResolveScanAliases);
+            if !has_exclusions
+                && available
+                && scan == RootScan::Complete
+                && stage.matches_active_root(&tx, *watermark)?
+            {
+                mark_complete_root(&tx, root_id, now)?;
+                tx.commit()?;
+                tracing::debug!(
+                    phase = "commit",
+                    exact_match = true,
+                    writer_ms = acquired.elapsed().as_millis(),
+                    "root admission"
+                );
+                return Ok(Vec::new());
+            }
+        }
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS scanned_membership_paths(
                 path_id INTEGER PRIMARY KEY, verified_known_file_id INTEGER
             );
             DELETE FROM temp.scanned_membership_paths;",
         )?;
-        // WHY: reservations share this transaction's snapshot. An empty table
-        // needs one test per root, and a populated table needs at most one
-        // lookup for both identities plus one for the canonical path.
-        let has_exclusions = crate::delivery_exclusion_store::has_exclusions(&tx)?;
         // WHY: admission is atomic, but its input need not be another complete
         // library allocation. Consume each scan record inside this transaction.
-        for member in paths {
-            let (path, relative, current_fingerprint) = member.borrow();
-            ensure!(
-                !relative.as_os_str().is_empty()
-                    && !relative.is_absolute()
-                    && relative
-                        .components()
-                        .all(|part| matches!(part, std::path::Component::Normal(_))),
-                "shared member must have a safe relative path"
-            );
-            let native_path = NativePath::from(path.as_path());
+        let admit = |path: &Path,
+                     relative: &str,
+                     current_fingerprint: &NativeFileFingerprint,
+                     canonical: Option<&Path>|
+         -> Result<()> {
+            let native_path = NativePath::from(path);
             // WHY: one atomic scan repeats these point operations for every
             // path. Reuse compiled statements while holding the metadata lock.
             let (path_id, known_file_id, fingerprint_bytes, secondary, point_admission_revision) = match tx.prepare_cached(
@@ -741,13 +872,13 @@ impl MetadataStore {
                     row.get::<_, Vec<u8>>(2)?, crate::native_file::optional_identity_from_row(row, 3)?, row.get::<_, i64>(4)?)),
             ) {
                 Ok(cached) => cached,
-                Err(rusqlite::Error::QueryReturnedNoRows) if !watched_recovery => continue,
+                Err(rusqlite::Error::QueryReturnedNoRows) if !watched_recovery => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
             // WHY: a newer point admission has better evidence for this path.
             // Do not restamp the candidate or undo a subsequent withdrawal.
             if point_admission_revision > watermark.admission_revision {
-                continue;
+                return Ok(());
             }
             let matched = NativeFileFingerprint::from_storage_bytes(&fingerprint_bytes)
                 .is_some_and(|stored| stored.safely_matches(current_fingerprint));
@@ -756,20 +887,28 @@ impl MetadataStore {
                     !watched_recovery,
                     "watched-root candidate changed since its scan"
                 );
-                continue;
+                return Ok(());
             }
             let evidence =
                 crate::NativeFileIdentityEvidence::new(current_fingerprint.identity, secondary)?;
-            if has_exclusions
-                && (crate::delivery_exclusion_store::evidence_is_excluded(&tx, evidence)?
-                    || crate::delivery_exclusion_store::path_is_excluded(&tx, path)?)
-            {
-                continue;
+            if has_exclusions {
+                use crate::delivery_exclusion_store as exclusions;
+                let excluded = match (inventory, canonical) {
+                    (None, _) => exclusions::path_is_excluded(&tx, path)?,
+                    (Some(_), Some(alias)) => exclusions::normalized_path_is_excluded(&tx, alias)?,
+                    (Some(_), None) => true,
+                };
+                if excluded || exclusions::evidence_is_excluded(&tx, evidence)? {
+                    return Ok(());
+                }
             }
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO temp.scanned_membership_paths(path_id) VALUES(?1)",
             )?
             .execute([path_id])?;
+            // The root scan revision and timestamp record a complete pass.
+            // Avoid rewriting every unchanged durable membership just to
+            // restamp it. Point observations keep their own freshness clock.
             tx.prepare_cached(
                 "INSERT INTO shared_file_memberships(
                     root_id, path_id, known_file_id, relative_path, first_seen_at_s, last_seen_at_s, removed_at_s
@@ -779,13 +918,12 @@ impl MetadataStore {
                     last_seen_at_s = excluded.last_seen_at_s,
                     removed_at_s = NULL
                  WHERE shared_file_memberships.relative_path IS NOT excluded.relative_path
-                    OR shared_file_memberships.last_seen_at_s IS NOT excluded.last_seen_at_s
                     OR shared_file_memberships.removed_at_s IS NOT NULL")?.execute(
                 params![
                     root_id,
                     path_id,
                     known_file_id,
-                    NativePath::from(relative.as_path()).display_path(),
+                    relative,
                     now
                 ],
             )?;
@@ -802,6 +940,15 @@ impl MetadataStore {
                 )?
                 .execute(params![path_id, known_file_id])?;
             }
+            Ok(())
+        };
+        if let Some((inventory, _)) = inventory {
+            inventory.for_each_member(&tx, *watermark, scan == RootScan::Incomplete, admit)?;
+        } else {
+            for member in paths {
+                let (path, relative, fingerprint) = member.borrow();
+                admit(path, &checked_relative_name(relative)?, fingerprint, None)?;
+            }
         }
         tx.execute(
             "UPDATE shared_file_memberships SET removed_at_s = ?2
@@ -815,13 +962,19 @@ impl MetadataStore {
             elapsed_ms = started.elapsed().as_millis(),
             "root admission"
         );
-        // The same transaction checked the loss cut before writing any members.
-        tx.execute(
-            "UPDATE shared_directory_roots SET accessible=1, last_scanned_at_s=?2,
-                scan_revision=scan_revision+1, scan_required=0
-             WHERE id=?1",
-            params![root_id, now],
-        )?;
+        if scan == RootScan::Incomplete {
+            // WHY: absence during an unreadable walk cannot certify coverage.
+            // Fence older scans in the same transaction as the withdrawals and
+            // leave the last successful scan and rejoin completion unchanged.
+            tx.execute(
+                "UPDATE shared_directory_roots SET accessible=1, scan_required=1,
+                    watch_loss_revision=watch_loss_revision+1 WHERE id=?1",
+                [root_id],
+            )?;
+        } else {
+            // The same transaction checked the loss cut before writing any members.
+            mark_complete_root(&tx, root_id, now)?;
+        }
         let changed_hashes = match catalog_revision {
             Some(before) => {
                 let after: i64 = tx.query_row(
@@ -859,6 +1012,12 @@ impl MetadataStore {
         };
         tx.execute("DELETE FROM temp.scanned_membership_paths", [])?;
         tx.commit()?;
+        tracing::debug!(
+            phase = "commit",
+            exact_match = false,
+            writer_ms = acquired.elapsed().as_millis(),
+            "root admission"
+        );
         Ok(changed_hashes)
     }
 

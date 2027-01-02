@@ -35,6 +35,28 @@ pub enum Ed2kServerVerdict {
     LowId,
 }
 
+/// One Kad transport's own evidence. A listener, lease or server ID
+/// cannot supply an independent Kad verdict.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KadFirewallVerdict {
+    #[default]
+    Unknown,
+    Open,
+    Firewalled,
+}
+
+impl KadFirewallVerdict {
+    #[must_use]
+    pub fn from_firewalled(firewalled: Option<bool>) -> Self {
+        match firewalled {
+            Some(true) => Self::Firewalled,
+            Some(false) => Self::Open,
+            None => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublicIpObservationSource {
@@ -119,12 +141,61 @@ pub struct EndpointDiagnostics {
     pub inbound: InboundDiagnostics,
 }
 
+/// Forwarding ownership is independent of inbound reachability evidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentStatus {
+    #[default]
+    Configured,
+    Waiting,
+    Assigned,
+    RefreshDelayed,
+    Missing,
+    Expired,
+    Invalid,
+    Unauthorized,
+    ManagementConflict,
+    RouteUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPortDiagnostics {
+    pub source: emulebb_settings::product::ForwardedPortSource,
+    pub status: AssignmentStatus,
+    pub port: Option<std::num::NonZeroU16>,
+    pub last_confirmed_at_unix_secs: Option<u64>,
+    pub last_changed_at_unix_secs: Option<u64>,
+    pub bind_conflict: bool,
+}
+
+/// Read-only aggregate evidence. No contact, file, or endpoint identifiers.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KadRecoveryDiagnostics {
+    pub probe_grading_paused: bool,
+    pub held_contacts: usize,
+    pub aging_pauses: u64,
+    pub probes_while_paused: u64,
+    pub buddy_candidates: usize,
+    pub unanswered_buddy_candidates: usize,
+    pub buddy_reasks_accepted: u64,
+    pub buddy_reasks_full: u64,
+    pub buddy_reasks_closed: u64,
+}
+
 #[derive(Debug, Clone, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkDiagnostics {
     pub readiness: NetworkReadiness,
+    pub forwarded_port: ForwardedPortDiagnostics,
+    pub buddy_serving: emulebb_ed2k::buddy_socket::BuddyServingStatus,
+    pub kad_recovery: KadRecoveryDiagnostics,
     pub egress: NetworkEgressDiagnostics,
     pub ed2k_server_verdict: Ed2kServerVerdict,
+    pub ed2k_callback_refresh_pending: bool,
+    pub kad_tcp_verdict: KadFirewallVerdict,
+    pub kad_udp_verdict: KadFirewallVerdict,
     pub endpoints: Vec<EndpointDiagnostics>,
 }
 
@@ -136,17 +207,15 @@ pub(crate) struct NetworkLocalEndpoints {
 }
 
 impl EmulebbCore {
+    // Do not retain a watch read lock while computing readiness.
+    fn forwarded_port_diagnostics(&self) -> ForwardedPortDiagnostics {
+        self.vpn_guard_egress.borrow().forwarded_port
+    }
+
     /// Return current network diagnostics without waiting on router I/O.
     pub async fn network_diagnostics(&self) -> NetworkDiagnostics {
-        if self.ed2k_network.is_none() {
+        if self.ed2k_network.is_none() || !self.p2p_enabled_at_startup {
             return NetworkDiagnostics::default();
-        }
-        {
-            let state = self.state.lock().await;
-            let enabled = &state.settings.values().network;
-            if !enabled.ed2k_enabled && !enabled.kad_enabled {
-                return NetworkDiagnostics::default();
-            }
         }
         let inactive = self.inactive_network_readiness();
         if matches!(
@@ -154,15 +223,17 @@ impl EmulebbCore {
             NetworkReadiness::WaitingForBinding | NetworkReadiness::BlockedByVpnGuard
         ) {
             return NetworkDiagnostics {
+                forwarded_port: self.forwarded_port_diagnostics(),
                 readiness: inactive,
                 ..Default::default()
             };
         }
 
-        let (local, dht, firewall, nat, server, server_control, shutdown) = {
+        let (local, dht, firewall, nat, server, server_control, shutdown, buddies) = {
             let runtime = self.ed2k_runtime.lock().await;
             let Some(runtime) = runtime.as_ref() else {
                 return NetworkDiagnostics {
+                    forwarded_port: self.forwarded_port_diagnostics(),
                     readiness: self.inactive_network_readiness(),
                     ..Default::default()
                 };
@@ -175,31 +246,93 @@ impl EmulebbCore {
                 Arc::clone(&runtime.server_state),
                 runtime.server_control.clone(),
                 Arc::clone(&runtime.shutdown),
+                runtime.buddy_registry.clone(),
             )
         };
 
         let nat = nat.status().await.snapshot();
-        let peer_verification = {
-            let firewall = firewall.lock().await;
-            if dht.is_running() {
-                firewall.current_udp_peer_verification(
-                    dht.udp_probe_binding(),
-                    OffsetDateTime::now_utc(),
-                )
-            } else {
-                None
-            }
-        };
-        let (server_connected, server_verdict, reachability) = {
+        let (server_connected, server_verdict, login) = {
             let state = server.read().await;
             let connected = server_control.is_enabled() && state.connected;
-            let verdict = match connected.then(|| state.tcp_firewalled()).flatten() {
+            let verdict = match connected.then(|| state.assigned_low_id()).flatten() {
                 Some(false) => Ed2kServerVerdict::HighId,
                 Some(true) => Ed2kServerVerdict::LowId,
                 None => Ed2kServerVerdict::Unknown,
             };
-            (connected, verdict, self.ed2k_reachability.snapshot())
+            (connected, verdict, state.login_callback.clone())
         };
+        let state = firewall.lock().await;
+        // Resolve a port change after the last await without nesting the
+        // server and Kad locks or treating the server's IP as a new port.
+        let (reachability, current_login) = self
+            .ed2k_reachability
+            .snapshot_for_server_login(login.as_ref());
+        let ed2k_callback_refresh_pending =
+            server_verdict != Ed2kServerVerdict::Unknown && !current_login;
+        let binding = dht.udp_probe_binding();
+        let (kad_tcp_verdict, kad_udp_verdict, peer_verification) =
+            if dht.is_running() && binding.0 == reachability.public_ip() {
+                let now = OffsetDateTime::now_utc();
+                let (udp, proof) = kad_udp_evidence(
+                    reachability,
+                    state.current_udp_verdict(binding, now),
+                    state.current_udp_peer_verification(binding, now),
+                );
+                (
+                    KadFirewallVerdict::from_firewalled(state.tcp_firewalled()),
+                    udp,
+                    proof,
+                )
+            } else {
+                (
+                    KadFirewallVerdict::Unknown,
+                    KadFirewallVerdict::Unknown,
+                    None,
+                )
+            };
+        drop(state);
+        // Use the same current, independent reachability gates as admission.
+        // Snapshot only the serving role, never our own acquired Buddy.
+        let eligible =
+            crate::outgoing_buddy_binding(&dht, &self.ed2k_reachability).is_some_and(|binding| {
+                crate::buddy_eligibility(&dht, &self.ed2k_reachability, &server, &firewall, binding)
+                    == crate::BuddyEligibility::Current
+            });
+        let buddy_serving = if self
+            .admitted_ed2k_network()
+            .is_some_and(|n| n.kad_buddy_enabled)
+        {
+            buddies.serving_status(&self.ed2k_transfers, eligible)
+        } else {
+            Default::default()
+        };
+        let probe = dht.routing_probe_health();
+        let reasks = self
+            .ed2k_reask_handle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|handle| handle.buddy_reask_admissions())
+            .unwrap_or_default();
+        let (buddy_candidates, unanswered_buddy_candidates) = self
+            .kad_buddy_candidates
+            .lock()
+            .counts(OffsetDateTime::now_utc().unix_timestamp());
+        let kad_recovery = KadRecoveryDiagnostics {
+            probe_grading_paused: probe.paused,
+            held_contacts: probe.held_contacts,
+            aging_pauses: probe.pauses,
+            probes_while_paused: probe.probes_while_paused,
+            buddy_candidates,
+            unanswered_buddy_candidates,
+            buddy_reasks_accepted: reasks.accepted,
+            buddy_reasks_full: reasks.full,
+            buddy_reasks_closed: reasks.closed,
+        };
+        // The assignment and the running listeners must come from one
+        // owner. A concurrent replacement retires the previous owner
+        // under the same watch lock before publishing the new assignment.
+        let forwarded_port = self.forwarded_port_diagnostics();
         let inactive = self.inactive_network_readiness();
         if shutdown.load(Ordering::Acquire)
             || matches!(
@@ -208,6 +341,7 @@ impl EmulebbCore {
             )
         {
             return NetworkDiagnostics {
+                forwarded_port: self.forwarded_port_diagnostics(),
                 readiness: inactive,
                 ..Default::default()
             };
@@ -238,9 +372,15 @@ impl EmulebbCore {
             egress.ed2k_server = None;
         }
         NetworkDiagnostics {
+            forwarded_port,
+            buddy_serving,
+            kad_recovery,
             readiness: NetworkReadiness::Ready,
             egress,
             ed2k_server_verdict: server_verdict,
+            ed2k_callback_refresh_pending,
+            kad_tcp_verdict,
+            kad_udp_verdict,
             endpoints,
         }
     }
@@ -257,6 +397,22 @@ impl EmulebbCore {
             NetworkReadiness::Stopped
         }
     }
+}
+
+fn kad_udp_evidence(
+    reachability: ReachabilitySnapshot,
+    open: Option<bool>,
+    proof: Option<UdpPeerVerification>,
+) -> (KadFirewallVerdict, Option<UdpPeerVerification>) {
+    // A rapid address round trip can leave the old Kad epoch visible
+    // briefly while the address watcher waits for the firewall lock.
+    if proof.is_some_and(|proof| !reachability.peer_confirms_udp_endpoint(proof.external_address)) {
+        return (KadFirewallVerdict::Unknown, None);
+    }
+    (
+        KadFirewallVerdict::from_firewalled(open.map(|open| !open)),
+        proof,
+    )
 }
 
 fn endpoint_diagnostics(
@@ -294,8 +450,7 @@ fn endpoint_diagnostics(
     let mut inbound = InboundDiagnostics::Unknown;
     if role == EndpointRole::KadUdp
         && let Some(proof) = peer_verification
-        && reachability.public_ip() == Some(*proof.external_address.ip())
-        && advertised_port == proof.external_address.port()
+        && reachability.peer_confirms_udp_endpoint(proof.external_address)
         && let Ok(observed_at_unix_secs) = u64::try_from(proof.observed_at.unix_timestamp())
     {
         inbound = InboundDiagnostics::PeerVerified {
@@ -327,8 +482,62 @@ mod tests {
             json,
             serde_json::json!({
                 "readiness": "disabled",
+                "forwardedPort": {
+                    "source": "configured",
+                    "status": "configured",
+                    "port": null,
+                    "lastConfirmedAtUnixSecs": null,
+                    "lastChangedAtUnixSecs": null,
+                    "bindConflict": false,
+                },
+                "kadRecovery": {
+                    "probeGradingPaused": false,
+                    "heldContacts": 0,
+                    "agingPauses": 0,
+                    "probesWhilePaused": 0,
+                    "buddyCandidates": 0,
+                    "unansweredBuddyCandidates": 0,
+                    "buddyReasksAccepted": 0,
+                    "buddyReasksFull": 0,
+                    "buddyReasksClosed": 0,
+                },
+                "buddyServing": {
+                    "eligible": false,
+                    "capacity": 0,
+                    "limitingFactor": "disabled",
+                    "active": 0,
+                    "pending": 0,
+                    "available": 0,
+                    "oldestSecs": 0,
+                    "admitted": 0,
+                    "refused": 0,
+                    "expired": 0,
+                    "callbacks": 0,
+                    "reasks": 0,
+                    "written": 0,
+                    "forwardedBytes": 0,
+                    "dropped": 0,
+                    "limited": 0,
+                    "rendezvous": {
+                        "received": 0,
+                        "queued": 0,
+                        "written": 0,
+                        "hints": 0,
+                        "punches": 0,
+                        "failures": 0,
+                        "incompatible": 0,
+                        "refused": 0,
+                        "unknown": 0,
+                        "limited": 0,
+                        "malformed": 0,
+                        "expired": 0,
+                    },
+                },
                 "egress": {"ed2kServer": null, "stun": null},
                 "ed2kServerVerdict": "unknown",
+                "ed2kCallbackRefreshPending": false,
+                "kadTcpVerdict": "unknown",
+                "kadUdpVerdict": "unknown",
                 "endpoints": [],
             })
         );
@@ -361,6 +570,10 @@ mod tests {
         ));
         let proof = firewall.current_udp_peer_verification((Some(public_ip), 3), now);
         assert!(proof.is_some());
+        let open = firewall.current_udp_verdict((Some(public_ip), 3), now);
+        let (verdict, observed) = kad_udp_evidence(reachability.snapshot(), open, proof);
+        assert_eq!(verdict, KadFirewallVerdict::Open);
+        assert!(observed.is_some());
         assert!(
             firewall
                 .current_udp_peer_verification((Some(public_ip), 4), now)
@@ -398,7 +611,19 @@ mod tests {
         assert_eq!(inbound["observedAtUnixSecs"], now.unix_timestamp());
 
         nat.mappings[0].local_addr = local_address;
-        writer.clear_peer_confirmed_udp_port();
+        // A fallback round trip invalidates peer proof synchronously. Even a
+        // live gateway mapping of the very same port cannot revive that proof.
+        writer.set_nat_mapped_ports(
+            None,
+            emulebb_ed2k::reachability::NatPortGrant::new(4987, None),
+        );
+        assert!(reachability.udp_port_is_peer_confirmed());
+        writer.set_fallback_public_ip(Ipv4Addr::new(198, 51, 100, 11));
+        writer.set_fallback_public_ip(public_ip);
+        assert!(!reachability.udp_port_is_peer_confirmed());
+        let (verdict, observed) = kad_udp_evidence(reachability.snapshot(), open, proof);
+        assert_eq!(verdict, KadFirewallVerdict::Unknown);
+        assert!(observed.is_none());
         let endpoint = endpoint_diagnostics(
             EndpointRole::KadUdp,
             local_address,
@@ -407,6 +632,7 @@ mod tests {
             proof,
         );
         assert!(endpoint.gateway_grant.is_some());
+        assert_eq!(endpoint.advertised_port, 4987);
         assert_eq!(endpoint.inbound, InboundDiagnostics::Unknown);
     }
 }

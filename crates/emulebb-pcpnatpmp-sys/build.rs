@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -56,7 +58,9 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=PCPNATPMP_ROOT");
     println!("cargo:rerun-if-changed={}", lib_root.display());
-    build.compile("pcpnatpmp");
+    // Compile the IPv4 adapter in the same invocation as the pinned library.
+    println!("cargo:rerun-if-changed=src/ipv4.c");
+    build.file("src/ipv4.c").compile("pcpnatpmp");
 }
 
 fn emulebb_pcpnatpmp_root() -> PathBuf {

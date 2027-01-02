@@ -12,11 +12,51 @@ use time::OffsetDateTime;
 
 use super::publish_journal::{MAX_PENDING_ROWS, PublishJournal};
 
-pub(super) trait FilePublish {
+/// Result of admitting a source or note to the local Kad index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KadFilePublishOutcome {
+    /// Added a new publisher at the stock pre-insertion load.
+    Inserted(u8),
+    /// Updated an existing publisher in place at the current load.
+    Refreshed(u8),
+    /// Recycled the oldest slot for this file.
+    Replaced,
+    /// The store did not accept the publication.
+    Refused,
+}
+
+impl KadFilePublishOutcome {
+    /// Only accepted publications may produce a KADEMLIA2_PUBLISH_RES.
+    #[must_use]
+    pub fn reply_load(self) -> Option<u8> {
+        match self {
+            Self::Inserted(load) | Self::Refreshed(load) => Some(load),
+            Self::Replaced => Some(100),
+            Self::Refused => None,
+        }
+    }
+}
+
+pub(super) enum FileMatch {
+    Refresh(u64),
+    /// A second listener may use a spare slot, never recycle a live one.
+    Additional {
+        restored: bool,
+    },
+    Refuse,
+}
+
+pub(super) trait FilePublish: Sized {
     fn observed_at(&self) -> OffsetDateTime;
     fn target(&self) -> NodeId;
     /// Compare publisher identities within the same file.
     fn replaces(&self, previous: &Self) -> bool;
+
+    /// A source can match more than one record behind a shared address.
+    /// Notes retain the first matching publisher in insertion order.
+    fn resolve_match(&self, _entries: &FileEntries<Self>, first: u64) -> FileMatch {
+        FileMatch::Refresh(first)
+    }
 }
 
 type BucketKey = ([u8; 16], u64);
@@ -59,23 +99,22 @@ impl<T: FilePublish> FileEntries<T> {
             .map(|(&position, &target)| (position, &self.buckets[&(target, position)]))
     }
 
-    /// Return the stock load computed from the pre-admission target count.
     pub(super) fn upsert(
         &mut self,
-        position: u64,
+        next_position: &mut u64,
         per_file_capacity: usize,
         capacity: usize,
         entry: T,
         on_change: impl FnOnce(Option<&T>, &T),
-    ) -> u8 {
+    ) -> KadFilePublishOutcome {
         let target = entry.target();
         let mut count = 0;
         let mut oldest = None;
-        let mut refresh = None;
+        let mut first_match = None;
         for (key, previous) in self.target(target) {
             oldest.get_or_insert(key);
-            if refresh.is_none() && entry.replaces(previous) {
-                refresh = Some(key);
+            if first_match.is_none() && entry.replaces(previous) {
+                first_match = Some(key);
             }
             count += 1;
         }
@@ -84,27 +123,46 @@ impl<T: FilePublish> FileEntries<T> {
         } else {
             (count * 100 / per_file_capacity.max(1)) as u8
         };
-        if let Some(key) = refresh {
-            let existing = self.buckets.get_mut(&(target.0, key)).unwrap();
-            on_change(Some(existing), &entry);
-            self.by_age.remove(&(existing.observed_at(), key));
-            self.by_age.insert((entry.observed_at(), key));
-            *existing = entry;
-            return load;
+        if let Some(key) = first_match {
+            match entry.resolve_match(self, key) {
+                FileMatch::Refresh(key) => {
+                    let existing = self.buckets.get_mut(&(target.0, key)).unwrap();
+                    on_change(Some(existing), &entry);
+                    self.by_age.remove(&(existing.observed_at(), key));
+                    self.by_age.insert((entry.observed_at(), key));
+                    *existing = entry;
+                    return KadFilePublishOutcome::Refreshed(load);
+                }
+                FileMatch::Refuse => return KadFilePublishOutcome::Refused,
+                FileMatch::Additional { restored } => {
+                    // WHY: SQLite hydrates in observation order. A refreshed
+                    // sibling may follow the last stock overflow slot on reload.
+                    if count > per_file_capacity || (!restored && count == per_file_capacity) {
+                        return KadFilePublishOutcome::Refused;
+                    }
+                }
+            }
         }
 
-        // WHY: Stock recycles only once the target already exceeds its cap.
-        // Global pressure must never displace a different file.
-        let previous = if count > per_file_capacity {
-            Some(self.remove(oldest.unwrap()))
-        } else if self.len() >= capacity {
-            return 100;
-        } else {
-            None
-        };
+        // WHY: Stock recycles only once this file exceeds its cap. A full
+        // store must still allow that replacement, which reports load 100.
+        let replace = count > per_file_capacity;
+        if !replace && self.len() >= capacity {
+            return KadFilePublishOutcome::Refused;
+        }
+
+        let position = *next_position;
+        *next_position = position
+            .checked_add(1)
+            .expect("Kad publish position exhausted");
+        let previous = replace.then(|| self.remove(oldest.unwrap()));
         on_change(previous.as_ref(), &entry);
         self.insert(position, entry);
-        if previous.is_some() { 100 } else { load }
+        if replace {
+            KadFilePublishOutcome::Replaced
+        } else {
+            KadFilePublishOutcome::Inserted(load)
+        }
     }
 
     fn insert(&mut self, position: u64, entry: T) {

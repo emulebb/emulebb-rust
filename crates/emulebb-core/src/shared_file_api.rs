@@ -293,8 +293,8 @@ impl EmulebbCore {
                     .as_ref()
                     .and_then(|publication| publication.status(&hash))
             });
-            tracked.map_or_else(
-                || SharedFilePublishLane {
+            tracked.map_or(
+                SharedFilePublishLane {
                     state: SharedFilePublishState::Queued,
                     last_success_at: None,
                 },
@@ -374,11 +374,30 @@ impl EmulebbCore {
     }
 
     pub fn kad_publish_diagnostics(&self) -> KadPublishDiagnostics {
-        kad_publish_diagnostics::snapshot(&self.kad_publish_diagnostics)
+        // An authenticated edit may have reduced the live pacer since the
+        // last tick. Report the installed operator limit even before bootstrap.
+        let operator = *self.kad_publish_ceiling.lock().unwrap();
+        let mut snapshot = kad_publish_diagnostics::snapshot(&self.kad_publish_diagnostics);
+        let coverage = &mut snapshot.coverage;
+        coverage.operator_max_packets_per_second = operator;
+        coverage.effective_max_packets_per_second =
+            coverage.effective_max_packets_per_second.min(operator);
+        coverage.publish_packets_per_second = coverage.publish_packets_per_second.min(operator);
+        snapshot
     }
 
     pub fn ed2k_publish_diagnostics(&self) -> Ed2kPublishDiagnostics {
-        ed2k_publish_diagnostics::snapshot(&self.ed2k_publish_diagnostics)
+        let mut diagnostics = ed2k_publish_diagnostics::snapshot(&self.ed2k_publish_diagnostics);
+        // The connection keeps sending paced batches after the catalog
+        // worker goes idle. Read its latest tick without delaying the socket.
+        if let Ok(runtime) = self.ed2k_runtime.try_lock()
+            && let Some(runtime) = runtime.as_ref()
+            && let Ok(state) = runtime.server_state.try_read()
+            && state.connected
+        {
+            diagnostics.apply_progress(state.offer_files_progress);
+        }
+        diagnostics
     }
 
     pub async fn share(&self, hash: &str) -> Option<LocalShare> {

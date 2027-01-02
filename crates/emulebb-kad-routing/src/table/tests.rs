@@ -246,6 +246,76 @@ fn test_get_closest_order() {
 }
 
 #[test]
+fn lookup_filters_before_xor_truncation_without_refreshing_or_promoting_hints() {
+    use std::time::SystemTime;
+
+    let mut table = RoutingTable::new(NodeId::ZERO);
+    let mut accepted = Vec::new();
+    for i in (1u8..=80).rev() {
+        let mut c = make_contact([i * 3; 16], &unique_ip(i.into()));
+        c.verified = i > 10;
+        c.probe_type = if i == 21 { 4 } else { 2 + i % 2 };
+        if (11..=20).contains(&i) {
+            c.expires_at = Some(SystemTime::UNIX_EPOCH);
+        }
+        if i > 21 {
+            accepted.push(c.id);
+        }
+        table.add_contact(c).unwrap();
+    }
+    let generation = table.persistence_generation();
+    for target in [NodeId::ZERO, NodeId::from_bytes([0xa5; 16])] {
+        accepted.sort_by_key(|id| id.distance(&target));
+        for n in [0, 1, K, 50, 100] {
+            let selected = table.lookup_contacts(&target, n);
+            assert!(
+                selected
+                    .iter()
+                    .map(|c| c.id)
+                    .eq(accepted.iter().take(n).copied())
+            );
+        }
+    }
+    assert_eq!(table.persistence_generation(), generation);
+    assert!(
+        table
+            .get_closest_max_type(&NodeId::ZERO, 50, 2)
+            .iter()
+            .all(|c| c.probe_type <= 2 && c.verified)
+    );
+}
+
+#[test]
+fn cold_lookup_prefers_fresh_hints_until_one_contact_is_verified() {
+    let mut table = RoutingTable::new(NodeId::ZERO);
+    let mut stale = make_contact([1; 16], &unique_ip(1));
+    stale.expires_at = Some(std::time::SystemTime::UNIX_EPOCH);
+    table.add_contact(stale).unwrap();
+    let probes = table.lookup_contacts(&NodeId::ZERO, K);
+    assert_eq!(probes.len(), 1);
+    assert!(!probes[0].verified && probes[0].is_expired_at(std::time::SystemTime::now()));
+    for i in 2u8..=20 {
+        table
+            .add_contact(make_contact([i * 8; 16], &unique_ip(i.into())))
+            .unwrap();
+    }
+    let generation = table.persistence_generation();
+    assert_eq!(table.lookup_contacts(&NodeId::ZERO, 50).len(), K);
+    let hints = table.lookup_contacts(&NodeId::ZERO, 3);
+    assert_eq!(hints.len(), 3);
+    assert!(hints.iter().all(|c| !c.verified && c.expires_at.is_none()));
+    assert_eq!(table.persistence_generation(), generation);
+    assert!(table.get_closest_max_type(&NodeId::ZERO, 10, 2).is_empty());
+    let peer = &hints[2];
+    assert!(table.verify_contact(&peer.id, peer.ip));
+    assert_eq!(table.checking_type(&peer.id), Some(3));
+    let warm = table.lookup_contacts(&NodeId::ZERO, K);
+    assert_eq!(warm.len(), 1);
+    assert_eq!(warm[0].id, peer.id);
+    assert!(table.get_closest_max_type(&NodeId::ZERO, 10, 2).is_empty());
+}
+
+#[test]
 fn routing_reply_withholds_probed_contact_until_accepted_hello() {
     use emulebb_kad_proto::KadUdpKey;
 

@@ -18,10 +18,14 @@
 //! over-publishes keywords ~48x and sources ~10x versus the master and risks a
 //! live-network ban. This tracker restores the per-file, per-kind due gating.
 
+mod order;
+mod selection;
+
+use crate::source_publish::SourcePublishReachability;
 use emulebb_kad_proto::NodeId;
 use emulebb_metadata::{
     KAD_KEYWORD_LOAD_DEFERRAL_LIMIT, MetadataKadKeywordLoadDeferral, MetadataKadOutboundPublish,
-    MetadataKadOutboundPublishKey,
+    MetadataKadOutboundPublishKey, MetadataKadSourceRoute,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -39,6 +43,21 @@ pub(crate) const KAD_SOURCE_REPUBLISH_INTERVAL: Duration = Duration::from_secs(5
 /// `KADEMLIAREPUBLISHTIMEN = HR2S(24)` (24h), Opcodes.h:77
 /// (`CKnownFile::PublishNotes`).
 pub(crate) const KAD_NOTES_REPUBLISH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Distinct files. A completed file contributes only its next keyword,
+/// regardless of the number of words or the size of its last packet.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublishDemand {
+    pub eligible: usize,
+    pub source_first: usize,
+    pub source_overdue: usize,
+    pub keyword_eligible: usize,
+    pub keyword_first: usize,
+    pub keyword_overdue: usize,
+    pub max_source_overdue: Duration,
+    pub max_keyword_overdue: Duration,
+    pub complete: bool,
+}
 
 /// Inputs to the master `CSharedFileList::Publish` firewall/buddy gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,10 +110,39 @@ fn elapsed_since_publish(now_nanos: i64, published_nanos: i64) -> Duration {
     Duration::from_nanos(now_nanos.saturating_sub(published_nanos).max(0) as u64)
 }
 
+/// A local refusal has a short retry deadline but no publication time or
+/// attempt owner. Keep it in the existing per-file slot, out of SQLite.
+#[derive(Debug, Clone, Copy, Default)]
+enum FileClock<T> {
+    #[default]
+    Due,
+    DeferredUntil(i64),
+    Started(T),
+}
+
+impl<T: Copy> FileClock<T> {
+    fn started(self) -> Option<T> {
+        match self {
+            Self::Started(value) => Some(value),
+            Self::Due | Self::DeferredUntil(_) => None,
+        }
+    }
+
+    fn deadline(self, next: impl FnOnce(T) -> i64) -> i64 {
+        match self {
+            Self::Due => order::FIRST,
+            Self::DeferredUntil(at) => at,
+            Self::Started(value) => next(value),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct FilePublishState {
-    last_source: Option<SourcePublication>,
-    last_notes: Option<i64>,
+    indexed: order::Deadlines,
+    last_source: FileClock<SourcePublication>,
+    mixed_lookup_retry_used: bool,
+    last_notes: FileClock<i64>,
     keywords: HashMap<String, i64>,
     keyword_terms: Vec<String>,
 }
@@ -105,8 +153,25 @@ pub(crate) struct SourcePublishAttempt(NonZeroU64);
 #[derive(Debug, Clone, Copy)]
 struct SourcePublication {
     at_nanos: i64,
-    buddy_endpoint: Option<SocketAddrV4>,
-    attempt: Option<SourcePublishAttempt>,
+    origin: SourceOrigin,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SourceOrigin {
+    Restored(Option<MetadataKadSourceRoute>),
+    Live {
+        buddy_endpoint: Option<SocketAddrV4>,
+        attempt: SourcePublishAttempt,
+    },
+}
+
+impl SourcePublication {
+    fn attempt(self) -> Option<SourcePublishAttempt> {
+        match self.origin {
+            SourceOrigin::Live { attempt, .. } => Some(attempt),
+            SourceOrigin::Restored(_) => None,
+        }
+    }
 }
 
 /// Node-load average above which a completed keyword store defers that
@@ -119,12 +184,12 @@ const KEYWORD_LOAD_DEFER_THRESHOLD: u32 = 20;
 const KEYWORD_LOAD_DEFER_FULL_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Default)]
-struct KeywordLoadDeferrals {
+struct KeywordDeferrals {
     by_target: HashMap<[u8; 16], Instant>,
     by_deadline: BTreeSet<(Instant, [u8; 16])>,
 }
 
-impl KeywordLoadDeferrals {
+impl KeywordDeferrals {
     fn insert(&mut self, target: [u8; 16], deadline: Instant, limit: usize) -> bool {
         if let Some(&old_deadline) = self.by_target.get(&target) {
             if old_deadline >= deadline {
@@ -156,29 +221,79 @@ impl KeywordLoadDeferrals {
     }
 }
 
+/// A conservative proof that a prefix of the current catalog cannot start
+/// work before its earliest deadline. It owns no file list or rank cache.
+#[derive(Debug)]
+struct QuietScan {
+    revision: emulebb_ed2k::ed2k_transfer::ShareMembershipRevision,
+    buddy: Option<SocketAddrV4>,
+    inspected: usize,
+    eligible: usize,
+    until_nanos: i64,
+}
+
 /// Tracks per-file keyword/source last-publish times so each kind is only
 /// republished once its master interval has elapsed.
 #[derive(Debug)]
 pub(crate) struct KadPublishSchedule {
     // A signed offset keeps publish ages from before this process or boot.
     clock_epoch: Instant,
+    index: selection::Index,
     files: HashMap<String, FilePublishState>,
+    membership: Option<(emulebb_ed2k::ed2k_transfer::ShareMembershipRevision, usize)>,
     /// Per-keyword load deferrals (oracle `CIndexed::AddLoad` keyed by the
     /// keyword target id — global across files sharing the keyword).
-    keyword_load_deferrals: KeywordLoadDeferrals,
+    keyword_load_deferrals: KeywordDeferrals,
+    // Local RPC admission resets with the process. Never persist this as
+    // remote load or as a successful 24-hour publication.
+    keyword_pacing: KeywordDeferrals,
+    quiet: Option<QuietScan>,
     next_cursor: usize,
     last_source_attempt: u64,
+    last_source_ip: Option<std::net::Ipv4Addr>,
+    last_source_route: Option<MetadataKadSourceRoute>,
+    source_udp_verified: bool,
+    retired_source_attempt: Option<u64>,
+    // At most one failed physical check per 2 s tick. Preserve a short
+    // cooldown for missing partials, with no per-catalog-entry allocation.
+    unavailable_partials: std::collections::VecDeque<([u8; 16], Instant)>,
 }
 
 impl KadPublishSchedule {
     pub(crate) fn new() -> Self {
         Self {
             clock_epoch: Instant::now(),
+            index: selection::Index::default(),
             files: HashMap::new(),
-            keyword_load_deferrals: KeywordLoadDeferrals::default(),
+            membership: None,
+            keyword_load_deferrals: KeywordDeferrals::default(),
+            keyword_pacing: KeywordDeferrals::default(),
+            quiet: None,
             next_cursor: 0,
             last_source_attempt: 0,
+            last_source_ip: None,
+            last_source_route: None,
+            source_udp_verified: false,
+            retired_source_attempt: None,
+            unavailable_partials: std::collections::VecDeque::new(),
         }
+    }
+
+    pub(crate) fn partial_probe_due(&self, hash: [u8; 16], now: Instant) -> bool {
+        !self
+            .unavailable_partials
+            .iter()
+            .any(|(other, until)| *other == hash && *until > now)
+    }
+
+    pub(crate) fn defer_unavailable_partial(&mut self, hash: [u8; 16], now: Instant) {
+        self.unavailable_partials
+            .retain(|(other, until)| *other != hash && *until > now);
+        if self.unavailable_partials.len() == 16 {
+            self.unavailable_partials.pop_front();
+        }
+        self.unavailable_partials
+            .push_back((hash, now + Duration::from_secs(30)));
     }
 
     fn monotonic_nanos(&self, at: Instant) -> i64 {
@@ -199,22 +314,68 @@ impl KadPublishSchedule {
     /// keyword itself is not load-deferred (oracle `CIndexed::SendStoreRequest`
     /// refuses a keyword with a live load entry).
     pub(crate) fn keyword_due(&self, file_hash: &str, keyword: &str, now: Instant) -> bool {
-        let last_publish = self
-            .files
+        self.keyword_file_due(file_hash, keyword, now)
+            && self.keyword_target_available(keyword, now)
+    }
+
+    fn last_keyword(&self, file_hash: &str, keyword: &str) -> Option<i64> {
+        self.files
             .get(file_hash)
             .and_then(|state| state.keywords.get(keyword))
-            .copied();
-        if last_publish.is_some_and(|last| {
-            elapsed_since_publish(self.monotonic_nanos(now), last) < KAD_KEYWORD_REPUBLISH_INTERVAL
-        }) {
-            return false;
+            .copied()
+    }
+
+    pub(super) fn has_keyword_clock(&self, file_hash: &str, keyword: &str) -> bool {
+        self.last_keyword(file_hash, keyword).is_some()
+    }
+
+    fn keyword_file_due(&self, file_hash: &str, keyword: &str, now: Instant) -> bool {
+        self.last_keyword(file_hash, keyword).is_none_or(|last| {
+            elapsed_since_publish(self.monotonic_nanos(now), last) >= KAD_KEYWORD_REPUBLISH_INTERVAL
+        })
+    }
+
+    fn keyword_target_available(&self, keyword: &str, now: Instant) -> bool {
+        if self.keyword_load_deferrals.by_target.is_empty()
+            && self.keyword_pacing.by_target.is_empty()
+        {
+            return true;
         }
-        self.keyword_load_deferrals.by_target.is_empty()
-            || self
-                .keyword_load_deferrals
-                .by_target
-                .get(&crate::keyword_target(keyword).to_be_bytes())
-                .is_none_or(|&deadline| now >= deadline)
+        let target = crate::keyword_target(keyword).to_be_bytes();
+        [&self.keyword_load_deferrals, &self.keyword_pacing]
+            .into_iter()
+            .all(|holds| {
+                holds
+                    .by_target
+                    .get(&target)
+                    .is_none_or(|&deadline| now >= deadline)
+            })
+    }
+
+    /// Successive batches for a word converge on the same contacts. One
+    /// 150-file batch already consumes their three KEY permits. Keep this
+    /// independent of the per-file clocks so other terms remain eligible.
+    pub(crate) fn pace_keyword(&mut self, target: NodeId, now: Instant) {
+        // Ten starts per two seconds, plus up to 32 in-flight completions
+        // over a minute. Keep a hard bound even if those limits change.
+        const MAX_TARGETS: usize = 512;
+        self.keyword_pacing.prune(now);
+        self.keyword_pacing.insert(
+            target.to_be_bytes(),
+            now + emulebb_kad_dht::DESTINATION_WINDOW,
+            MAX_TARGETS,
+        );
+    }
+
+    /// A busy lookup never acquired a permit. Only the owner of this
+    /// reservation may cancel it, even if the same target was reused.
+    pub(crate) fn cancel_keyword_pacing(&mut self, target: NodeId, started_at: Instant) {
+        let id = target.to_be_bytes();
+        let until = started_at + emulebb_kad_dht::DESTINATION_WINDOW;
+        if self.keyword_pacing.by_target.get(&id) == Some(&until) {
+            self.keyword_pacing.by_target.remove(&id);
+            self.keyword_pacing.by_deadline.remove(&(until, id));
+        }
     }
 
     /// Apply the average `KADEMLIA2_PUBLISH_RES` load of a completed keyword
@@ -235,16 +396,16 @@ impl KadPublishSchedule {
         let seconds = KEYWORD_LOAD_DEFER_FULL_SECS * u64::from(node_load.min(100)) / 100;
         let target_node_id = target.to_be_bytes();
         self.prune_keyword_load_deferrals(now);
-        self.keyword_load_deferrals
-            .insert(
-                target_node_id,
-                now + Duration::from_secs(seconds),
-                KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
-            )
-            .then_some(MetadataKadKeywordLoadDeferral {
-                target_node_id,
-                deferred_until_s: wall_now_s.saturating_add(seconds as i64),
-            })
+        let inserted = self.keyword_load_deferrals.insert(
+            target_node_id,
+            now + Duration::from_secs(seconds),
+            KAD_KEYWORD_LOAD_DEFERRAL_LIMIT,
+        );
+        self.index.rescan |= inserted;
+        inserted.then_some(MetadataKadKeywordLoadDeferral {
+            target_node_id,
+            deferred_until_s: wall_now_s.saturating_add(seconds as i64),
+        })
     }
 
     pub(crate) fn hydrate_keyword_load_deferral(
@@ -267,7 +428,113 @@ impl KadPublishSchedule {
     }
 
     pub(crate) fn prune_keyword_load_deferrals(&mut self, now: Instant) {
+        let count = self.keyword_load_deferrals.by_target.len();
         self.keyword_load_deferrals.prune(now);
+        self.index.rescan |= self.keyword_load_deferrals.by_target.len() != count;
+    }
+
+    /// A changed public address invalidates old source attempts in constant
+    /// time. Retain the normal scan cursor, send budgets and other clocks.
+    pub(crate) fn observe_source_ip(&mut self, ip: Option<std::net::Ipv4Addr>) {
+        if let Some(ip) = ip {
+            match self.last_source_ip.replace(ip) {
+                // The first address may differ from a restored advertisement.
+                None => {
+                    self.quiet = None;
+                    self.index.rescan = true;
+                }
+                Some(old) if old != ip => self.retire_source_attempts(),
+                Some(_) => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_source_route(
+        &mut self,
+        reachability: SourcePublishReachability,
+        tcp_port: u16,
+        udp_port: u16,
+    ) {
+        self.observe_source_advertisement(
+            reachability,
+            self.last_source_ip,
+            tcp_port,
+            udp_port,
+            Some(udp_port),
+        );
+    }
+
+    /// Keep the actual advertised port for a new admission. A bound socket
+    /// alone cannot disprove a restored external mapping during startup.
+    pub(crate) fn observe_source_advertisement(
+        &mut self,
+        reachability: SourcePublishReachability,
+        public_ip: Option<std::net::Ipv4Addr>,
+        tcp_port: u16,
+        internal_udp_port: u16,
+        verified_udp_port: Option<u16>,
+    ) {
+        self.observe_source_ip(public_ip);
+        let route = MetadataKadSourceRoute {
+            reachability,
+            public_ip,
+            tcp_port,
+            udp_port: verified_udp_port.unwrap_or(internal_udp_port),
+        };
+        let verified = verified_udp_port.is_some();
+        let previous = self.last_source_route.replace(route);
+        if previous.is_none() || verified != self.source_udp_verified {
+            self.quiet = None;
+            self.index.rescan = true;
+        }
+        self.source_udp_verified = verified;
+        if previous.is_some_and(|old| {
+            old.reachability != route.reachability
+                || old.tcp_port != tcp_port
+                || old.udp_port != route.udp_port
+        }) {
+            self.retire_source_attempts();
+        }
+    }
+
+    pub(crate) fn source_snapshot(&self) -> Option<MetadataKadSourceRoute> {
+        self.last_source_route
+    }
+
+    fn retire_source_attempts(&mut self) {
+        self.quiet = None;
+        self.index.rescan = true;
+        self.retired_source_attempt = Some(self.last_source_attempt);
+    }
+
+    fn current_source(&self, source: &SourcePublication, buddy: Option<SocketAddrV4>) -> bool {
+        match source.origin {
+            SourceOrigin::Live {
+                attempt,
+                buddy_endpoint,
+            } => {
+                self.retired_source_attempt
+                    .is_none_or(|last| attempt.0.get() > last)
+                    && (buddy.is_none() || buddy == buddy_endpoint)
+            }
+            // Pre-154 clocks expire normally within five hours. There is no
+            // evidence for invalidating the entire library on upgrade.
+            SourceOrigin::Restored(None) => true,
+            // Restart can interrupt a bounded refresh. Compare each file at
+            // selection time, without treating its history as a live attempt.
+            SourceOrigin::Restored(Some(saved)) => {
+                saved
+                    .public_ip
+                    .zip(self.last_source_ip)
+                    .is_none_or(|(old, now)| old == now)
+                    && self.last_source_route.is_none_or(|live| {
+                        saved.reachability == live.reachability
+                            && saved.tcp_port == live.tcp_port
+                            && (!self.source_udp_verified || saved.udp_port == live.udp_port)
+                    })
+            }
+        }
     }
 
     /// A verified Buddy endpoint change makes the source due before its usual interval.
@@ -277,26 +544,49 @@ impl KadPublishSchedule {
         now: Instant,
         current_buddy_endpoint: Option<SocketAddrV4>,
     ) -> bool {
-        let Some(source) = self
-            .files
-            .get(file_hash)
-            .and_then(|state| state.last_source)
-        else {
-            return true;
-        };
-        (current_buddy_endpoint.is_some() && current_buddy_endpoint != source.buddy_endpoint)
-            || elapsed_since_publish(self.monotonic_nanos(now), source.at_nanos)
-                >= KAD_SOURCE_REPUBLISH_INTERVAL
+        self.files.get(file_hash).is_none_or(|state| {
+            let at = self.monotonic_nanos(now);
+            state.last_source.deadline(|source| {
+                if self.current_source(&source, current_buddy_endpoint) {
+                    source
+                        .at_nanos
+                        .saturating_add(duration_nanos(KAD_SOURCE_REPUBLISH_INTERVAL))
+                } else {
+                    order::FIRST
+                }
+            }) <= at
+        })
     }
 
     /// Record that the file's keyword was (re)published at `now`.
     pub(crate) fn mark_keyword_published(&mut self, file_hash: &str, keyword: &str, now: Instant) {
         let published_at = self.monotonic_nanos(now);
-        self.files
+        let first = self
+            .files
             .entry(file_hash.to_string())
             .or_default()
             .keywords
-            .insert(keyword.to_string(), published_at);
+            .insert(keyword.to_string(), published_at)
+            .is_none();
+        self.keyword_clock_changed(file_hash, Some((now, first)));
+    }
+
+    // A withdrawal or filename change can release a file for a new start
+    // while an older search is still finishing. Only its own clock can settle.
+    pub(crate) fn owns_keyword_attempt(
+        &self,
+        file_hash: &str,
+        keyword: &str,
+        started_at: Instant,
+    ) -> bool {
+        self.last_keyword(file_hash, keyword) == Some(self.monotonic_nanos(started_at))
+    }
+
+    pub(crate) fn owns_notes_attempt(&self, file_hash: &str, started_at: Instant) -> bool {
+        self.files
+            .get(file_hash)
+            .and_then(|state| state.last_notes.started())
+            == Some(self.monotonic_nanos(started_at))
     }
 
     /// Record that the file's source was (re)published at `now`.
@@ -314,15 +604,34 @@ impl KadPublishSchedule {
         self.last_source_attempt = generation.get();
         let attempt = SourcePublishAttempt(generation);
         let at_nanos = self.monotonic_nanos(now);
-        self.files
-            .entry(file_hash.to_string())
-            .or_default()
-            .last_source = Some(SourcePublication {
+        let state = self.files.entry(file_hash.to_string()).or_default();
+        let first = state.last_source.started().is_none();
+        // Replacing an elapsed or retired attempt starts a fresh interval.
+        // Local deferral and a busy slot must preserve the retry limit.
+        if !first {
+            state.mixed_lookup_retry_used = false;
+        }
+        state.last_source = FileClock::Started(SourcePublication {
             at_nanos,
-            buddy_endpoint,
-            attempt: Some(attempt),
+            origin: SourceOrigin::Live {
+                buddy_endpoint,
+                attempt,
+            },
         });
+        self.source_clock_changed(file_hash, Some(first));
         attempt
+    }
+
+    fn last_source(&self, file_hash: &str) -> Option<SourcePublication> {
+        self.files
+            .get(file_hash)
+            .and_then(|state| state.last_source.started())
+    }
+
+    // A retired route can make a refresh due early. Its prior clock still
+    // distinguishes the file from one without a source publication.
+    pub(super) fn has_source_clock(&self, file_hash: &str) -> bool {
+        self.last_source(file_hash).is_some()
     }
 
     pub(crate) fn owns_source_attempt(
@@ -330,10 +639,20 @@ impl KadPublishSchedule {
         file_hash: &str,
         attempt: SourcePublishAttempt,
     ) -> bool {
-        self.files
-            .get(file_hash)
-            .and_then(|state| state.last_source)
-            .and_then(|source| source.attempt)
+        self.last_source(file_hash)
+            .filter(|source| self.current_source(source, None))
+            .and_then(SourcePublication::attempt)
+            == Some(attempt)
+    }
+
+    /// A retired result can end its own pending display, never a replacement.
+    pub(crate) fn is_latest_source_attempt(
+        &self,
+        file_hash: &str,
+        attempt: SourcePublishAttempt,
+    ) -> bool {
+        self.last_source(file_hash)
+            .and_then(SourcePublication::attempt)
             == Some(attempt)
     }
 
@@ -342,37 +661,52 @@ impl KadPublishSchedule {
     /// on the file actually having a comment/rating (master
     /// `CKnownFile::PublishNotes`: only when `!comment.IsEmpty() || rating > 0`).
     pub(crate) fn notes_due(&self, file_hash: &str, now: Instant) -> bool {
-        match self.files.get(file_hash).and_then(|s| s.last_notes) {
-            None => true,
-            Some(last) => {
-                elapsed_since_publish(self.monotonic_nanos(now), last)
-                    >= KAD_NOTES_REPUBLISH_INTERVAL
-            }
-        }
+        self.files.get(file_hash).is_none_or(|state| {
+            state
+                .last_notes
+                .deadline(|last| last.saturating_add(duration_nanos(KAD_NOTES_REPUBLISH_INTERVAL)))
+                <= self.monotonic_nanos(now)
+        })
     }
 
-    /// Reset the file's NOTES publish clock so `notes_due` becomes true on the
-    /// next tick. The analog of the oracle `SetLastPublishTimeKadNotes(0)` called
+    /// Reset NOTES for the next tick or the supplied local retry deadline.
+    /// Editing a comment or rating uses the next tick, like the oracle
     /// from `CKnownFile::SetFileComment`/`SetFileRating` (KnownFile.cpp:1340,1360)
     /// when a comment/rating actually changes, so the edited note republishes
     /// promptly instead of waiting up to the 24h interval. Only the notes clock
     /// is touched; source/keyword timers are unaffected.
-    pub(crate) fn reset_notes(&mut self, file_hash: &str) {
+    pub(crate) fn reset_notes(&mut self, file_hash: &str, retry_at: Option<Instant>) {
+        let retry = retry_at.map(|at| self.monotonic_nanos(at));
+        self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
-            state.last_notes = None;
+            state.last_notes = retry.map_or(FileClock::Due, FileClock::DeferredUntil);
+            self.notes_clock_changed(file_hash);
         }
     }
 
-    /// Reset the file's SOURCE publish clock so `source_due` becomes true on the
-    /// next tick. The analog of the oracle `SetLastPublishTimeKadSrc(0, 0)` called
+    /// Grant one extra source lookup when pacing and timeouts together
+    /// prevented a STORE. The caller has checked the current attempt owner.
+    pub(crate) fn take_source_lookup_retry(&mut self, file_hash: &str) -> bool {
+        let Some(state) = self.files.get_mut(file_hash) else {
+            return false;
+        };
+        state.last_source.started().is_some()
+            && !std::mem::replace(&mut state.mixed_lookup_retry_used, true)
+    }
+
+    /// Reset SOURCE for the next tick or the supplied local retry deadline.
+    /// A busy search retries immediately, like the oracle
     /// when the source store search could not be CREATED
     /// (`PrepareLookup(STOREFILE, ...) == NULL`, SharedFileList.cpp:3389-3390) —
     /// nothing was sent, so the advanced-at-admission clock is rolled back for an
     /// immediate retry instead of waiting the 5h interval. Only the source clock
     /// is touched; keyword/notes timers are unaffected.
-    pub(crate) fn reset_source(&mut self, file_hash: &str) {
+    pub(crate) fn reset_source(&mut self, file_hash: &str, retry_at: Option<Instant>) {
+        let retry = retry_at.map(|at| self.monotonic_nanos(at));
+        self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
-            state.last_source = None;
+            state.last_source = retry.map_or(FileClock::Due, FileClock::DeferredUntil);
+            self.source_clock_changed(file_hash, None);
         }
     }
 
@@ -383,8 +717,10 @@ impl KadPublishSchedule {
     /// the keyword kind. Only this (file, keyword) pair is affected; sibling
     /// keywords and the source/notes timers are unaffected.
     pub(crate) fn reset_keyword(&mut self, file_hash: &str, keyword: &str) {
+        self.quiet = None;
         if let Some(state) = self.files.get_mut(file_hash) {
             state.keywords.remove(keyword);
+            self.keyword_clock_changed(file_hash, None);
         }
     }
 
@@ -394,7 +730,8 @@ impl KadPublishSchedule {
         self.files
             .entry(file_hash.to_string())
             .or_default()
-            .last_notes = Some(published_at);
+            .last_notes = FileClock::Started(published_at);
+        self.notes_clock_changed(file_hash);
     }
 
     /// Wall-clock ms of the file's last **source** publish (0 = never), for the
@@ -409,9 +746,8 @@ impl KadPublishSchedule {
         now_instant: Instant,
         now_unix_ms: i64,
     ) -> i64 {
-        self.files
-            .get(file_hash)
-            .and_then(|state| state.last_source)
+        self.last_source(file_hash)
+            .filter(|source| self.current_source(source, None))
             .map(|source| self.publish_wall_ms(source.at_nanos, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
@@ -428,7 +764,7 @@ impl KadPublishSchedule {
     ) -> i64 {
         self.files
             .get(file_hash)
-            .and_then(|state| state.last_notes)
+            .and_then(|state| state.last_notes.started())
             .map(|last| self.publish_wall_ms(last, now_instant, now_unix_ms))
             .unwrap_or(0)
     }
@@ -439,6 +775,8 @@ impl KadPublishSchedule {
         wall_now_s: i64,
         now: Instant,
     ) {
+        self.quiet = None;
+        self.index.rescan = true;
         let elapsed_s = wall_now_s.saturating_sub(publish.published_at_s).max(0);
         let age = Duration::from_secs(elapsed_s as u64);
         let published_at = self
@@ -452,13 +790,14 @@ impl KadPublishSchedule {
                     .insert(keyword.as_str().to_owned(), published_at);
             }
             MetadataKadOutboundPublishKey::Source => {
-                state.last_source = Some(SourcePublication {
+                state.last_source = FileClock::Started(SourcePublication {
                     at_nanos: published_at,
-                    buddy_endpoint: None,
-                    attempt: None,
+                    origin: SourceOrigin::Restored(publish.source_route),
                 });
             }
-            MetadataKadOutboundPublishKey::Notes => state.last_notes = Some(published_at),
+            MetadataKadOutboundPublishKey::Notes => {
+                state.last_notes = FileClock::Started(published_at)
+            }
         }
     }
 
@@ -471,6 +810,159 @@ impl KadPublishSchedule {
         self.files.retain(|hash, _| keep.contains(hash.as_str()));
     }
 
+    /// Inspect at most one physical window. A due row, uncertain clock or
+    /// incomplete scan always falls back to the ordinary ranked selection.
+    /// Once the prefix covers the catalog, quiet ticks cost one revision
+    /// check until the first deadline or an invalidation.
+    pub(crate) fn quiet_population(
+        &mut self,
+        catalog: &emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog,
+        now: Instant,
+        buddy: Option<SocketAddrV4>,
+        budget: usize,
+    ) -> Option<usize> {
+        let at = self.monotonic_nanos(now);
+        let mut scan = self
+            .quiet
+            .take()
+            .filter(|scan| {
+                scan.buddy == buddy
+                    && at < scan.until_nanos
+                    && catalog.publication_inputs_current(&scan.revision)
+            })
+            .unwrap_or_else(|| QuietScan {
+                revision: catalog.source_membership_revision(),
+                buddy,
+                inspected: 0,
+                eligible: 0,
+                until_nanos: i64::MAX,
+            });
+        for entry in catalog.iter().skip(scan.inspected).take(budget) {
+            if entry.is_share_source() {
+                let Some(deadline) = self.earliest_publish(entry, buddy) else {
+                    break;
+                };
+                if deadline <= at {
+                    break;
+                }
+                scan.until_nanos = scan.until_nanos.min(deadline);
+                scan.eligible += 1;
+            }
+            scan.inspected += 1;
+        }
+        let quiet = (scan.inspected == catalog.len()).then_some(scan.eligible);
+        self.quiet = Some(scan);
+        quiet
+    }
+
+    fn earliest_publish(
+        &self,
+        entry: &crate::Ed2kSharedEntry,
+        buddy: Option<SocketAddrV4>,
+    ) -> Option<i64> {
+        let state = self.files.get(&entry.file_hash)?;
+        let source = state.last_source.started()?;
+        if !self.current_source(&source, buddy) {
+            return None;
+        }
+        let mut deadline = source
+            .at_nanos
+            .saturating_add(duration_nanos(KAD_SOURCE_REPUBLISH_INTERVAL));
+        if file_has_publishable_note(&entry.comment, entry.rating) {
+            deadline = deadline.min(
+                state
+                    .last_notes
+                    .started()?
+                    .saturating_add(duration_nanos(KAD_NOTES_REPUBLISH_INTERVAL)),
+            );
+        }
+        // Preserve normal pruning of old filename terms, including on partials.
+        // A temporary global keyword deferral cannot be relied on after eviction.
+        if state.keyword_terms != crate::significant_keyword_words_unique(&entry.display_name) {
+            return None;
+        }
+        if entry.verified_complete {
+            for term in &state.keyword_terms {
+                let last = state.keywords.get(term)?;
+                deadline = deadline
+                    .min(last.saturating_add(duration_nanos(KAD_KEYWORD_REPUBLISH_INTERVAL)));
+            }
+        }
+        Some(deadline)
+    }
+
+    pub(crate) fn source_count_hint(&self) -> usize {
+        self.membership.as_ref().map_or(0, |(_, count)| *count)
+    }
+
+    /// Reconcile both publication maps even if today's tick cannot send.
+    /// The count and revision describe exactly the same locked snapshot.
+    pub(crate) fn reconcile_catalog(
+        &mut self,
+        catalog: &emulebb_ed2k::ed2k_transfer::IndexedSharedCatalog,
+        publication: &crate::shared_file_publication::SharedKadFilePublication,
+    ) -> usize {
+        self.index.dirty |= self
+            .membership
+            .as_ref()
+            .is_none_or(|(revision, _)| !catalog.publication_inputs_current(revision));
+        if let Some((revision, count)) = &mut self.membership
+            && let Some(changes) = catalog.source_membership_changes(revision)
+        {
+            for (hash, added) in changes {
+                if added {
+                    *count += 1;
+                } else {
+                    *count -= 1;
+                    if let Some(mut state) = self.files.remove(hash) {
+                        self.index.forget(hash, &mut state);
+                    }
+                    publication.forget(hash);
+                }
+            }
+            *revision = catalog.source_membership_revision();
+            return *count;
+        }
+
+        // A well-formed catalog already owns the exact source index. Do not
+        // allocate a second whole-library set for an initial or bulk snapshot.
+        let count = if let Some(keep) = catalog.indexed_source_filter() {
+            let count = catalog
+                .iter()
+                .filter(|entry| entry.is_share_source())
+                .count();
+            self.files.retain(|hash, state| {
+                let active = keep(hash);
+                if !active {
+                    self.index.forget(hash, state);
+                }
+                active
+            });
+            publication.retain_matching(keep);
+            count
+        } else {
+            // First-occurrence indexing cannot represent these exceptional
+            // rows. Preserve exact case-sensitive set semantics for them.
+            let keep: HashSet<&str> = catalog
+                .iter()
+                .filter(|entry| entry.is_share_source())
+                .map(|entry| entry.file_hash.as_str())
+                .collect();
+            self.files.retain(|hash, state| {
+                let active = keep.contains(hash.as_str());
+                if !active {
+                    self.index.forget(hash, state);
+                }
+                active
+            });
+            publication.retain_matching(|hash| keep.contains(hash));
+            keep.len()
+        };
+        self.membership = Some((catalog.source_membership_revision(), count));
+        count
+    }
+
+    #[cfg(test)]
     pub(crate) fn retain_only_set(&mut self, keep: &HashSet<String>) {
         self.files.retain(|hash, _| keep.contains(hash));
     }
@@ -524,6 +1016,22 @@ mod tests {
 
     const HASH: &str = "abc123";
     const KEYWORD: &str = "ubuntu";
+
+    #[test]
+    fn missing_partial_backoff_is_bounded_and_keeps_network_deadlines_free() {
+        let start = Instant::now();
+        let mut schedule = KadPublishSchedule::new();
+        for id in 0..=20 {
+            schedule.defer_unavailable_partial([id; 16], start);
+        }
+        assert_eq!(schedule.unavailable_partials.len(), 16);
+        assert!(schedule.partial_probe_due([0; 16], start));
+        assert!(!schedule.partial_probe_due([20; 16], start + Duration::from_secs(29)));
+        assert!(schedule.partial_probe_due([20; 16], start + Duration::from_secs(30)));
+        assert!(schedule.source_due(HASH, start, None));
+        assert!(schedule.keyword_due(HASH, KEYWORD, start));
+        assert!(schedule.notes_due(HASH, start));
+    }
 
     fn gate(
         kad_connected: bool,
@@ -655,7 +1163,7 @@ mod tests {
             starts + 1 + crate::KAD_KEYWORD_PUBLISH_IN_FLIGHT_CAP
         );
 
-        let mut deferrals = KeywordLoadDeferrals::default();
+        let mut deferrals = KeywordDeferrals::default();
         let start = Instant::now();
         let earlier = start + Duration::from_secs(10);
         let later = start + Duration::from_secs(20);
@@ -688,6 +1196,96 @@ mod tests {
     }
 
     #[test]
+    fn public_ip_replacement_retires_pending_source_acks_without_republishing_keywords() {
+        let mut schedule = KadPublishSchedule::new();
+        let now = Instant::now();
+        let ip = "192.0.2.1".parse().unwrap();
+        schedule.observe_source_ip(Some(ip));
+        let first = schedule.mark_source_published("file", now, None);
+        schedule.mark_keyword_published("file", "keyword", now);
+        schedule.mark_notes_published("file", now);
+        schedule.observe_source_ip(None);
+        schedule.observe_source_ip(Some(ip));
+        assert!(!schedule.source_due("file", now, None));
+        schedule.observe_source_ip(Some("192.0.2.2".parse().unwrap()));
+        assert!(schedule.source_due("file", now, None));
+        assert!(!schedule.owns_source_attempt("file", first));
+        assert!(!schedule.keyword_due("file", "keyword", now));
+        assert!(!schedule.notes_due("file", now));
+        let second = schedule.mark_source_published("file", now, None);
+        assert!(schedule.owns_source_attempt("file", second));
+        assert!(!schedule.source_due("file", now, None));
+    }
+
+    #[test]
+    fn mixed_source_retry_survives_busy_and_paced_deferrals_only_once_per_interval() {
+        let mut schedule = KadPublishSchedule::new();
+        let now = Instant::now();
+        let retry = now + emulebb_kad_dht::DESTINATION_WINDOW;
+        assert!(!schedule.take_source_lookup_retry("file"));
+        schedule.mark_source_published("file", now, None);
+        assert!(schedule.take_source_lookup_retry("file"));
+        schedule.reset_source("file", Some(retry));
+        assert!(!schedule.take_source_lookup_retry("file"));
+
+        // Losing a slot or finding all contacts paced does not buy
+        // another retry for an unanswered lookup on this turn.
+        schedule.mark_source_published("file", retry, None);
+        schedule.reset_source("file", None);
+        schedule.mark_source_published("file", retry, None);
+        let next = retry + emulebb_kad_dht::DESTINATION_WINDOW;
+        schedule.reset_source("file", Some(next));
+        schedule.mark_source_published("file", next, None);
+        assert!(!schedule.take_source_lookup_retry("file"));
+        assert!(!schedule.source_due("file", next + emulebb_kad_dht::DESTINATION_WINDOW, None));
+
+        let renewal = next + KAD_SOURCE_REPUBLISH_INTERVAL;
+        assert!(schedule.source_due("file", renewal, None));
+        schedule.mark_source_published("file", renewal, None);
+        assert!(schedule.take_source_lookup_retry("file"));
+    }
+
+    #[test]
+    fn route_change_retires_only_source_work_and_ignores_same_endpoint_refreshes() {
+        use SourcePublishReachability::{BuddyRelay, DirectUdpCallback, Open};
+        let mut schedule = KadPublishSchedule::new();
+        let now = Instant::now();
+        let relay = BuddyRelay {
+            buddy_ip: "192.0.2.7".parse().unwrap(),
+            buddy_kad_port: 4680,
+        };
+        let endpoint = "192.0.2.7:4680".parse().unwrap();
+        schedule.mark_keyword_published(HASH, KEYWORD, now);
+        schedule.mark_notes_published(HASH, now);
+        schedule.observe_source_route(relay, 4662, 4672);
+        let mut last = schedule.mark_source_published(HASH, now, Some(endpoint));
+
+        for (route, tcp, udp) in [
+            (DirectUdpCallback, 4662, 4672),
+            (DirectUdpCallback, 4662, 53000),
+            (DirectUdpCallback, 4662, 53001),
+            (DirectUdpCallback, 4663, 53001),
+            (Open, 4663, 53001),
+            (relay, 4663, 53001),
+            (Open, 4663, 53001),
+        ] {
+            let buddy = (route == relay).then_some(endpoint);
+            schedule.observe_source_route(route, tcp, udp);
+            assert!(!schedule.owns_source_attempt(HASH, last));
+            assert!(schedule.is_latest_source_attempt(HASH, last));
+            assert!(schedule.source_due(HASH, now, buddy));
+            let new = schedule.mark_source_published(HASH, now, buddy);
+            assert!(!schedule.is_latest_source_attempt(HASH, last));
+            schedule.observe_source_route(route, tcp, udp);
+            assert!(!schedule.source_due(HASH, now, buddy));
+            assert!(schedule.owns_source_attempt(HASH, new));
+            assert!(!schedule.keyword_due(HASH, KEYWORD, now));
+            assert!(!schedule.notes_due(HASH, now));
+            last = new;
+        }
+    }
+
+    #[test]
     fn source_republishes_when_verified_buddy_endpoint_changes() {
         let mut sched = KadPublishSchedule::new();
         let t0 = Instant::now();
@@ -717,6 +1315,60 @@ mod tests {
             previous = current;
         }
         assert_eq!(sched.files.len(), 1);
+    }
+
+    #[test]
+    fn buddy_port_reuse_rejects_pending_acks_and_preserves_other_publish_clocks() {
+        let mut sched = KadPublishSchedule::new();
+        let start = Instant::now();
+        let first = "198.51.100.10:4672".parse().unwrap();
+        let second = "198.51.100.10:4680".parse().unwrap();
+        sched.mark_keyword_published(HASH, KEYWORD, start);
+        sched.mark_notes_published(HASH, start);
+        let pending = sched.mark_source_published(HASH, start, Some(first));
+
+        // A delayed ACK can arrive after the original port is in use again.
+        let mut latest = pending;
+        let mut now = start;
+        for endpoint in [second, first].into_iter().cycle().take(32) {
+            now += Duration::from_secs(1);
+            assert!(sched.source_due(HASH, now, Some(endpoint)));
+            let previous = latest;
+            latest = sched.mark_source_published(HASH, now, Some(endpoint));
+            assert!(!sched.owns_source_attempt(HASH, pending));
+            assert!(!sched.owns_source_attempt(HASH, previous));
+            assert!(sched.owns_source_attempt(HASH, latest));
+            assert!(!sched.source_due(HASH, now, Some(endpoint)));
+        }
+        assert_eq!(sched.files.len(), 1);
+
+        // Losing evidence is not a confirmed route change. Only the
+        // subsequent open verdict supersedes the last relay's publication.
+        let tick = Duration::from_secs(1);
+        let direct = now + tick;
+        sched.observe_source_route(
+            SourcePublishReachability::BuddyRelay {
+                buddy_ip: *first.ip(),
+                buddy_kad_port: first.port(),
+            },
+            4662,
+            4672,
+        );
+        assert!(!sched.source_due(HASH, direct, None));
+        sched.observe_source_route(SourcePublishReachability::Open, 4662, 4672);
+        assert!(!sched.owns_source_attempt(HASH, latest));
+        assert!(sched.source_due(HASH, direct, None));
+        let open = sched.mark_source_published(HASH, direct, None);
+        assert!(!sched.owns_source_attempt(HASH, latest));
+        assert!(sched.owns_source_attempt(HASH, open));
+        assert!(!sched.source_due(HASH, direct, None));
+
+        let keyword = start + KAD_KEYWORD_REPUBLISH_INTERVAL;
+        let notes = start + KAD_NOTES_REPUBLISH_INTERVAL;
+        assert!(!sched.keyword_due(HASH, KEYWORD, keyword - tick));
+        assert!(sched.keyword_due(HASH, KEYWORD, keyword));
+        assert!(!sched.notes_due(HASH, notes - tick));
+        assert!(sched.notes_due(HASH, notes));
     }
 
     #[test]
@@ -768,13 +1420,13 @@ mod tests {
         sched.mark_source_published(HASH, t0, None);
         assert!(!sched.notes_due(HASH, t0));
 
-        sched.reset_notes(HASH);
+        sched.reset_notes(HASH, None);
         assert!(sched.notes_due(HASH, t0));
         // Source timer untouched by a notes reset.
         assert!(!sched.source_due(HASH, t0, None));
 
         // Resetting an unknown file is a harmless no-op (stays due-by-default).
-        sched.reset_notes("unknownhash");
+        sched.reset_notes("unknownhash", None);
         assert!(sched.notes_due("unknownhash", t0));
     }
 
@@ -789,13 +1441,13 @@ mod tests {
         sched.mark_notes_published(HASH, t0);
         assert!(!sched.source_due(HASH, t0, None));
 
-        sched.reset_source(HASH);
+        sched.reset_source(HASH, None);
         assert!(sched.source_due(HASH, t0, None));
         // Notes timer untouched by a source reset.
         assert!(!sched.notes_due(HASH, t0));
 
         // Resetting an unknown file is a harmless no-op (stays due-by-default).
-        sched.reset_source("unknownhash");
+        sched.reset_source("unknownhash", None);
         assert!(sched.source_due("unknownhash", t0, None));
     }
 

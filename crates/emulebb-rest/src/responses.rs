@@ -8,8 +8,8 @@ use anyhow::Result;
 use emulebb_core::ed2k_file_extension;
 use emulebb_core::{
     AppInfo, AppLifecycle, BUILD_ARCHITECTURE, BUILD_CHANNEL, BUILD_FLAVOR, BUILD_SOURCE_REVISION,
-    EmulebbCore, NatStatusSnapshot, NetworkBindingStatus, NetworkDiagnostics, NetworkStatus,
-    Search, SearchSpec, ServerInfo, Status, TransferStats, TransferThroughputStats,
+    EmulebbCore, KadFirewallVerdict, NatStatusSnapshot, NetworkBindingStatus, NetworkDiagnostics,
+    NetworkStatus, Search, SearchSpec, ServerInfo, Status, TransferStats, TransferThroughputStats,
     UploadPolicyMetrics, VpnGuardProbeStatus, VpnGuardStatus,
 };
 use serde_json::{Value, json};
@@ -98,7 +98,7 @@ pub(crate) fn stats_response(
         "ed2kHighId": ed2k_high_id,
         "kadRunning": status.kad.running,
         "kadConnected": kad_connected,
-        "kadFirewallState": firewall_state(status.kad.firewalled)
+        "kadFirewallState": KadFirewallVerdict::from_firewalled(status.kad.firewalled)
     })
 }
 
@@ -122,6 +122,7 @@ pub(crate) async fn status_response(state: &RestState) -> Result<Value> {
         shared_hashing_count,
         scan.reload_progress,
         &upload_policy,
+        guard.startup_blocked,
     )
     .await;
     Ok(json!({
@@ -146,6 +147,7 @@ pub(crate) async fn runtime_diagnostics_response(state: &RestState) -> Result<Va
         scan.hashing_count,
         scan.reload_progress,
         &upload_policy,
+        state.core.vpn_guard_status().startup_blocked,
     )
     .await)
 }
@@ -157,8 +159,13 @@ async fn runtime_diagnostics_response_with(
     shared_hashing_count: i64,
     shared_directory_reload_progress: impl serde::Serialize,
     upload_policy: &UploadPolicyMetrics,
+    p2p_egress_blocked: bool,
 ) -> Value {
     let process_resources = state.process_resources.snapshot().await;
+    let writer = state.core.diagnostic_writer_health();
+    let output_blocked = writer.storage_authority_faulted
+        || writer.writer_io_faulted
+        || writer.storage_block_reason.is_some();
     json!({
         "processId": std::process::id(),
         "processResources": process_resources,
@@ -166,7 +173,11 @@ async fn runtime_diagnostics_response_with(
         "sharedFileCount": shared_file_count,
         "sharedHashingCount": shared_hashing_count,
         "sharedDirectoryReloadProgress": shared_directory_reload_progress,
-        "diagnosticWriter": state.core.diagnostic_writer_health(),
+        "p2pEgressBlocked": p2p_egress_blocked,
+        "downloadsWaitingForStorage": state.core.download_storage_wait_count(),
+        "diagnosticOutputBlocked": output_blocked,
+        "persistence": state.core.persistence_diagnostics(),
+        "diagnosticWriter": writer,
         "ed2kPublish": state.core.ed2k_publish_diagnostics(),
         "kadPublish": state.core.kad_publish_diagnostics(),
         "downloadEvents": state.core.download_event_diagnostics(),
@@ -290,7 +301,7 @@ fn kad_response(kad: &NetworkStatus, network: &Value, blocked: bool) -> Value {
     json!({
         "running": kad.running,
         "connected": kad.connected,
-        "firewallState": firewall_state(kad.firewalled),
+        "firewallState": KadFirewallVerdict::from_firewalled(kad.firewalled),
         "bootstrapping": kad.bootstrapping.unwrap_or(false),
         "bootstrapProgress": kad.bootstrap_progress,
         "contactCount": contact_count,
@@ -405,14 +416,6 @@ pub(crate) fn server_status_value(
     })
 }
 
-fn firewall_state(firewalled: Option<bool>) -> &'static str {
-    match firewalled {
-        Some(true) => "firewalled",
-        Some(false) => "open",
-        None => "unknown",
-    }
-}
-
 fn ed2k_id_state(connected: bool, firewalled: Option<bool>) -> &'static str {
     match connected.then_some(firewalled).flatten() {
         Some(true) => "low",
@@ -453,6 +456,11 @@ pub(crate) fn search_summary_response(
             "lengthSeconds":s.media_length_seconds,"bitrateKbps":s.media_bitrate_kbps,"codec":s.media_codec},
         "rating":s.rating,"aichHash":(!s.aich_hash.is_empty()).then_some(&s.aich_hash),"complete":s.complete,"directory":s.directory,
         "extension":ed2k_file_extension(&s.name).unwrap_or_default(),
+        "nameWarning":row.title_conflict.map(|evidence|json!({
+            "reason":"conflicting-titles",
+            "distinctTitles":evidence.titles, "reportingNetworks":evidence.reporting_networks,
+            "observationsReviewed":evidence.observations_reviewed, "truncated":evidence.truncated,
+        })),
         "local":{"inLibrary":row.local.in_library,"onDisk":row.local.on_disk,"shared":row.local.shared,
             "downloadId":row.local.download_id.map(|id|id.to_string()),
             "lastCompletedAt":row.local.last_completed_at_s,
@@ -619,7 +627,28 @@ mod tests {
         assert_eq!(value["ports"]["udp"], 0);
         assert_eq!(value["binding"]["resolveResult"], "default");
         assert_eq!(value["diagnostics"]["readiness"], "disabled");
+        assert_eq!(value["diagnostics"]["ed2kCallbackRefreshPending"], false);
+        assert_eq!(value["diagnostics"]["kadTcpVerdict"], "unknown");
+        assert_eq!(value["diagnostics"]["kadUdpVerdict"], "unknown");
         assert_eq!(value["diagnostics"]["endpoints"], json!([]));
+    }
+
+    #[test]
+    fn server_id_and_two_kad_verdicts_are_independent() {
+        use emulebb_core::{Ed2kServerVerdict, KadFirewallVerdict};
+        let diagnostics = NetworkDiagnostics {
+            ed2k_server_verdict: Ed2kServerVerdict::HighId,
+            ed2k_callback_refresh_pending: true,
+            kad_tcp_verdict: KadFirewallVerdict::Firewalled,
+            kad_udp_verdict: KadFirewallVerdict::Open,
+            ..NetworkDiagnostics::default()
+        };
+        let value = network_response(None, &VpnGuardStatus::off(), &diagnostics);
+        let fields = &value["diagnostics"];
+        assert_eq!(fields["ed2kServerVerdict"], "high_id");
+        assert_eq!(fields["ed2kCallbackRefreshPending"], true);
+        assert_eq!(fields["kadTcpVerdict"], "firewalled");
+        assert_eq!(fields["kadUdpVerdict"], "open");
     }
 
     #[test]

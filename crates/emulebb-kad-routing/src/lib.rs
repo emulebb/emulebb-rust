@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Kad routing table implementation with oracle-style zone splitting and
 //! anti-clustering limits.
 //!

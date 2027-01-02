@@ -51,6 +51,13 @@ CREATE TABLE app_settings (
     )
 ) STRICT;
 
+CREATE TABLE nat_port_hints (
+    transport TEXT PRIMARY KEY CHECK(transport IN ('tcp', 'udp')),
+    scope_sha256 BLOB NOT NULL CHECK(length(scope_sha256) = 32),
+    external_port INTEGER NOT NULL CHECK(external_port BETWEEN 1 AND 65535),
+    verified_at_s INTEGER NOT NULL CHECK(verified_at_s >= 0)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),
     name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK(instr(name, char(0)) = 0 AND length(name) BETWEEN 1 AND 64 AND substr(name, 1, 1) GLOB '[A-Za-z0-9]' AND name NOT GLOB '*[^A-Za-z0-9-]*'),
@@ -115,6 +122,22 @@ CREATE TABLE peer_browse_snapshot_files (
 
 CREATE INDEX peer_browse_snapshot_files_by_directory
     ON peer_browse_snapshot_files(peer_id, directory, ordinal);
+
+CREATE TABLE peer_browse_snapshot_metadata (
+    peer_id INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    rating INTEGER NOT NULL CHECK(rating BETWEEN 0 AND 5),
+    artist TEXT NOT NULL CHECK(length(CAST(artist AS BLOB)) <= 1024),
+    album TEXT NOT NULL CHECK(length(CAST(album AS BLOB)) <= 1024),
+    title TEXT NOT NULL CHECK(length(CAST(title AS BLOB)) <= 1024),
+    codec TEXT NOT NULL CHECK(length(CAST(codec AS BLOB)) <= 1024),
+    length_seconds INTEGER NOT NULL CHECK(length_seconds BETWEEN 0 AND 4294967295),
+    bitrate_kbps INTEGER NOT NULL CHECK(bitrate_kbps BETWEEN 0 AND 4294967295),
+    PRIMARY KEY(peer_id, ordinal),
+    FOREIGN KEY(peer_id, ordinal) REFERENCES peer_browse_snapshot_files(peer_id, ordinal) ON DELETE CASCADE,
+    CHECK(rating > 0 OR artist <> '' OR album <> '' OR title <> '' OR codec <> ''
+          OR length_seconds > 0 OR bitrate_kbps > 0)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE known_files (
     id INTEGER PRIMARY KEY,
@@ -934,12 +957,23 @@ CREATE TABLE download_job_sources (
     first_seen_at_s INTEGER NOT NULL CHECK(first_seen_at_s >= 0),
     last_seen_at_s INTEGER NOT NULL CHECK(last_seen_at_s >= 0),
     last_outcome TEXT NOT NULL DEFAULT '',
+    kad_low_id INTEGER NOT NULL DEFAULT 0 CHECK(
+        kad_low_id = 0 OR (kad_low_id = 1 AND user_hash IS NOT NULL
+            AND low_client_id IS NULL AND server_ip IS NULL AND discovery_source IS 3)),
+    verified_direct_at_s INTEGER CHECK(verified_direct_at_s IS NULL OR (
+        verified_direct_at_s >= 0 AND user_hash IS NOT NULL AND low_client_id IS NULL AND kad_low_id = 0)),
     CHECK((server_ip IS NULL) = (server_port IS NULL)),
     CHECK(low_client_id IS NULL OR server_ip IS NOT NULL)
 ) STRICT;
 
 CREATE UNIQUE INDEX download_job_sources_identity_idx
-ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL;
+ON download_job_sources(job_id, ip, tcp_port) WHERE low_client_id IS NULL AND kad_low_id=0;
+
+CREATE UNIQUE INDEX download_job_sources_verified_direct_idx
+ON download_job_sources(job_id, user_hash) WHERE verified_direct_at_s IS NOT NULL;
+
+CREATE UNIQUE INDEX download_job_sources_kad_idx
+ON download_job_sources(job_id, user_hash) WHERE kad_low_id=1;
 
 CREATE UNIQUE INDEX download_job_sources_callback_idx
 ON download_job_sources(job_id, server_ip, server_port, low_client_id)
@@ -1047,6 +1081,18 @@ CREATE TABLE kad_routing_contacts (
     created_at_seconds INTEGER NOT NULL CHECK(created_at_seconds >= 0)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE kad_buddy_candidates (
+    slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 15),
+    route_key BLOB NOT NULL CHECK(length(route_key) = 32),
+    ip INTEGER NOT NULL UNIQUE CHECK(ip BETWEEN 1 AND 4294967295),
+    udp_port INTEGER NOT NULL CHECK(udp_port BETWEEN 1 AND 65535),
+    tcp_port INTEGER NOT NULL CHECK(tcp_port BETWEEN 1 AND 65535),
+    client_hash BLOB NOT NULL UNIQUE CHECK(length(client_hash) = 16 AND client_hash <> zeroblob(16)),
+    verified_at_s INTEGER NOT NULL CHECK(verified_at_s >= 0),
+    retry_at_s INTEGER NOT NULL CHECK(retry_at_s >= 0),
+    unanswered INTEGER NOT NULL CHECK(unanswered BETWEEN 0 AND 2)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE kad_keyword_publishes (
     id INTEGER PRIMARY KEY,
     size_bytes BLOB NOT NULL CHECK(length(size_bytes) = 8),
@@ -1095,6 +1141,22 @@ CREATE TABLE kad_outbound_publish_schedule (
     keyword TEXT NOT NULL DEFAULT '',
     published_at_s INTEGER NOT NULL CHECK(published_at_s >= 0),
     updated_at_s INTEGER NOT NULL CHECK(updated_at_s >= 0),
+    source_ip INTEGER CHECK(source_ip BETWEEN 1 AND 4294967295),
+    source_tcp_port INTEGER CHECK(source_tcp_port BETWEEN 1 AND 65535),
+    source_udp_port INTEGER CHECK(source_udp_port BETWEEN 1 AND 65535),
+    buddy_ip INTEGER CHECK(buddy_ip BETWEEN 1 AND 4294967295),
+    buddy_kad_port INTEGER CHECK(buddy_kad_port BETWEEN 1 AND 65535),
+    source_route TEXT CHECK(
+        CASE WHEN source_route IS NULL THEN
+            source_ip IS NULL AND source_tcp_port IS NULL AND source_udp_port IS NULL
+            AND buddy_ip IS NULL AND buddy_kad_port IS NULL
+        ELSE
+            publish_kind = 'source' AND source_route IN ('open', 'direct_udp', 'buddy')
+            AND source_tcp_port IS NOT NULL AND source_udp_port IS NOT NULL
+            AND (source_route = 'buddy') = (buddy_ip IS NOT NULL)
+            AND (source_route = 'buddy') = (buddy_kad_port IS NOT NULL)
+        END
+    ),
     -- Measure UTF-8 bytes so leading NULs count the same way here and in Rust.
     CHECK((publish_kind = 'keyword') = (length(CAST(keyword AS BLOB)) > 0)),
     PRIMARY KEY(ed2k_hash, publish_kind, keyword)

@@ -76,6 +76,20 @@ impl CallbackPreparations {
         Some(state.pending.swap_remove(index))
     }
 
+    pub(super) fn defer_pending(&self) {
+        let pending = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut state.pending)
+        };
+        for mut entry in pending {
+            let available = entry.available.take();
+            drop(entry);
+            if let Some(available) = available {
+                let _ = available.send(Ed2kCallbackPreparationOutcome::Deferred);
+            }
+        }
+    }
+
     pub(super) fn defer(&self, id: Ed2kCallbackPreparationId) {
         if let Some(mut pending) = self.remove(id) {
             let available = pending.available.take();

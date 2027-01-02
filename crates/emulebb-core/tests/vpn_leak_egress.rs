@@ -18,6 +18,9 @@
 //! (tools/vpn_leak_local_gate.py) — CI cannot reproduce a real multi-NIC tunnel.
 #![cfg(feature = "egress-audit")]
 
+#[path = "support/test_dir.rs"]
+mod test_dir;
+
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
@@ -31,6 +34,7 @@ use emulebb_core::{Ed2kNetworkConfig, EmulebbCore, VpnGuardConfig};
 use emulebb_ed2k::{NatConfig, config::Ed2kRuntimeConfig, ed2k_tcp::Ed2kSecureIdent};
 use emulebb_index::{FileIndex, KadLocalStoreConfig, SnoopQueueConfig};
 use emulebb_kad_dht::socket_opts::egress_audit;
+use test_dir::unique_test_dir;
 
 /// The deterministic local interface used to exercise egress pinning in CI.
 fn tunnel_ip() -> Ipv4Addr {
@@ -45,7 +49,7 @@ fn tunnel_if_index() -> u32 {
 
 #[tokio::test]
 async fn tunnel_up_every_p2p_socket_is_bound_and_pinned_to_the_tunnel() {
-    let transfer_root = unique_runtime_dir("leak-egress-up");
+    let transfer_root = unique_test_dir("leak-egress-up");
     let bound = Arc::new(AtomicBool::new(true));
     let network = tunnel_network_config(&transfer_root, true, Some(Arc::clone(&bound)));
     let core = build_core(&transfer_root, network);
@@ -84,7 +88,7 @@ async fn tunnel_up_every_p2p_socket_is_bound_and_pinned_to_the_tunnel() {
 
 #[tokio::test]
 async fn tunnel_down_opens_zero_p2p_sockets_but_control_plane_answers() {
-    let transfer_root = unique_runtime_dir("leak-egress-down");
+    let transfer_root = unique_test_dir("leak-egress-down");
     // Tunnel not confirmed: fail closed.
     let network = tunnel_network_config(&transfer_root, false, None);
     let core = build_core(&transfer_root, network);
@@ -115,7 +119,7 @@ async fn tunnel_down_opens_zero_p2p_sockets_but_control_plane_answers() {
 
 #[tokio::test]
 async fn tunnel_pulled_mid_run_opens_no_new_p2p_socket() {
-    let transfer_root = unique_runtime_dir("leak-egress-pull");
+    let transfer_root = unique_test_dir("leak-egress-pull");
     let bound = Arc::new(AtomicBool::new(true));
     let network = tunnel_network_config(&transfer_root, true, Some(Arc::clone(&bound)));
     let core = build_core(&transfer_root, network);
@@ -136,6 +140,103 @@ async fn tunnel_pulled_mid_run_opens_no_new_p2p_socket() {
         "tunnel pulled mid-run: no NEW P2P socket may open, observed: {records:?}"
     );
     egress_audit::reset();
+
+    live_tunnel_loss_stops_new_sockets_and_recovery_repins_them().await;
+}
+
+async fn live_tunnel_loss_stops_new_sockets_and_recovery_repins_them() {
+    use std::time::Duration;
+    let root = unique_test_dir("leak-live-recovery");
+    let network = tunnel_network_config(&root, true, Some(Arc::new(AtomicBool::new(true))));
+    let core = build_core(&root, network);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let monitor = tokio::spawn({
+        let core = core.clone();
+        async move { core.run_p2p_revocations_until_shutdown(shutdown).await }
+    });
+
+    core.connect_ed2k().await.unwrap();
+    // Retire a live binding, without a preceding operator disconnect.
+    core.publish_p2p_binding(None, None, false);
+    egress_audit::reset();
+    assert!(core.vpn_guard_status().startup_blocked);
+    assert!(core.start_kad().await.is_err());
+    assert!(core.connect_ed2k().await.is_err());
+    assert_eq!(core.app_info().name, "eMuleBB");
+    cancelled_source_walk_after_route_loss().await;
+    assert!(egress_audit::snapshot().is_empty());
+
+    let routing_id = emulebb_ed2k::detect_interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|iface| iface.owns_ipv4(tunnel_ip()))
+        .unwrap()
+        .routing_id
+        .unwrap();
+    let binding = emulebb_ed2k::networking::EgressBinding::new(
+        tunnel_ip(),
+        emulebb_ed2k::networking::EgressRoute::AdmittedInterface(routing_id),
+    );
+    core.publish_p2p_binding(Some(binding.clone()), None, false);
+    assert!(core.connect_ed2k().await.is_err());
+    assert!(egress_audit::snapshot().is_empty());
+    core.publish_p2p_binding(Some(binding), None, true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !core.status().await.ed2k.running || egress_audit::snapshot().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tunnel re-admission should restore the requested session");
+    stop.send_replace(true);
+    monitor.await.unwrap();
+    core.disconnect_ed2k().await.unwrap();
+    let index = tunnel_if_index();
+    let records = egress_audit::snapshot();
+    assert!(!records.is_empty());
+    for record in records {
+        let local = record.local.expect("recovered P2P socket was not bound");
+        assert_eq!(local.ip(), IpAddr::V4(tunnel_ip()));
+        assert_eq!(record.pinned_if_index, Some(index));
+    }
+    egress_audit::reset();
+}
+
+/// A worker can have the old server list ready when its supervisor revokes
+/// the route. The cancelled walk must not even open the UDP socket.
+async fn cancelled_source_walk_after_route_loss() {
+    use emulebb_ed2k::ed2k_server::{
+        Ed2kUdpSourceBatchSearchOptions, Ed2kUdpSourceBatchTarget, search_source_udp_server_batches,
+    };
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let config = Ed2kRuntimeConfig {
+        server_endpoints: vec![format!("{}:4661", tunnel_ip())],
+        egress_route: emulebb_ed2k::networking::EgressRoute::StrictInterface,
+        ..Default::default()
+    };
+    let targets = [Ed2kUdpSourceBatchTarget {
+        file_hash: emulebb_kad_proto::Ed2kHash::from_bytes([0x21; 16]),
+        file_size: 1024,
+    }];
+    let results = search_source_udp_server_batches(
+        Ed2kUdpSourceBatchSearchOptions {
+            bind_ip: tunnel_ip(),
+            config: &config,
+            preferred_endpoint: None,
+            excluded_endpoint: None,
+            dead_server_endpoints: &[],
+            max_attempts: 1,
+            targets: &targets,
+            last_sent_at: None,
+            timeout: std::time::Duration::from_secs(1),
+            cancel: &cancelled,
+        },
+        |_, _| panic!("a cancelled source walk sent a packet"),
+    )
+    .await
+    .unwrap();
+    assert!(results.is_empty());
 }
 
 fn build_core(transfer_root: &Path, network: Ed2kNetworkConfig) -> EmulebbCore {
@@ -200,28 +301,4 @@ fn tunnel_network_config(
         ip_filter_path: None,
         ip_filter_level: emulebb_ed2k::ipfilter::DEFAULT_FILTER_LEVEL,
     }
-}
-
-fn unique_runtime_dir(name: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock before unix epoch")
-        .as_nanos();
-    let path = rust_test_tmp_root().join(format!(
-        "emulebb-rust-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create runtime dir");
-    path
-}
-
-fn rust_test_tmp_root() -> std::path::PathBuf {
-    if let Some(root) = std::env::var_os("EMULEBB_RUST_TEST_SCRATCH") {
-        return std::path::PathBuf::from(root);
-    }
-    std::env::var_os("EMULEBB_WORKSPACE_OUTPUT_ROOT")
-        .map(std::path::PathBuf::from)
-        .map(|root| root.join("tmp").join("emulebb-rust-tests"))
-        .unwrap_or_else(|| std::env::temp_dir().join("emulebb-rust-tests"))
 }

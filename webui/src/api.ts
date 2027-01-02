@@ -14,14 +14,44 @@ export type ApiError = {
   };
 };
 
+type Recovery = "committed" | "uncertain" | "batch" | { retryAfterSeconds: number };
+
+function recoveryFor(method: string, path: string, response: Response, error?: ApiError["error"]): Recovery | undefined {
+  if (response.status !== 503) return;
+  const storageRead = method === "GET" && path === "storage" && error?.code === "PERSISTENCE_BUSY";
+  const captureRefusal = error?.code === "SERVICE_BUSY" && (
+    (method === "POST" && path === "diagnostics/bundles") ||
+    (method === "GET" && path === "diagnostics/support-report")
+  );
+  if (storageRead || captureRefusal) {
+    const delay = response.headers.get("Retry-After");
+    if (delay && /^[1-9][0-9]?$/.test(delay) && Number(delay) <= 60) return { retryAfterSeconds: Number(delay) };
+    return;
+  }
+  if (method === "GET") return;
+  if (error?.code === "PERSISTENCE_COMMITTED" && isRecord(error.details) && error.details.committed === true) return "committed";
+  if (error?.code === "PERSISTENCE_UNAVAILABLE" || error?.code === "PERSISTENCE_BUSY" || error?.code === "PERSISTENCE_COMMITTED") return "uncertain";
+}
+
+function recoveryMessage(message: string, recovery?: Recovery): string {
+  switch (recovery) {
+    case undefined: return message;
+    case "committed": return `${message} The change was saved. Check its current state before taking further action.`;
+    case "uncertain": return `${message} The change may have been saved. Check its current state before trying again.`;
+    case "batch": return `${message} Check each affected item. Retry only outstanding changes.`;
+    default: return `${message} Try again in ${recovery.retryAfterSeconds} ${recovery.retryAfterSeconds === 1 ? "second" : "seconds"}.`;
+  }
+}
+
 export class RestError extends Error {
   constructor(
     message: string,
     public readonly status: number,
     public readonly code?: string,
-    public readonly details?: unknown
+    public readonly details?: unknown,
+    public readonly recovery?: Recovery
   ) {
-    super(message);
+    super(recoveryMessage(message, recovery));
     this.name = "RestError";
   }
 }
@@ -109,7 +139,54 @@ export type StorageLocation = {
 
 export type StorageStatus = { locations: StorageLocation[] };
 
+export type KadPublishCoverage = {
+  eligibleFiles: number;
+  firstSourceDue: number;
+  firstKeywordDue: number;
+  overdueSources: number;
+  overdueKeywords: number;
+  maxSourceOverdueMillis: number;
+  maxKeywordOverdueMillis: number;
+  attemptedFiles: number;
+  acknowledgedFiles: number;
+  attemptedKeywordFiles: number;
+  acknowledgedKeywordFiles: number;
+  sourceSlots: number;
+  keywordSlots: number;
+  publishPacketsPerSecond: number;
+  operatorMaxPacketsPerSecond: number;
+  effectiveMaxPacketsPerSecond: number;
+  capacityLimited: boolean;
+  limitingFactor: "none" | "host" | "operator" | "upload" | "contacts" | "destinationWindow" | "slots" | "pressure";
+  indexComplete: boolean;
+  countsTruncated: boolean;
+  windowSeconds: number;
+  lookupDatagrams: number;
+  storeDatagrams: number;
+  destinationDeferrals: number;
+};
+
+type PersistenceCounters = {
+  admitted: number;
+  slowAdmission: number;
+  slowQueue: number;
+  slowService: number;
+  slowPublication: number;
+};
+
 export type RuntimeDiagnostics = {
+  p2pEgressBlocked?: boolean;
+  downloadsWaitingForStorage?: number;
+  diagnosticOutputBlocked?: boolean;
+  persistence?: {
+    available: boolean;
+    faulted: boolean;
+    busy: number;
+    slowThresholdMs: number;
+    operator: PersistenceCounters;
+    bulk: PersistenceCounters;
+    background: PersistenceCounters;
+  };
   processId?: number;
   processResources?: ProcessResources;
   knownFileCount?: number;
@@ -117,7 +194,7 @@ export type RuntimeDiagnostics = {
   sharedHashingCount?: number;
   sharedDirectoryReloadProgress?: SharedDirectoryReloadProgress;
   ed2kPublish?: Record<string, unknown>;
-  kadPublish?: Record<string, unknown>;
+  kadPublish?: Record<string, unknown> & { coverage?: KadPublishCoverage };
   downloadEvents?: DownloadEventRuntimeDiagnostics;
   downloadFileCount?: number;
   activeUploads?: number;
@@ -167,6 +244,13 @@ export type DownloadSummary = {
   | { state: Exclude<DownloadState, "queued">; waitingReason: null });
 
 export type DownloadDetail = DownloadSummary & {
+  nameEditable?: boolean;
+  sanitizedName?: string;
+  waitingDetail: {
+    code: "network-unavailable" | "awaiting-sources" | "storage-unavailable" | "scheduler-capacity";
+    nextEligibleAt: number | null;
+  } | null;
+  deliveryRetry: { mode: "automatic" } | { mode: "manual"; generation: string } | null;
   payloadVerified: boolean;
   delivery: { path: string | null; displayPath: string | null; state: "pending" | "delivered"; ownership: "none" | "owned" | "unowned" };
   failure: { code: string; message: string; failedAt: number } | null;
@@ -179,14 +263,19 @@ export type CursorPage<T> = {
 
 export type LibraryTag = { name: string };
 
+export type DownloadVerification =
+  | "full" | "partial" | "partial-damaged" | "damaged" | "conflict"
+  | "no-verified-parts" | "no-storage" | "already-running" | "superseded";
+
 export type DownloadBatchItem = {
+  verification?: DownloadVerification;
   id: string;
   status: "accepted" | "unchanged" | "failed";
   httpStatus: number;
   error?: { code: string; message: string; details: unknown };
 };
 
-export type HashBatchItem = Omit<DownloadBatchItem, "id"> & { hash: string };
+export type HashBatchItem = Omit<DownloadBatchItem, "id" | "verification"> & { hash: string };
 
 export type DownloadEvent = {
   id: number;
@@ -243,6 +332,7 @@ export type PeerBrowsePage = {
     fileHash: string;
     displayName: string;
     sizeBytes: number;
+    peerMetadata?: Partial<SearchResultMedia> & { rating?: number };
   }>;
 };
 
@@ -275,6 +365,13 @@ export type SearchResult = {
   sources?: number;
   completeSources?: number;
   reportedSourceCounts: SourceCounts | null;
+  nameWarning?: {
+    reason: "conflicting-titles";
+    distinctTitles: number;
+    reportingNetworks: number;
+    observationsReviewed: number;
+    truncated: boolean;
+  } | null;
   fileType?: string;
   media?: SearchResultMedia;
   extension?: string;
@@ -325,6 +422,9 @@ export type SearchCriteria = {
 };
 
 export type SearchProgress = {
+  /** Observations, including repeats. One result can have several aliases. */
+  observedCandidates?: number;
+  locallyFilteredCandidates?: number;
   phase: string;
   completedUnits: number;
   totalUnits?: number | null;
@@ -336,6 +436,7 @@ export type SearchItem = {
   parentSearchId?: string | null;
   query?: string;
   status?: "queued" | "running" | "completed" | "error" | "stopped";
+  /** A completed session can still have incomplete connected-server coverage. */
   statusReason?: string | null;
   requestedMethod?: string;
   resolvedMethod?: string | null;
@@ -411,20 +512,22 @@ export type KadNode = {
 };
 
 export type KadStatus = {
-  enabled?: boolean;
   running?: boolean;
   connected?: boolean;
-  firewalled?: boolean | null;
+  firewallState?: KadFirewallVerdict;
   bootstrapping?: boolean;
   bootstrapProgress?: number | null;
-  contactCount?: number;
-  users?: number;
-  files?: number;
+  contactCount?: number | null;
+  lanMode?: boolean;
+  users?: number | null;
+  files?: number | null;
   nodes?: number;
-  indexedKeywordCount?: number;
-  indexedSourceCount?: number;
+  indexedKeywords?: number;
+  indexedSources?: number;
   blockedByVpnGuard?: boolean;
-  [key: string]: unknown;
+  operationQueued?: boolean;
+  alreadyRunning?: boolean;
+  network?: NetworkStatus;
 };
 
 export type LogRecord = {
@@ -440,6 +543,24 @@ export type Category = {
   tempDir: string | null;
   destinationDir: string | null;
   comment: string;
+};
+
+export type SupportReport = {
+  schema: "emulebb.support-diagnostics/2";
+  capturedAt: number;
+  build: { version: string; channel: string; sourceRevision: string };
+  included: string;
+  excluded: string[];
+  limits: { maxReadBytes: number; maxSegments: number; maxRecords: number };
+  snapshot: {
+    bytesRead: number; segmentsRead: number; truncated: boolean;
+    malformedRecordsOmitted: number; readIssues: number;
+  };
+  recentLogs: {
+    timestamp: number; level: string; component: string; eventCode: string;
+    errorPresent: boolean; osError: { code: number; kind: string } | null;
+    timing?: { dispatchMs: number; elapsedMs: number }; deferredJobs?: number;
+  }[];
 };
 
 export type DiagnosticBundle = Record<string, unknown> & {
@@ -465,6 +586,14 @@ export type UploadScoreBreakdown = {
   lowIdPenaltyApplied: boolean;
   lowIdDivisor: number;
   oldClientPenaltyApplied: boolean;
+};
+
+export type ClientBan = {
+  id: string;
+  scope: "peer" | "ipv4";
+  target: string;
+  origin: "automatic" | "upload" | "uploadQueue" | "downloadSource";
+  expiresInSeconds: number;
 };
 
 export type Upload = {
@@ -729,10 +858,73 @@ type NetworkEgressObservation = {
   observedAtUnixSecs: number | null;
 };
 
+export type ForwardedPortDiagnostics = {
+  source: "configured" | "gluetun" | "leaseFile";
+  status: "configured" | "waiting" | "assigned" | "refresh_delayed" | "missing" | "expired"
+    | "invalid" | "unauthorized" | "management_conflict" | "route_unavailable";
+  port: number | null;
+  lastConfirmedAtUnixSecs: number | null;
+  lastChangedAtUnixSecs: number | null;
+  bindConflict: boolean;
+};
+
+export type BuddyServingLimit = "disabled" | "operator" | "hardCeiling" | "connections" | "upload" | "uploadUnspecified";
+
+export type BuddyServingStatus = {
+  eligible: boolean;
+  capacity: number;
+  limitingFactor?: BuddyServingLimit;
+  active: number;
+  pending: number;
+  available: number;
+  oldestSecs: number;
+  admitted: number;
+  refused: number;
+  expired: number;
+  callbacks: number;
+  reasks: number;
+  written: number;
+  forwardedBytes: number;
+  dropped: number;
+  limited: number;
+  rendezvous: {
+    received: number;
+    queued: number;
+    written: number;
+    hints: number;
+    punches: number;
+    failures: number;
+    incompatible: number;
+    refused: number;
+    unknown: number;
+    limited: number;
+    malformed: number;
+    expired: number;
+  };
+};
+
+export type KadFirewallVerdict = "unknown" | "open" | "firewalled";
+
 export type NetworkDiagnostics = {
   readiness: NetworkReadiness;
+  forwardedPort: ForwardedPortDiagnostics;
+  buddyServing: BuddyServingStatus;
+  kadRecovery?: {
+    probeGradingPaused: boolean;
+    heldContacts: number;
+    agingPauses: number;
+    probesWhilePaused: number;
+    buddyCandidates: number;
+    unansweredBuddyCandidates: number;
+    buddyReasksAccepted: number;
+    buddyReasksFull: number;
+    buddyReasksClosed: number;
+  };
   egress: { ed2kServer: NetworkEgressObservation | null; stun: NetworkEgressObservation | null };
   ed2kServerVerdict: "unknown" | "high_id" | "low_id";
+  ed2kCallbackRefreshPending: boolean;
+  kadTcpVerdict: KadFirewallVerdict;
+  kadUdpVerdict: KadFirewallVerdict;
   endpoints: NetworkEndpointDiagnostics[];
 };
 
@@ -786,12 +978,12 @@ export type NatStatus = {
 };
 
 export type IpFilterStatus = {
-  configured?: boolean;
-  reloadable?: boolean;
+  configured: boolean;
+  reloadable: boolean;
   path?: string;
-  level?: number;
-  rangeCount?: number;
-  [key: string]: unknown;
+  level: number;
+  rangeCount: number;
+  loadedSha256?: string;
 };
 
 export type Snapshot = {
@@ -802,6 +994,13 @@ export type Snapshot = {
   network?: NetworkStatus;
   logs?: LogRecord[];
   [key: string]: unknown;
+};
+
+export type DiscoveryImport = {
+  ok: true;
+  recordsRead: number;
+  recordsAccepted: number;
+  bootstrapOnly: boolean;
 };
 
 export type RestClientOptions = {
@@ -820,6 +1019,7 @@ export function encodeSegment(value: string): string {
 
 export class RestClient {
   private apiKey = "";
+  private onSessionLost: (() => void) | undefined;
   private readonly basePath: string;
   private readonly fetchImpl: typeof fetch;
 
@@ -828,8 +1028,20 @@ export class RestClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
-  setApiKey(apiKey: string): void {
+  setApiKey(apiKey: string, onSessionLost?: () => void): void {
     this.apiKey = apiKey.trim();
+    this.onSessionLost = onSessionLost;
+  }
+
+  private async fetchForSession(url: string, options: RequestInit) {
+    const owner = this.onSessionLost;
+    const response = await this.fetchImpl(url, options);
+    // A request from a retired session must not dismiss the next editor,
+    // including when both sessions used the same key.
+    if (response.status === 401 && owner && owner === this.onSessionLost && !options.signal?.aborted) {
+      owner();
+    }
+    return response;
   }
 
   /** Preserve the opaque saved revision alongside coherent settings data. */
@@ -856,11 +1068,24 @@ export class RestClient {
   async controlDownloads(action: "start" | "stop" | "verify" | "remove", ids: string[], deleteData?: boolean): Promise<DownloadBatchItem[]> {
     const items = await this.post<DownloadBatchItem[]>(`downloads/${action}`,
       action === "remove" ? { ids, deleteData } : { ids });
+    if (action === "verify" && (items.length !== ids.length || items.some((item, i) => item.id !== ids[i]))) {
+      throw new Error("Verification reply did not match the requested downloads.");
+    }
+    return this.checkDownloadResults(items);
+  }
+
+  async retryDelivery(id: string, generation: string): Promise<DownloadBatchItem> {
+    const items = await this.post<DownloadBatchItem[]>("downloads/start", { retryDelivery: { id, generation } });
+    if (items.length !== 1 || items[0].id !== id) throw new Error("Unexpected delivery reply. Check the download status.");
+    return this.checkDownloadResults(items)[0];
+  }
+
+  private checkDownloadResults(items: DownloadBatchItem[]): DownloadBatchItem[] {
     const failed = items.filter((item) => item.status === "failed");
     if (failed.length) {
       const first = failed[0];
       throw new RestError(failed.map((item) => `${item.id}: ${item.error?.message ?? "Operation failed"}`).join("; "),
-        first.httpStatus, first.error?.code, items);
+        first.httpStatus, first.error?.code, items, "batch");
     }
     return items;
   }
@@ -872,9 +1097,15 @@ export class RestClient {
     if (failed.length) {
       const first = failed[0];
       throw new RestError(failed.map((item) => `${item.hash}: ${item.error?.message ?? "Operation failed"}`).join("; "),
-        first.httpStatus, first.error?.code, items);
+        first.httpStatus, first.error?.code, items, "batch");
     }
     return items;
+  }
+
+  async importDiscovery(name: "server.met" | "nodes.dat", document: Blob): Promise<DiscoveryImport> {
+    if (!document.size || document.size > 8192) throw new Error("Choose a file between 1 and 8192 bytes.");
+    const path = name === "server.met" ? "servers/operations/import-met-file" : "kad/operations/import-nodes-file";
+    return this.request<DiscoveryImport>("POST", path, document);
   }
 
   async post<T>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
@@ -883,6 +1114,19 @@ export class RestClient {
 
   async postWithStatus<T>(path: string, body: unknown, signal?: AbortSignal): Promise<{ data: T; status: number }> {
     return this.requestWithStatus<T>("POST", path, body, "envelope", signal);
+  }
+
+  /** Accept only the limited projection. Never derive it from the private bundle. */
+  async supportReport(): Promise<SupportReport> {
+    const report = await this.get<SupportReport>("diagnostics/support-report");
+    if (!isRecord(report) || report.schema !== "emulebb.support-diagnostics/2" ||
+        !Number.isSafeInteger(report.capturedAt) || report.capturedAt < 0 ||
+        !isRecord(report.build) || !isRecord(report.limits) || !isRecord(report.snapshot) ||
+        !Array.isArray(report.excluded) || !Array.isArray(report.recentLogs) ||
+        report.recentLogs.length > report.limits.maxRecords) {
+      throw new Error("Support report returned an unexpected response");
+    }
+    return report;
   }
 
   async captureDiagnosticBundle(maxBytes: number): Promise<DiagnosticBundle> {
@@ -916,7 +1160,7 @@ export class RestClient {
       headers["Last-Event-ID"] = options.lastEventId;
     }
     const requestPath = `${this.basePath}/events`;
-    const response = await this.fetchImpl(requestPath, {
+    const response = await this.fetchForSession(requestPath, {
       method: "GET",
       headers,
       signal: options.signal
@@ -948,17 +1192,21 @@ export class RestClient {
     }
     const init: RequestInit = { method, headers };
     if (signal) init.signal = signal;
-    if (body !== undefined) {
+    if (body instanceof Blob) {
+      headers["Content-Type"] = "application/octet-stream";
+      init.body = body;
+    } else if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
-    const response = await this.fetchImpl(`${this.basePath}/${path}`, init);
+    const response = await this.fetchForSession(`${this.basePath}/${path}`, init);
     const text = await response.text();
     const requestPath = `${this.basePath}/${path}`;
     const value = parseApiEnvelope<T>(method, requestPath, response, text);
     if (!response.ok) {
       const message = value?.error?.message ?? `${method} ${requestPath} failed`;
-      throw new RestError(message, response.status, value?.error?.code, value?.error?.details);
+      throw new RestError(message, response.status, value?.error?.code, value?.error?.details,
+        recoveryFor(method, path, response, value?.error));
     }
     return { data: (responseKind === "json" ? value : value?.data) as T, status: response.status };
   }

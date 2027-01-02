@@ -204,7 +204,7 @@ struct Gate {
 }
 
 impl Gate {
-    async fn run(self) {
+    async fn run(self) -> Duration {
         let Self {
             geometry,
             role,
@@ -216,6 +216,7 @@ impl Gate {
             tail,
         } = self;
         let (client, _) = listener.accept().await.unwrap();
+        let accepted = Instant::now();
         let connection = async move {
             let (mut writer, mut incoming, forward) = relay_to_seed(client, backend).await;
             start.await.unwrap();
@@ -257,7 +258,7 @@ impl Gate {
             assert_peer_closed(forward).await;
         };
         tokio::select! {
-            () = connection => {},
+            () = connection => accepted.elapsed(),
             unexpected = listener.accept() => panic!("endgame peer reconnected instead of retaining its connection: {unexpected:?}"),
         }
     }
@@ -310,6 +311,27 @@ async fn nonterminal_original_copy_drains_replacement_endgame_peer() {
 }
 
 async fn qualify(winner: Role, geometry: Geometry) {
+    run_final_block(winner, geometry, false).await;
+}
+
+// Exercise the native lease clock, real peers and verifier. Keep wall-clock
+// observations out of assertions about relative performance on shared runners.
+#[tokio::test]
+#[ignore = "matched three-seed final block qualification uses the real 15s takeover clock"]
+async fn endgame_excess_source_qualification() {
+    for winner in [Role::Original, Role::Replacement] {
+        for extra in [false, true] {
+            tokio::time::timeout(
+                Duration::from_secs(75),
+                run_final_block(winner, Geometry::COMPLETE, extra),
+            )
+            .await
+            .expect("bounded final block qualification");
+        }
+    }
+}
+
+async fn run_final_block(winner: Role, geometry: Geometry, extra: bool) {
     // WHY: these loopback failures cross spawned seed/receiver tasks. A test-only
     // subscriber preserves their close reasons in libtest's captured output;
     // production tracing setup and transfer timing remain unchanged.
@@ -353,17 +375,18 @@ async fn qualify(winner: Role, geometry: Geometry) {
     std::fs::write(library.join("endgame.bin"), &payload).unwrap();
     let mut seeds = Vec::new();
     let mut backends = Vec::new();
-    for id in 0..2u8 {
-        let (seed, network) = super::download_preparation::local_preparation_core(
+    for id in 0..(2u8 + u8::from(extra)) {
+        let (seed, network) = super::download_preparation::local_preparation_core_with_port(
             &root.join(format!("seed-{id}")),
             [0x91 + id; 16],
             None,
+            0,
         );
         if served < size {
             // Real stopped partial sources advertise only their verified first part.
             let token = admit_scheduler_test_job(
                 &seed.ed2k_transfers,
-                &root.join(format!("seed-{id}")),
+                &seed.transfer_root,
                 hash,
                 "endgame.bin".into(),
                 size as u64,
@@ -394,7 +417,9 @@ async fn qualify(winner: Role, geometry: Geometry) {
             assert!(shares.iter().any(|entry| entry.hash == hash.to_string()));
             drop(shares);
         }
-        seed.connect_ed2k().await.unwrap();
+        let seed_port = super::download_preparation::connect_seed(&seed).await;
+        let backend = SocketAddr::from((Ipv4Addr::LOCALHOST, seed_port));
+        assert!(!backends.contains(&backend));
         // Isolate endgame ownership from the independent upload rotation policy:
         // the nonterminal fixture's resumable prefix exceeds the normal 90% cap.
         let mut upload_policy = network.ed2k.upload_queue.clone();
@@ -402,7 +427,7 @@ async fn qualify(winner: Role, geometry: Geometry) {
         seed.ed2k_transfers
             .apply_upload_queue_policy(&upload_policy)
             .await;
-        backends.push(SocketAddr::from((Ipv4Addr::LOCALHOST, network.listen_port)));
+        backends.push(backend);
         seeds.push(seed);
     }
     eprintln!("endgame seeds ready");
@@ -502,19 +527,24 @@ async fn qualify(winner: Role, geometry: Geometry) {
             .run(),
         ));
     }
+    let endpoints: Vec<_> = sources
+        .iter()
+        .map(|source| SocketAddr::from(source_endpoint_key(source)))
+        .collect();
     let mut options = direct_download_options(
         token,
         Arc::clone(&runtime),
-        ident,
+        Arc::clone(&ident),
         hash.to_string(),
         "endgame.bin".into(),
         size as u64,
         sources,
     );
     options.bind_ip = Ipv4Addr::LOCALHOST;
-    options.hello_identity = hello_identity;
+    options.hello_identity = hello_identity.clone();
     options.max_parallel_download_peers = 2;
     options.connect_timeout = Duration::from_secs(40);
+    let started = Instant::now();
     let operation = tokio::spawn(run_ed2k_direct_downloads(
         options,
         |bind_ip,
@@ -559,6 +589,68 @@ async fn qualify(winner: Role, geometry: Geometry) {
     tokio::time::sleep(Duration::from_secs(16)).await;
     controls[1].1.take().unwrap().send(()).unwrap();
     expect_event(&mut received, Event::Tail(Role::Replacement)).await;
+    // Both senders have produced the exact last range. Even a zero recent
+    // rate cannot justify losing one of these copies before verification.
+    let rates: Vec<_> = endpoints
+        .iter()
+        .map(|endpoint| {
+            runtime.with_live_download_source_stats(token, (*endpoint).into(), |stats| {
+                stats.map(|source| source.download_speed_bytes_per_sec)
+            })
+        })
+        .collect();
+    let mut excess_occupancy = Duration::ZERO;
+    if extra {
+        assert_eq!(served, size);
+        let before = runtime.session_downloaded_bytes();
+        let held = runtime.requested_download_parts(token);
+        assert_eq!(held.len(), 1);
+        let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, backends[2].port());
+        let admitted = Instant::now();
+        let Ed2kSourceConnectionAdmission::Admitted { permit, .. } =
+            runtime.try_admit_source_connection()
+        else {
+            panic!("qualification requires a third connection slot")
+        };
+        let report = tokio::time::timeout(
+            Duration::from_secs(8),
+            download_peer(Ed2kPeerDownloadOptions {
+                hello_udp_reachability: None,
+                job_token: token,
+                bind_ip: Ipv4Addr::LOCALHOST,
+                egress_route: emulebb_ed2k::networking::EgressRoute::default(),
+                peer: &source,
+                hello_identity,
+                secure_ident: &ident,
+                transfer_runtime: &runtime,
+                display_name: "endgame.bin".into(),
+                file_size: size as u64,
+                current_source_count: 3,
+                timeout: Duration::from_secs(30),
+                upload_context: None,
+                established_context: None,
+                reask_register: None,
+            }),
+        )
+        .await
+        .expect("ordinary draining should release the extra grant before a 10s rate sample")
+        .unwrap();
+        drop(permit);
+        excess_occupancy = admitted.elapsed();
+        assert!(report.terminal_error.is_none(), "{report:?}");
+        assert_eq!(report.file_outcomes.len(), 1);
+        assert_eq!(
+            report.file_outcomes[0].outcome,
+            Ed2kPeerDownloadOutcome::AcceptedButIncomplete,
+            "local contention must not create an NNP or FNF hold"
+        );
+        assert_eq!(runtime.session_downloaded_bytes(), before);
+        assert_eq!(runtime.requested_download_parts(token), held);
+        // A spare with known coverage and a settled rate is the only extra
+        // candidate for trimming. This new source is gone before that grace
+        // expires, leaving just the in-flight original and its backup.
+        assert!(excess_occupancy < Duration::from_secs(10));
+    }
     let winner_id = usize::from(winner == Role::Replacement);
     let loser_id = 1 - winner_id;
     let loser = if loser_id == 0 {
@@ -570,7 +662,10 @@ async fn qualify(winner: Role, geometry: Geometry) {
     expect_event(&mut received, Event::Truncated(loser)).await;
     tokio::task::yield_now().await;
     controls[winner_id].2.take().unwrap().send(true).unwrap();
+    let released = Instant::now();
     let outcome = tokio::time::timeout(Duration::from_secs(8), operation).await;
+    let verified = started.elapsed();
+    let drain = released.elapsed();
     if outcome.is_err() {
         let manifest = runtime.manifest(token).await.unwrap();
         eprintln!(
@@ -583,8 +678,9 @@ async fn qualify(winner: Role, geometry: Geometry) {
         .unwrap()
         .unwrap();
     assert_eq!(outcome.completed, served == size);
+    let mut occupied = excess_occupancy;
     for gate in gates {
-        tokio::time::timeout(Duration::from_secs(5), gate)
+        occupied += tokio::time::timeout(Duration::from_secs(5), gate)
             .await
             .unwrap()
             .unwrap();
@@ -617,6 +713,10 @@ async fn qualify(winner: Role, geometry: Geometry) {
         (served - prefix) as u64
     );
     assert!(runtime.requested_download_parts(token).is_empty());
+    eprintln!(
+        "endgame winner={winner:?} extra={extra} remaining={} peer_rates_bps={rates:?} verified_and_settled={verified:?} winner_to_settlement={drain:?} occupied_connection_time={occupied:?} excess_admission_time={excess_occupancy:?} reconnects=0 duplicate_accepted_bytes=0",
+        served - geometry.tail
+    );
     let after = runtime.download_resource_snapshot();
     assert_eq!(after.connections, baseline.connections);
     assert_eq!(after.transient_bytes, baseline.transient_bytes);

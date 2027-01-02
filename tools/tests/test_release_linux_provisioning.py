@@ -169,6 +169,9 @@ class ReleaseLinuxProvisioningTests(unittest.TestCase):
             self.assertIn('--expected-channel "${{ env.RELEASE_CHANNEL }}"', smoke["run"])
             self.assertIn("${{ matrix.os != 'macos' && '--verify-profile-ownership' || '' }}", smoke["run"])
             self.assertIn("${{ matrix.os == 'windows' && matrix.arch == 'x64' && '--render-webui' || '' }}", smoke["run"])
+            self.assertIn("${{ matrix.os == 'linux' && needs.prepare.outputs.channel == 'stable' && '--verify-deb-install' || '' }}",
+                          smoke["run"])
+            self.assertEqual(smoke["run"].count("--verify-deb-install"), 1)
             self.assertNotIn("continue-on-error", smoke)
 
     def test_image_build_validation_and_evidence_use_the_pinned_oci_builder(self):

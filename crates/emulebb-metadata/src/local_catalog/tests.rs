@@ -84,8 +84,15 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         tx.execute_batch("INSERT INTO shared_file_memberships(root_id,path_id,known_file_id,relative_path,first_seen_at_s,last_seen_at_s,removed_at_s) SELECT 1,id+1,id,'sample',0,0,NULL FROM known_files;
             INSERT INTO temp.session_verified_local_paths SELECT path_id,verified_fingerprint FROM local_file_instances;
             ANALYZE;").unwrap();
-        for exact in [false, true] {
-            let sql = format!("EXPLAIN QUERY PLAN {}", catalog_sql(exact, true, false));
+        for (exact, verified, projection) in [
+            (false, true, CatalogProjection::Entry),
+            (true, true, CatalogProjection::Entry),
+            (false, false, CatalogProjection::Rebuild),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                catalog_sql(exact, verified, projection)
+            );
             let mut stmt = tx.prepare(&sql).unwrap();
             let plan = stmt
                 .query_map(params![100, b"0000000000050000".as_slice()], |r| {
@@ -104,8 +111,31 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
                 !plan.iter().any(|line| line.starts_with("SCAN candidate")),
                 "{plan:?}"
             );
+            assert_eq!(
+                plan.iter()
+                    .filter(|line| line.starts_with("SEARCH candidate "))
+                    .count(),
+                1,
+                "{plan:?}"
+            );
         }
         tx.commit().unwrap();
+    }
+    let after = hex::encode(format!("{:016}", 99_996));
+    let page = store.active_local_catalog_page(Some(&after), 100).unwrap();
+    assert_eq!(page.len(), 4);
+    let hashes = page
+        .iter()
+        .map(|row| row.entry.file_hash.as_str())
+        .collect::<Vec<_>>();
+    let separate = store.first_catalog_rebuild_sources(&hashes).unwrap();
+    for row in &page {
+        let previous = &separate[&row.entry.file_hash];
+        let current = row.source.as_ref().unwrap();
+        assert_eq!(current.path_id, previous.path_id);
+        assert_eq!(current.source_path, previous.source_path);
+        assert_eq!(current.file_size, previous.file_size);
+        assert_eq!(current.source_fingerprint, previous.source_fingerprint);
     }
     let identities = store.local_reload_identities().unwrap();
     assert_eq!(identities.len(), 100_000);
@@ -113,6 +143,39 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         identities.capacity() * std::mem::size_of::<(i64, [u8; 16])>() < 4 * 1024 * 1024,
         "100k pruning identities must remain compact"
     );
+    // Even in this 100k library an output reservation resolves only the
+    // requested leaf. No unrelated native paths enter the blocking worker.
+    {
+        let conn = store.connection().unwrap();
+        let alias_sql = crate::delivery_exclusion_store::ALIAS_PAGE_SQL;
+        let parameters = params![
+            NativePath::platform(),
+            "sample-099999.bin",
+            i64::MIN,
+            i64::MAX,
+            64
+        ];
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {alias_sql}"))
+            .unwrap()
+            .query_map(parameters, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH p USING")
+                && line.contains("local_paths_delivery_leaf_idx")),
+            "{plan:?}"
+        );
+        let rows = conn
+            .prepare(alias_sql)
+            .unwrap()
+            .query_map(parameters, |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows, [100_000]);
+    }
     let late_path = root.join("sample-100000.bin");
     let late = store.local_reload_entry(&late_path).unwrap().unwrap();
     assert_eq!(late.path_id, 100_001);
@@ -173,20 +236,37 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
     assert!(affected_next[0].0 > affected_first.last().unwrap().0);
     // Browse is one row per currently eligible content. Private root names
     // never enter the consumer and a withdrawn membership disappears at once.
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE known_files SET rating=2, media_extractor_version=1, media_title='Last entry'
+         WHERE id=100000",
+            [],
+        )
+        .unwrap();
     let mut browsed = 0;
     store
-        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 0..=i64::MAX, 32, |file| {
+        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 0..=i64::MAX, 32, 1, |file| {
             assert_ne!(file.id, 1);
             assert_eq!(file.name, format!("sample-{:06}.bin", file.id));
             assert_eq!(file.size, 32);
+            if file.id == 100_000 {
+                let metadata = file.metadata.as_deref().unwrap();
+                assert_eq!(
+                    (metadata.rating, metadata.title.as_str()),
+                    (2, "Last entry")
+                );
+            }
             browsed += 1;
             Ok(true)
         })
         .unwrap();
     assert_eq!(browsed, 99_999);
+    assert_peer_browse_metadata(&store);
     assert_peer_partial_views(&store);
     store
-        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 1..=10, 31, |_| {
+        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 1..=10, 31, 1, |_| {
             panic!("peer size ceiling must exclude every 32-byte file")
         })
         .unwrap();
@@ -196,7 +276,7 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         .execute("UPDATE known_files SET sharing_enabled=0 WHERE id=2", [])
         .unwrap();
     store
-        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 2..=2, 32, |_| {
+        .visit_verified_peer_files(MetadataPeerBrowseView::Flat, 2..=2, 32, 1, |_| {
             panic!("individual sharing disable must override physical library presence")
         })
         .unwrap();
@@ -566,6 +646,9 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
         "query plan: {plan:#?}"
     );
     drop(explain);
+    drop(conn);
+    crate::delivery_exclusion_store::assert_concurrent_delivery_scan(&store).unwrap();
+    let conn = store.connection().unwrap();
     conn.execute(
         "DELETE FROM local_file_instances WHERE path_id=?1",
         [first_copy.path_id],
@@ -628,6 +711,69 @@ fn large_catalog_uses_hash_seeks_and_path_cursors() {
 
 // Reuse the physically verified sample at known_file_id 2 to exercise both
 // authorities for one hash, including the independent stopped download source.
+fn assert_peer_browse_metadata(store: &MetadataStore) {
+    let read = |view, version| {
+        let mut files = Vec::new();
+        store
+            .visit_verified_peer_files(view, 3..=4, 32, version, |row| {
+                files.push(row.metadata);
+                Ok(true)
+            })
+            .unwrap();
+        files
+    };
+    use MetadataPeerBrowseView::{CompleteDirectory, Flat};
+    assert_eq!(read(Flat, 1), [None, None]);
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE known_files SET rating=4,media_extractor_version=1,media_artist='Écho',
+        media_album='Uno',media_title='Two',media_codec='FLAC',media_length_seconds=42,
+        media_bitrate_kbps=320 WHERE id=3",
+            [],
+        )
+        .unwrap();
+    let expected = crate::PeerBrowseMetadata {
+        rating: 4,
+        artist: "Écho".into(),
+        album: "Uno".into(),
+        title: "Two".into(),
+        codec: "FLAC".into(),
+        length_seconds: 42,
+        bitrate_kbps: 320,
+    };
+    for view in [Flat, CompleteDirectory] {
+        assert_eq!(read(view, 1), [Some(Box::new(expected.clone())), None]);
+        assert_eq!(
+            read(view, 2),
+            [
+                Some(Box::new(crate::PeerBrowseMetadata {
+                    rating: 4,
+                    ..Default::default()
+                })),
+                None
+            ]
+        );
+    }
+    store
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE known_files SET media_artist=?1, media_album=?2, media_title='  ' WHERE id=3",
+            rusqlite::params!["é".repeat(513), "bad\0value"],
+        )
+        .unwrap();
+    let files = read(Flat, 1);
+    let result = files[0].as_ref().unwrap();
+    assert!(result.artist.is_empty() && result.album.is_empty() && result.title.is_empty());
+    assert_eq!(result.codec, "FLAC");
+    store.connection().unwrap().execute(
+        "UPDATE known_files SET rating=0, media_extractor_version=0, media_artist='', media_album='',
+        media_title='', media_codec='', media_length_seconds=0, media_bitrate_kbps=0 WHERE id=3", [],
+    ).unwrap();
+}
+
 fn assert_peer_partial_views(store: &MetadataStore) {
     use MetadataPeerBrowseView::{DirectoryList, Flat, IncompleteDirectory};
     let token = store
@@ -642,10 +788,27 @@ fn assert_peer_partial_views(store: &MetadataStore) {
         .unwrap()
         .job
         .token;
+    store.connection().unwrap().execute(
+        "UPDATE known_files SET rating=4, media_extractor_version=1, media_title='Complete only'
+         WHERE id=2", [],
+    ).unwrap();
     let read = |view| {
         let mut found = Vec::new();
         let queue = store
-            .visit_verified_peer_files(view, 2..=2, 32, |file| {
+            .visit_verified_peer_files(view, 2..=2, 32, 1, |file| {
+                let metadata = file.metadata.as_deref().unwrap();
+                assert_eq!(metadata.rating, 4);
+                if file.partial {
+                    assert_eq!(
+                        *metadata,
+                        crate::PeerBrowseMetadata {
+                            rating: 4,
+                            ..Default::default()
+                        }
+                    );
+                } else {
+                    assert_eq!(metadata.title, "Complete only");
+                }
                 found.push((file.partial, file.name));
                 Ok(true)
             })

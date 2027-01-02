@@ -3,6 +3,9 @@
 use emulebb_ed2k::ed2k_file_matches_extension;
 use emulebb_ed2k::ed2k_server::{Ed2kSearchFile, SearchCriteria};
 use emulebb_kad_dht::SearchResult as KadSearchResult;
+use emulebb_metadata::{
+    MetadataContentMetadata, MetadataContentObservationEvent, MetadataObservationOrigin,
+};
 use std::net::SocketAddr;
 use time::OffsetDateTime;
 
@@ -14,7 +17,7 @@ use crate::{
 /// Build the server-side eD2k metatag search criteria from a `/api/v1/searches`
 /// request, so the constraints (type/size/extension/availability) are folded
 /// into the OP_SEARCHREQUEST tree (eMule `GetSearchPacket`) instead of only
-/// post-filtered. Empty/unset fields are omitted. `apply_search_filters` still
+/// post-filtered. Empty/unset fields are omitted. `matches_search_filters` still
 /// runs as a defensive client-side pass.
 pub(crate) fn search_criteria_from_request(request: &SearchCreate) -> SearchCriteria {
     let non_empty = |value: &str| {
@@ -51,73 +54,132 @@ pub(crate) enum SearchNetworkMethod {
     Ed2kGlobal,
 }
 
-/// Apply the optional `SearchCreateRequest` filters for which every result has
-/// local evidence (file family, extension, size bounds, and source counts).
-/// This defensive pass rejects replies that do not honor the constraints
-/// encoded on the wire.
-pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &SearchCreate) {
+/// Check one decoded reply before its aliases enter an aggregate. The raw
+/// events distinguish absent tags and file names from presentation defaults.
+pub(crate) fn matches_search_filters(
+    result: &SearchResult,
+    request: &SearchCreate,
+    events: &[MetadataContentObservationEvent],
+) -> bool {
     let file_type = Ed2kFileType::from_public_token(&request.r#type);
     let extension = request.extension.trim().trim_start_matches('.');
-    let codec = normalized_media_filter(&request.codec);
-    let title = normalized_media_filter(&request.title);
-    let album = normalized_media_filter(&request.album);
-    let artist = normalized_media_filter(&request.artist);
-    results.retain(|result| {
-        if let Some(file_type) = file_type
-            && result_file_type(result) != Some(file_type)
-        {
-            return false;
-        }
-        if !extension.is_empty() && !ed2k_file_matches_extension(&result.name, extension) {
-            return false;
-        }
-        if let Some(min) = request.min_size_bytes
-            && result.size_bytes.is_none_or(|size| size < min)
-        {
-            return false;
-        }
-        if let Some(max) = request.max_size_bytes
-            && result.size_bytes.is_none_or(|size| size > max)
-        {
-            return false;
-        }
-        if let Some(min_availability) = request.min_availability
-            && result.sources < min_availability
-        {
-            return false;
-        }
-        if let Some(min_complete_sources) = request.min_complete_sources
-            && result.complete_sources < min_complete_sources
-        {
-            return false;
-        }
-        if let Some(min_bitrate_kbps) = request.min_bitrate_kbps
-            && result.media.bitrate_kbps < min_bitrate_kbps
-        {
-            return false;
-        }
-        if let Some(min_length_seconds) = request.min_length_seconds
-            && result.media.length_seconds < min_length_seconds
-        {
-            return false;
-        }
-        if !media_text_matches(&result.media.codec, &codec)
-            || !media_text_matches(&result.media.title, &title)
-            || !media_text_matches(&result.media.album, &album)
-            || !media_text_matches(&result.media.artist, &artist)
-        {
-            return false;
-        }
-        true
-    });
+    if let Some(file_type) = file_type
+        && result_file_type(result) != Some(file_type)
+    {
+        return false;
+    }
+    if !extension.is_empty() && !ed2k_file_matches_extension(&result.name, extension) {
+        return false;
+    }
+    if let Some(min) = request.min_size_bytes
+        && result.size_bytes.is_none_or(|size| size < min)
+    {
+        return false;
+    }
+    if let Some(max) = request.max_size_bytes
+        && result.size_bytes.is_none_or(|size| size > max)
+    {
+        return false;
+    }
+    if let Some(min_availability) = request.min_availability
+        && result.sources < min_availability
+    {
+        return false;
+    }
+    if let Some(min_complete_sources) = request.min_complete_sources
+        && result.complete_sources < min_complete_sources
+    {
+        return false;
+    }
+    if let Some(min_bitrate_kbps) = request.min_bitrate_kbps
+        && result.media.bitrate_kbps < min_bitrate_kbps
+    {
+        return false;
+    }
+    if let Some(min_length_seconds) = request.min_length_seconds
+        && result.media.length_seconds < min_length_seconds
+    {
+        return false;
+    }
+    // Each publication contains one reply and its aliases. Automatic
+    // preserves the requested method, so use the actual reply origin.
+    let lowercase: fn(&str) -> String = if result
+        .observations
+        .first()
+        .is_some_and(|reply| reply.origin == "kad")
+    {
+        emulebb_kad_proto::kad_lowercase
+    } else {
+        str::to_lowercase
+    };
+    let matches = |actual: &str, requested: &str| {
+        let requested = requested.trim();
+        requested.is_empty() || lowercase(actual.trim()) == lowercase(requested)
+    };
+    if !matches(&result.media.codec, &request.codec) {
+        return false;
+    }
+    if let ([reply], [event]) = (result.observations.as_slice(), events)
+        && matches!(
+            event.origin,
+            MetadataObservationOrigin::Server | MetadataObservationOrigin::Global
+        )
+        && reply.origin == event.origin.as_str()
+    {
+        return server_text_matches(&event.metadata, request);
+    }
+    matches(&result.media.title, &request.title)
+        && matches(&result.media.album, &request.album)
+        && matches(&result.media.artist, &request.artist)
 }
 
-fn media_text_matches(actual: &str, requested: &str) -> bool {
-    requested.is_empty() || actual.trim().to_lowercase() == requested
+// WHY: a server may index artist, album and title as filename terms without
+// returning those tags. A reported value takes precedence for its own field.
+// Never write a filename match back as reported metadata.
+fn server_text_matches(metadata: &MetadataContentMetadata, request: &SearchCreate) -> bool {
+    let mut folded_name = None;
+    [
+        (&metadata.media_artist, &request.artist),
+        (&metadata.media_album, &request.album),
+        (&metadata.media_title, &request.title),
+    ]
+    .into_iter()
+    .all(|(reported, requested)| {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return true;
+        }
+        let query = requested.to_lowercase();
+        if let Some(value) = reported {
+            return contains_server_terms(&value.trim().to_lowercase(), &query);
+        }
+        metadata.name.as_ref().is_some_and(|name| {
+            let name = folded_name.get_or_insert_with(|| name.trim().to_lowercase());
+            contains_server_terms(name, &query)
+        })
+    })
 }
 
-fn normalized_media_filter(value: &str) -> String {
-    value.trim().to_lowercase()
+fn contains_server_terms(value: &str, query: &str) -> bool {
+    value == query
+        || query.split_whitespace().all(|term| {
+            term.chars().any(char::is_alphanumeric)
+                && value.match_indices(term).any(|(at, _)| {
+                    !value[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                        && !value[at + term.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_alphanumeric)
+                })
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn apply_search_filters(results: &mut Vec<SearchResult>, request: &SearchCreate) {
+    results.retain(|result| matches_search_filters(result, request, &[]));
 }
 
 fn result_file_type(result: &SearchResult) -> Option<Ed2kFileType> {
@@ -144,10 +206,7 @@ pub(crate) fn search_result_from_ed2k(
     reporter_endpoint: Option<SocketAddr>,
     file: Ed2kSearchFile,
 ) -> SearchResult {
-    let name = file
-        .file_name
-        .clone()
-        .unwrap_or_else(|| file.file_hash.to_string());
+    let name = file.file_name.unwrap_or_else(|| file.file_hash.to_string());
     let file_type = refined_result_file_type(file.file_type.as_deref().unwrap_or_default(), &name);
     let source_client_id = (file.client_id != 0).then_some(file.client_id);
     let source_client_port = (file.client_port != 0).then_some(file.client_port);
@@ -160,7 +219,7 @@ pub(crate) fn search_result_from_ed2k(
         complete_sources: file.complete_source_count.unwrap_or_default(),
         source_client_id,
         source_client_port,
-        file_type: file_type.clone(),
+        file_type,
         media: SearchResultMedia {
             artist: file.media_artist.unwrap_or_default(),
             album: file.media_album.unwrap_or_default(),
@@ -189,11 +248,31 @@ pub(crate) fn search_result_from_kad(
     result: KadSearchResult,
 ) -> SearchResult {
     let hash = result.hash.to_string();
+    let file_type = refined_result_file_type(result.file_type.as_deref().unwrap_or_default(), "");
+    let mut names = result.names;
+    // Pick a stable spelling for case-equivalent aliases. Raw evidence is
+    // captured separately from the original, unmodified packet.
+    names.sort_unstable_by(|left, right| left.trim().cmp(right.trim()));
     let mut seen_names = std::collections::HashSet::new();
-    let mut names = result.names.into_iter().filter(|name| {
+    names.retain(|name| {
         let normalized = name.trim().to_lowercase();
         !normalized.is_empty() && seen_names.insert(normalized)
     });
+    if names.len() > 1
+        && let Some(wanted) = Ed2kFileType::from_public_token(&request.r#type)
+    {
+        // Archive and CD image searches both request Pro on the wire.
+        // Only matching names may vote. Keep a nonmatching reply intact
+        // for the defensive filter so it cannot become a hash-only hit.
+        let matches = |name: &String| {
+            ed2k_result_file_type(&file_type, &emulebb_ed2k::normalize_ed2k_file_name(name))
+                == Some(wanted)
+        };
+        if names.iter().any(matches) {
+            names.retain(matches);
+        }
+    }
+    let mut names = names.into_iter();
     let first_name = names.next().unwrap_or_else(|| hash.clone());
     let aich_hash = result
         .aich_candidate
@@ -201,8 +280,6 @@ pub(crate) fn search_result_from_kad(
         .unwrap_or_default();
     let size_bytes = result.size;
     let sources = result.source_count.unwrap_or_default();
-    let file_type =
-        refined_result_file_type(result.file_type.as_deref().unwrap_or_default(), &first_name);
     let media = SearchResultMedia {
         artist: result.media_artist.unwrap_or_default(),
         album: result.media_album.unwrap_or_default(),
@@ -236,13 +313,15 @@ pub(crate) fn search_result_from_kad(
         observed_at,
     };
     let first = observation(first_name);
-    SearchResult::from_observations(
+    let mut projected = SearchResult::from_observations(
         search_id.to_string(),
         request.r#type.clone(),
         hash,
         first,
         names.map(observation),
-    )
+    );
+    projected.file_type = refined_result_file_type(&file_type, &projected.name);
+    projected
 }
 
 #[cfg(test)]
@@ -696,6 +775,190 @@ mod tests {
         );
     }
 
+    fn server_file(file_hash: Ed2kHash) -> Ed2kSearchFile {
+        Ed2kSearchFile {
+            file_hash,
+            client_id: u32::from_le_bytes([10, 20, 30, 40]),
+            client_port: 4662,
+            file_name: Some("Server Result.pdf".to_string()),
+            file_size: Some(4096),
+            file_type: Some("doc".to_string()),
+            media_artist: Some("Example Artist".to_string()),
+            media_album: Some("Example Album".to_string()),
+            media_title: Some("Example Title".to_string()),
+            media_length_seconds: Some(245),
+            media_bitrate_kbps: Some(320),
+            media_codec: Some("AAC".to_string()),
+            source_count: Some(5),
+            complete_source_count: Some(3),
+            rating: Some(4),
+            aich_hash: Some("A".repeat(32)),
+            directory: Some("Synthetic Folder".to_string()),
+        }
+    }
+
+    #[test]
+    fn server_and_global_projection_apply_the_complete_extension() {
+        let names = [
+            "Sample.tar.GZ",
+            "Sample.gz",
+            "Sample.notar.gz",
+            "Sample.tar.xz",
+            "Sample.tar.bz2",
+            "Sample.tar..gz",
+            "Sample.tar.gz.",
+            "Sample",
+        ];
+        for origin in ["server", "global"] {
+            for (raw, canonical, expected) in [
+                (" ..TAR.Gz ", "tar.gz", &["Sample.tar.GZ"][..]),
+                (
+                    "gz",
+                    "gz",
+                    &[
+                        "Sample.tar.GZ",
+                        "Sample.gz",
+                        "Sample.notar.gz",
+                        "Sample.tar..gz",
+                    ],
+                ),
+                ("tar.xz", "tar.xz", &["Sample.tar.xz"]),
+                ("tar.bz2", "tar.bz2", &["Sample.tar.bz2"]),
+                ("tar..gz", "tar..gz", &["Sample.tar..gz"]),
+                ("tar.gz.", "tar.gz.", &["Sample.tar.gz."]),
+                ("", "", &names[..]),
+                ("...", "", &names[..]),
+            ] {
+                let mut req = request();
+                req.query = "Sample".to_string();
+                req.method = origin.to_string();
+                req.extension = raw.to_string();
+                req.canonicalize();
+                req.validate().unwrap();
+
+                let criteria = search_criteria_from_request(&req);
+                assert_eq!(
+                    criteria.extension.as_deref(),
+                    (!canonical.is_empty()).then_some(canonical)
+                );
+                let mut projected: Vec<_> = (1_u8..)
+                    .zip(names)
+                    .map(|(seed, name)| {
+                        let mut file = server_file(Ed2kHash::from_bytes([seed; 16]));
+                        file.file_name = Some(name.to_string());
+                        file.file_type = None;
+                        search_result_from_ed2k("43", &req, origin, None, file)
+                    })
+                    .collect();
+                apply_search_filters(&mut projected, &req);
+                assert_eq!(
+                    projected
+                        .iter()
+                        .map(|file| file.name.as_str())
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "{origin} {raw:?}"
+                );
+                assert_eq!(req.extension, canonical);
+            }
+        }
+    }
+
+    #[test]
+    fn compound_and_simple_extensions_remain_distinct_queued_and_saved_searches() {
+        use crate::search_queue::{SearchEnqueueError, SearchQueue, SearchQueueLane};
+
+        let mut queue = SearchQueue::new();
+        let now = std::time::Instant::now();
+        for (id, raw, expected) in [("1", " .TAR.Gz ", "tar.gz"), ("2", "gz", "gz")] {
+            let mut req = request();
+            req.query = "Sample".to_string();
+            req.method = "global".to_string();
+            req.extension = raw.to_string();
+            req.canonicalize();
+            queue
+                .enqueue(id.to_owned(), req.clone(), SearchQueueLane::Server, now)
+                .unwrap();
+            let saved = crate::search_state::search_to_metadata(&crate::Search {
+                id: id.to_owned(),
+                spec: req,
+                resolved_method: None,
+                status: "queued".to_owned(),
+                status_reason: None,
+                progress: Default::default(),
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+            });
+            assert_eq!(saved.spec.extension, expected);
+        }
+        let mut repeated = request();
+        repeated.query = "Sample".to_string();
+        repeated.method = "global".to_string();
+        repeated.extension = "tar.gz".to_string();
+        assert_eq!(
+            queue.enqueue("3".to_owned(), repeated, SearchQueueLane::Server, now),
+            Err(SearchEnqueueError::DuplicateQueued)
+        );
+    }
+
+    #[test]
+    fn server_projection_and_final_filter_keep_stock_families() {
+        for (filename, tag, expected) in [
+            ("Sample.xlsx", None, "Doc"),
+            ("Sample.xlsx", Some("Doc"), "Doc"),
+            ("Sample.xlsx", Some("Audio"), "Audio"),
+            ("Sample.odt", None, "Doc"),
+            ("Sample.pptx", None, "Doc"),
+            ("Sample.wv", None, "Audio"),
+            ("Sample.M4B", None, "Audio"),
+            ("Sample.m4b", Some("Pro"), "Audio"),
+            ("Sample.m4b", Some("Video"), "Video"),
+            ("Sample.msi", None, "Pro"),
+            ("Sample.MSI", Some("Pro"), "Pro"),
+            ("Sample.msi", Some("Arc"), "Arc"),
+            ("Sample.XPI", None, "Pro"),
+            ("Sample.xpi", Some("Pro"), "Pro"),
+            ("Sample.xpi", Some("Doc"), "Doc"),
+            ("Sample.zip", None, "Arc"),
+            ("Sample.iso", None, "Iso"),
+            ("Sample.emulecollection", None, "EmuleCollection"),
+            ("Sample", None, "unknown"),
+            ("Sample.raw", None, "unknown"),
+            ("Sample.raw", Some("Image"), "Image"),
+            ("Sample.run", None, "unknown"),
+            ("Sample.run", Some("Pro"), "Pro"),
+            ("Sample.unrecognized", None, "unknown"),
+        ] {
+            for origin in ["server", "global"] {
+                let mut file = server_file(Ed2kHash::from_bytes([0x22; 16]));
+                file.file_name = Some(filename.to_string());
+                file.file_type = tag.map(str::to_string);
+                let mut req = request();
+                let projected = search_result_from_ed2k("43", &req, origin, None, file);
+                assert_eq!(projected.file_type, expected, "{filename} {tag:?} {origin}");
+                for (family, internal) in [
+                    ("document", "Doc"),
+                    ("audio", "Audio"),
+                    ("video", "Video"),
+                    ("arc", "Arc"),
+                    ("pro", "Pro"),
+                    ("image", "Image"),
+                    ("iso", "Iso"),
+                    ("emulecollection", "EmuleCollection"),
+                ] {
+                    req.r#type = family.to_string();
+                    let mut results = vec![projected.clone()];
+                    apply_search_filters(&mut results, &req);
+                    assert_eq!(
+                        !results.is_empty(),
+                        expected == internal,
+                        "{filename} {tag:?} {family} {origin}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn ed2k_result_maps_source_identity_and_complete_sources() {
         let req = request();
@@ -705,25 +968,7 @@ mod tests {
             &req,
             "global",
             Some("192.0.2.10:4661".parse().unwrap()),
-            Ed2kSearchFile {
-                file_hash,
-                client_id: u32::from_le_bytes([10, 20, 30, 40]),
-                client_port: 4662,
-                file_name: Some("Server Result.pdf".to_string()),
-                file_size: Some(4096),
-                file_type: Some("doc".to_string()),
-                media_artist: Some("Example Artist".to_string()),
-                media_album: Some("Example Album".to_string()),
-                media_title: Some("Example Title".to_string()),
-                media_length_seconds: Some(245),
-                media_bitrate_kbps: Some(320),
-                media_codec: Some("AAC".to_string()),
-                source_count: Some(5),
-                complete_source_count: Some(3),
-                rating: Some(4),
-                aich_hash: Some("A".repeat(32)),
-                directory: Some("Synthetic Folder".to_string()),
-            },
+            server_file(file_hash),
         );
 
         assert_eq!(result.search_id, "43");

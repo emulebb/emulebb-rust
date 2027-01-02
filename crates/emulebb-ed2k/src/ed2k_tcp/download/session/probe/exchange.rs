@@ -3,10 +3,12 @@ use super::*;
 use crate::ed2k_tcp::{
     codec::FilenameRequestExtension,
     hello::{DecodedHelloProfile, ExtendedRequestNegotiation},
+    peer_upload::{PeerInput, wait_for_peer_input},
 };
 
 pub(super) struct ProbeExchangeOptions<'a> {
     pub peer_addr: SocketAddr,
+    pub expected_user_hash: Option<[u8; 16]>,
     pub file_hash: Ed2kHash,
     pub file_size: u64,
     pub verified_parts: &'a [bool],
@@ -16,6 +18,7 @@ pub(super) struct ProbeExchangeOptions<'a> {
     pub runtime: &'a Ed2kTransferRuntime,
     pub parts: usize,
     pub accepted_callback_dht: Option<&'a emulebb_kad_dht::DhtNode>,
+    pub upload: Option<(&'a mut PeerUploadFacet, &'a Ed2kPeerUploadContext)>,
 }
 
 pub(super) struct PreparedPeerMetadata {
@@ -33,7 +36,7 @@ pub(super) enum ProbeExchangeOutcome {
 
 pub(super) async fn exchange_probe(
     transport: &mut Ed2kPeerDispatcher,
-    options: ProbeExchangeOptions<'_>,
+    mut options: ProbeExchangeOptions<'_>,
     mut state: DownloadSessionState,
     mut observed_profile: Option<DecodedHelloProfile>,
 ) -> Result<ProbeExchangeOutcome> {
@@ -63,15 +66,27 @@ pub(super) async fn exchange_probe(
     for _ in 0..64 {
         if !requested && observed_profile.is_some() {
             request_metadata(transport, &options, &state).await?;
+            state.last_tcp_file_request = Some(tokio::time::Instant::now().into_std());
             requested = true;
         }
         // An accepted callback can already own a browse operation from the listener.
         // Keep that operation on this socket while metadata is being negotiated.
-        let read = match transport.wait_for_input().await {
-            Ok(Some(frame)) => {
-                transport
-                    .write_all_diagnostic("source_probe", peer_addr, "peer_browse_request", &frame)
-                    .await?;
+        let input = loop {
+            let upload = options.upload.as_mut().map(|(facet, _)| &mut **facet);
+            match wait_for_peer_input(transport, upload).await {
+                Ok(PeerInput::Socket(input)) => break Ok(input),
+                Ok(PeerInput::Upload) => {
+                    let (upload, _) = options.upload.as_mut().expect("accepted peer owns upload");
+                    if !upload.advance_upload(runtime, transport).await? {
+                        return Ok(ProbeExchangeOutcome::Closed(None));
+                    }
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        let read = match input {
+            Ok(Some(command)) => {
+                transport.send_command("source_probe", command).await?;
                 continue;
             }
             Ok(None) => {
@@ -90,6 +105,28 @@ pub(super) async fn exchange_probe(
             Err(error) => return Err(error),
         };
         let received_at = std::time::Instant::now();
+        // A ticketed callback may already be serving another file between
+        // A4AF probes. Dispatch only on that bound connection. A speculative
+        // outbound availability probe still has no upload admission.
+        if let Some((upload, context)) = options.upload.as_mut() {
+            upload.extended_requests = state.extended_requests;
+            upload.note_packet();
+            match upload
+                .handle_packet(
+                    runtime,
+                    Some(*context),
+                    &state.peer_secure_ident,
+                    transport,
+                    "listener",
+                    &packet,
+                )
+                .await?
+            {
+                PeerUploadDispatch::Handled => continue,
+                PeerUploadDispatch::ClosePeer => return Ok(ProbeExchangeOutcome::Closed(None)),
+                PeerUploadDispatch::Unhandled | PeerUploadDispatch::ContinueDispatch => {}
+            }
+        }
         match (packet.protocol, packet.opcode) {
             (OP_EMULEPROT, OP_FWCHECKUDPREQ) if state.hello_complete => {
                 if let Some(dht) = options.accepted_callback_dht {
@@ -110,11 +147,29 @@ pub(super) async fn exchange_probe(
                         .is_banned(Some(peer_ip), Some(&profile.identity.user_hash)),
                     "banned probe identity"
                 );
-                anyhow::ensure!(
-                    !state.hello_complete
-                        || state.peer_user_hash == Some(profile.identity.user_hash),
-                    "probe peer changed identity"
-                );
+                if state.hello_complete {
+                    anyhow::ensure!(
+                        state.peer_user_hash == Some(profile.identity.user_hash),
+                        "probe peer changed identity"
+                    );
+                } else {
+                    check_expected_user_hash(
+                        options.expected_user_hash,
+                        profile.identity.user_hash,
+                    )?;
+                }
+                if let Some((upload, _)) = options.upload.as_mut()
+                    && !upload
+                        .bind_hello(
+                            runtime,
+                            peer_addr,
+                            options.hello_identity.connect_options,
+                            &profile,
+                        )
+                        .await
+                {
+                    return Ok(ProbeExchangeOutcome::Closed(None));
+                }
                 if packet.opcode == OP_HELLO {
                     let wire_identity = transport
                         .current_hello_identity(&options.hello_identity)
@@ -198,7 +253,7 @@ pub(super) async fn exchange_probe(
                 .await?
             }
             (OP_EMULEPROT, OP_SIGNATURE) => {
-                secure_ident::handle_signature(
+                let verdict = secure_ident::handle_signature(
                     &*transport,
                     peer_addr,
                     options.secure_ident,
@@ -206,7 +261,21 @@ pub(super) async fn exchange_probe(
                     runtime,
                     &packet.payload,
                 )
-                .await
+                .await;
+                if let Some((upload, context)) = options.upload.as_mut()
+                    && let Some(reply) = upload
+                        .apply_secure_ident_verdict(
+                            runtime,
+                            Some(*context),
+                            &state.peer_secure_ident,
+                            verdict,
+                        )
+                        .await
+                {
+                    transport
+                        .write_all_diagnostic("source_probe", peer_addr, "queue_ranking", &reply)
+                        .await?;
+                }
             }
             (OP_EMULEPROT, OP_EMULEINFO | OP_EMULEINFOANSWER) => {
                 let profile = decode_emule_info_profile(&packet.payload)?;
@@ -214,6 +283,11 @@ pub(super) async fn exchange_probe(
                     .browse
                     .observe_emule_info(&profile, state.browse_peer.as_mut());
                 apply_emule_info_profile(&mut state, profile);
+                if let Some((upload, _)) = options.upload.as_mut() {
+                    upload
+                        .apply_emule_info(runtime, &profile, state.extended_requests)
+                        .await;
+                }
                 if packet.opcode == OP_EMULEINFO {
                     let udp_port = transport
                         .current_hello_udp_port(options.hello_identity.udp_port)

@@ -10,6 +10,7 @@ import sys
 import subprocess
 import tarfile
 import tempfile
+from contextlib import contextmanager
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
@@ -22,6 +23,16 @@ assert SPEC is not None and SPEC.loader is not None
 PUBLISH = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = PUBLISH
 SPEC.loader.exec_module(PUBLISH)
+
+
+@contextmanager
+def release_fixture():
+    # Finalization locks and rollback notes are siblings of the candidate.
+    # Own their parent, including when a simulated interruption leaves evidence.
+    with tempfile.TemporaryDirectory() as temporary:
+        candidate = Path(temporary).resolve() / "candidate"
+        candidate.mkdir()
+        yield candidate
 
 
 def add_bytes(archive: tarfile.TarFile, name: str, value: bytes) -> None:
@@ -857,6 +868,25 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         self.assertIn("[Full changelog]", rendered)
         self.assertEqual(rendered.count("](https://"), 3)
 
+    def test_standalone_downloads_include_each_size_and_the_universal_fallback(self) -> None:
+        abis = ("arm64-v8a", "armeabi-v7a", "x86_64", "universal")
+        for channel in ("nightly", "stable"):
+            data = self.public_inventory(tuple(f"android-{abi}.apk" for abi in abis), channel)
+            data["apkUniversalApi28"] = True
+            for i, item in enumerate(data["artifacts"]):
+                item["sizeBytes"] = (i + 1) * 1_250_000
+            rendered = PUBLISH.release_download_guidance(data, {}, "candidate-manifest.json", quick_only=True)
+            for i, abi in enumerate(abis):
+                row, = [line for line in rendered.splitlines() if line.endswith(f"({(i + 1) * 1.25:.1f} MB) |")]
+                self.assertIn(f"-android-{abi}.apk)", row)
+                self.assertIn("Android 9+", row)
+            self.assertIn("unsure which to choose?", rendered)
+            for missing in abis:
+                broken = {**data, "artifacts": [item for item in data["artifacts"]
+                                               if not item["name"].endswith(f"-android-{missing}.apk")]}
+                with self.assertRaisesRegex(RuntimeError, "all three"):
+                    PUBLISH.release_download_guidance(broken, {}, "candidate-manifest.json")
+
     def test_nightly_android_api28_and_optional_download_labels_describe_qualified_targets(self) -> None:
         data = self.public_inventory(("android-universal.apk", "scoop.json", "nas-compose.zip"))
         data.update(channel="nightly", apkUniversalApi28=True, optionalDistributions={"scoop": {}, "nas": {}})
@@ -875,6 +905,20 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         for vendor in ("Synology DSM", "QNAP QTS"):
             for cpu in ("x86-64", "ARM64"):
                 self.assertIn(f"| {vendor} {cpu} |", rendered)
+
+    def test_stable_lists_only_admitted_optional_gnu_archives(self) -> None:
+        for cpu, label in (("armv7", "ARMv7 hard-float"), ("riscv64", "RISC-V 64-bit"),
+                           ("ppc64le", "PowerPC64 little-endian"), ("i686", "x86 32-bit")):
+            with self.subTest(cpu=cpu):
+                archive = f"linux-{cpu}-gnu.tar.zst"
+                data = self.public_inventory((archive,), "stable")
+                data["optionalDistributions"] = {f"gnu-{cpu}": {}}
+                page = PUBLISH.release_download_guidance(data, {}, "candidate.json")
+                self.assertIn(label, page)
+                self.assertEqual(page.count(f"/emulebb-rust-v{self.version}-{archive})"), 1)
+                data["artifacts"] = data["artifacts"][1:]
+                with self.assertRaisesRegex(RuntimeError, "missing its download"):
+                    PUBLISH.release_download_guidance(data, {}, "candidate.json")
 
     def test_nightly_lists_each_admitted_package_above_supporting_files(self) -> None:
         packages = {
@@ -1093,8 +1137,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
         return owner
 
     def test_finalization_preserves_full_notes_and_checksums_the_index(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             notes = root / f"RELEASE-{self.version}-NOTES.md"
             original = ("# Full notes\n" + "Details\n" * 20000).encode("utf-8")
             notes.write_bytes(original)
@@ -1120,8 +1163,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             self.assertTrue(owner.write_candidate.call_args.kwargs["indexed"])
 
     def test_candidate_seals_its_original_downloads_and_notes_without_a_public_index(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             notes = root / f"RELEASE-{self.version}-NOTES.md"
             notes.write_text("# Candidate\n\n## Compatibility\n\nUse a disposable profile.\n", encoding="utf-8")
             sums = root / "SHA256SUMS"
@@ -1150,8 +1192,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
             owner.render_package_index.assert_not_called()
 
     def test_oversized_compact_page_leaves_verified_inputs_intact(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             notes = root / f"RELEASE-{self.version}-NOTES.md"
             notes.write_bytes(b"full notes\n")
             sums = root / "SHA256SUMS"
@@ -1169,8 +1210,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
 
     def test_stable_seal_rejects_missing_compose_files_from_verified_inventory(self) -> None:
         owner, context = mock.Mock(), mock.Mock()
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             manifest = root / "candidate.json"
             owner.candidate_path.return_value = manifest
             owner.candidate_manifest.return_value = {"artifacts": [{"name": "SHA256SUMS"}]}
@@ -1182,6 +1222,85 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                         archive_identity=object(), sealed_stable=True,
                     )
             owner.write_candidate.assert_not_called()
+
+    def test_stable_requires_previously_shipped_distributions_and_their_evidence(self) -> None:
+        baseline = {"arch-arm", "gnu-loong64", "gnu-s390x", "windows-x86", "nas", "compose"}
+        added = {"alpine-aarch64", "alpine-x86_64", "arch", "fedora-aarch64", "fedora-x86_64",
+                 "macos-universal2", "openwrt", "openwrt-arm64", "scoop"}
+        for version in ("0.1.0", "0.1.1"):
+            self.assertEqual(PUBLISH.stable_distributions(version), baseline)
+        for version in ("0.1.2", "0.1.3"):
+            self.assertTrue((baseline | added) <= PUBLISH.stable_distributions(version))
+
+        def distribution_files(_, lane):
+            files = {lane + ".package"}
+            if lane == "macos-universal2":
+                files = {lane + suffix for suffix in (".dmg", ".dmg.manifest.json", "-x64-smoke.json",
+                                                       "-arm64-smoke.json")}
+            if lane.startswith("alpine-"):
+                files.add(lane + ".rsa.pub")
+            if lane.startswith("fedora-"):
+                files.add(lane + "-smoke.json")
+            return lane + ".json", ("x64", "arm64"), files
+
+        owner = SimpleNamespace(
+            public_names=lambda _: {"base.zip"},
+            candidate_path=lambda root, _: root / "candidate.json",
+            _distribution_files=distribution_files,
+            _distribution_smoke_name=lambda _, lane, cpu: f"{lane}-{cpu}-smoke.json",
+        )
+        bsd = SimpleNamespace(
+            _receipt_name=lambda _: "bsd.json", native_bsd_release_lanes=lambda _: {},
+            native_bsd_deferred=lambda _: {},
+        )
+        context = SimpleNamespace(version="0.1.2")
+        with mock.patch.object(PUBLISH.importlib, "import_module", return_value=bsd):
+            names = PUBLISH.stable_inventory(owner, context)
+            receipt, _, mac = distribution_files(context, "macos-universal2")
+            self.assertLessEqual(mac | {receipt}, names)
+            win_receipt, _, windows = distribution_files(context, "windows-x86")
+            partial = names - windows - {win_receipt}
+            PUBLISH.require_stable_inventory(owner, context, partial, branch_rehearsal="with-loongarch")
+            for name in mac | {receipt}:
+                with self.subTest(branch_missing=name), self.assertRaisesRegex(RuntimeError, name):
+                    PUBLISH.require_stable_inventory(owner, context, partial - {name}, branch_rehearsal="with-loongarch")
+            self.assertNotIn("gluetun.package", names)
+            self.assertNotIn("fedora-x86_64-x64-smoke.json", names)
+            for lane in added:
+                receipt, _, files = distribution_files(context, lane)
+                if lane == "scoop":
+                    files.update({"scoop-x64-smoke.json", "scoop-arm64-smoke.json"})
+                for name in files | {receipt}:
+                    with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
+                        PUBLISH.require_stable_inventory(owner, context, names - {name})
+
+    def test_stable_gnu_opt_ins_require_the_exact_receipts_and_all_public_files(self) -> None:
+        def distribution_files(_, lane):
+            return lane + ".json", {}, {lane + suffix for suffix in (".tar.zst", ".manifest", ".sbom", ".guest")}
+
+        owner = SimpleNamespace(_distribution_files=distribution_files)
+        context = SimpleNamespace(version="0.1.2")
+        data = {"artifacts": [], "optionalDistributions": {}}
+        selections = {}
+        PUBLISH.require_selected_gnu_ports(owner, context, data, selections)
+        for cpu in ("armv7", "riscv64", "ppc64le", "i686"):
+            lane = f"gnu-{cpu}"
+            self.assertNotIn(lane, PUBLISH.stable_distributions(context.version))
+            key = f"EMULEBB_STABLE_GNU_{cpu.upper()}"
+            selections[key] = "true"
+            with self.assertRaisesRegex(RuntimeError, lane):
+                PUBLISH.require_selected_gnu_ports(owner, context, data, selections)
+            data["optionalDistributions"][lane] = {}
+            receipt, _, names = distribution_files(context, lane)
+            data["artifacts"].extend({"name": name} for name in names | {receipt})
+            PUBLISH.require_selected_gnu_ports(owner, context, data, selections)
+            for value in ("false", "", "yes"):
+                with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, lane):
+                    PUBLISH.require_selected_gnu_ports(owner, context, data, selections | {key: value})
+            for missing in names | {receipt}:
+                incomplete = [item for item in data["artifacts"] if item["name"] != missing]
+                with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, missing):
+                    PUBLISH.require_selected_gnu_ports(owner, context, data | {"artifacts": incomplete}, selections)
 
     def test_branch_stable_inventory_defers_only_the_restricted_guest_and_unrequested_loongarch(self) -> None:
         owner = mock.Mock()
@@ -1206,8 +1325,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                                                  branch_rehearsal="without-loongarch")
 
     def test_extension_uses_exact_base_and_exposes_only_a_successful_final_candidate(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             base = root / "base"
             base.mkdir()
             original = b'{"base":true}\n'
@@ -1265,8 +1383,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
     def test_write_and_pre_candidate_failures_restore_original_pair_for_retry(self) -> None:
         for fault in ("index-replace", "checksum-write", "checksum-replace", "pre-candidate", "partial-candidate",
                       "index-post-replace-cancel", "checksum-post-replace-cancel"):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+            with self.subTest(fault=fault), release_fixture() as root:
                 notes = root / f"RELEASE-{self.version}-NOTES.md"
                 sums = root / "SHA256SUMS"
                 notes.write_text("# Current nightly\n\n## Profile compatibility\n\nUse a test profile.\n", encoding="utf-8")
@@ -1329,8 +1446,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                 self.assertEqual(candidate.read_bytes(), b"complete candidate")
 
     def test_input_integrity_failure_preserves_notes_and_checksums(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             notes = root / f"RELEASE-{self.version}-NOTES.md"
             notes.write_bytes(b"original notes")
             sums = root / "SHA256SUMS"
@@ -1349,8 +1465,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
 
     def test_postcommit_backup_cleanup_failure_preserves_bound_bytes_and_interrupts(self) -> None:
         for fault in (OSError("synthetic cleanup failure"), KeyboardInterrupt()):
-            with self.subTest(fault=type(fault).__name__), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+            with self.subTest(fault=type(fault).__name__), release_fixture() as root:
                 notes = root / f"RELEASE-{self.version}-NOTES.md"
                 notes.write_text("# Current nightly\n\n## Profile compatibility\n\nUse a test profile.\n", encoding="utf-8")
                 sums = root / "SHA256SUMS"
@@ -1394,8 +1509,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
                     self.assertEqual(stderr.getvalue(), "")
 
     def test_competing_process_cannot_mutate_or_rollback_the_winners_bound_bytes(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             notes = root / f"RELEASE-{self.version}-NOTES.md"
             sums = root / "SHA256SUMS"
             notes.write_text("# Current nightly\n\n## Profile compatibility\n\nUse a test profile.\n", encoding="utf-8")
@@ -1455,8 +1569,7 @@ class TestReleaseDownloadGuidance(unittest.TestCase):
 class TestCandidateControl(unittest.TestCase):
     def test_registry_writes_require_actual_archive_verification_and_current_source_checks(self) -> None:
         for fault in ("archive", "assembly-hash", "source"):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary).resolve()
+            with self.subTest(fault=fault), release_fixture() as root:
                 path = root / "emulebb-rust-v0.1.0-beta.2-candidate-manifest.json"
                 data = {"images": {variant: {"archive": variant + ".oci.tar",
                                              "ociManifestDigest": "sha256:" + character * 64}
@@ -1496,8 +1609,7 @@ class TestCandidateControl(unittest.TestCase):
                 PUBLISH.android_version_code(epoch + timedelta(seconds=seconds))
 
     def test_apk_authorities_are_independent_of_native_sources_and_reader(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+        with release_fixture() as root:
             with mock.patch.dict(os.environ, {"EMULEBB_APK_UNIVERSAL_API28": "true"}):
                 args = PUBLISH.build_parser().parse_args([
                     "verify-public-candidate", *self.common(root), "--verified-candidate-sha256", "a" * 64,
@@ -1558,8 +1670,7 @@ class TestCandidateControl(unittest.TestCase):
 
     def test_assembly_and_verification_delegate_to_the_checked_packaging_owner(self) -> None:
         for command in ("candidate-manifest", "verify-candidate", "verify-public-candidate"):
-            with self.subTest(command=command), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary).resolve()
+            with self.subTest(command=command), release_fixture() as root:
                 path = root / "emulebb-rust-v0.1.0-beta.2-candidate-manifest.json"
                 data = {"images": {"debian": {"ociManifestDigest": "sha256:" + "a" * 64},
                                    "alpine": {"ociManifestDigest": "sha256:" + "b" * 64}}}
@@ -1608,8 +1719,7 @@ class TestCandidateControl(unittest.TestCase):
                 self.assertIn("alpine_digest=sha256:" + "b" * 64, outputs)
 
     def test_existing_candidate_cannot_trigger_notes_or_checksum_rewrites(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
+        with release_fixture() as root:
             path = root / "emulebb-rust-v0.1.0-beta.2-candidate-manifest.json"
             path.write_bytes(b"immutable candidate")
             owner = mock.Mock()

@@ -68,8 +68,17 @@ pub(crate) struct OutboundReaskTarget {
 /// Wrap an opcode body in the `[OP_EMULEPROT][opcode]` header, then obfuscate or
 /// leave plaintext per `target`.
 fn frame_packet(opcode: u8, body: &[u8], target: &OutboundReaskTarget) -> ClientUdpDatagram {
+    frame_with_marker(OP_EMULEPROT, opcode, body, target)
+}
+
+pub(super) fn frame_with_marker(
+    marker: u8,
+    opcode: u8,
+    body: &[u8],
+    target: &OutboundReaskTarget,
+) -> ClientUdpDatagram {
     let mut plain = Vec::with_capacity(2 + body.len());
-    plain.push(OP_EMULEPROT);
+    plain.push(marker);
     plain.push(opcode);
     plain.extend_from_slice(body);
     // Stock falls back to plaintext for optional obfuscation when the
@@ -83,7 +92,7 @@ fn frame_packet(opcode: u8, body: &[u8], target: &OutboundReaskTarget) -> Client
     };
     ClientUdpDatagram {
         bytes,
-        protocol_marker: OP_EMULEPROT,
+        protocol_marker: marker,
         opcode,
         payload: body.to_vec(),
         obfuscated,
@@ -226,6 +235,10 @@ pub(crate) fn build_reask_callback_udp_packet(
         complete_source_count,
         our_udp_version,
     );
+    plaintext_callback(body, *file_hash)
+}
+
+pub(super) fn plaintext_callback(body: Vec<u8>, file_hash: Ed2kHash) -> ClientUdpDatagram {
     let mut datagram = Vec::with_capacity(2 + body.len());
     datagram.push(OP_EMULEPROT);
     datagram.push(OP_REASKCALLBACKUDP);
@@ -236,7 +249,7 @@ pub(crate) fn build_reask_callback_udp_packet(
         opcode: OP_REASKCALLBACKUDP,
         payload: body,
         obfuscated: false,
-        file_hash: Some(*file_hash),
+        file_hash: Some(file_hash),
     }
 }
 

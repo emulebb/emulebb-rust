@@ -1,4 +1,4 @@
-use std::{net::Ipv4Addr, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::Result;
 use emulebb_kad_proto::Ed2kHash;
@@ -8,11 +8,14 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
+use super::background::SourceBatchProgress;
+use super::firewall_recheck::{FirewallRecheck, RELOGIN_INTERVAL, RecheckAction, wait_for_recheck};
+use super::server_description_poll::PollSessionLease;
 use super::server_entry::TcpServerCandidates;
-use super::session::{OfferFilesWaitReason, ServerSessionTarget};
+use super::session::{OfferFilesWaitReason, ProbeSearchState, ServerSessionTarget};
 use super::types::{ServerSessionContext, ServerUdpPacket};
 use super::udp_runtime::{
-    bind_server_udp_socket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
+    StatusSocket, read_server_udp_packet_with_key, send_server_udp_crypt_status_request,
     send_server_udp_status_request,
 };
 use super::{
@@ -25,28 +28,34 @@ use super::{
     decode_found_sources, decode_search_result_page, dump_ed2k_server_transport_fallback,
     encode_login_request, fail_background_search_request, fail_pending_background_search,
     format_connect_options, handle_background_udp_packet, handle_server_packet,
-    log_search_result_page, login_identity_for_server_transport, run_server_transport_attempts,
-    send_due_offer_files_advertisement, server_transport_attempts, server_udp_endpoint,
-    start_background_server_search, validate_found_sources,
+    log_search_result_page, run_server_transport_attempts, send_due_offer_files_advertisement,
+    server_transport_attempts, server_udp_endpoint, start_background_server_search,
+    validate_found_sources,
 };
+use crate::reachability::CallbackEndpoint;
 
 /// Check UDP status eligibility independently of the operator's idle TCP timeout.
 pub(super) const SERVER_UDP_STATUS_TICK: std::time::Duration = std::time::Duration::from_secs(60);
 const SERVER_CRYPT_PING_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+// Only a competing keyword request starts this grace period. Expiry retires
+// the stream, never assumes that a delayed page is safe to attribute.
+const KEYWORD_REPLY_DRAIN: std::time::Duration = std::time::Duration::from_secs(1);
 const PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(50);
 
 #[derive(Clone, Copy)]
 struct ServerStatusProbe {
+    endpoint: std::net::SocketAddr,
     challenge: u32,
     sent_at: TokioInstant,
-    public_ip: Option<Ipv4Addr>,
+    cursor: crate::reachability::PublicIpCursor,
     fallback_at: Option<TokioInstant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ServerSessionExit {
     ContinueOrder,
+    CallbackPortChanged,
     IntentionalShutdown,
 }
 
@@ -74,7 +83,7 @@ async fn connect_server_transport(
     observed_external_ip: Option<&str>,
     offer_files_mode: &OfferFilesHandshakeMode,
     fixed_mode: Option<ServerTransportMode>,
-) -> Result<(ServerSession, ResolvedServerEntry)> {
+) -> Result<(ServerSession, ResolvedServerEntry, CallbackEndpoint)> {
     let server = &candidates.primary;
     if let Some(mode) = fixed_mode {
         return connect_server_transport_attempt(
@@ -133,23 +142,24 @@ async fn connect_server_transport_attempt(
     observed_external_ip: Option<&str>,
     mode: ServerTransportMode,
     offer_files_mode: &OfferFilesHandshakeMode,
-) -> std::result::Result<(ServerSession, ResolvedServerEntry), ServerTransportAttemptError> {
+) -> std::result::Result<
+    (ServerSession, ResolvedServerEntry, CallbackEndpoint),
+    ServerTransportAttemptError,
+> {
     // Stock eMule's CONSERVTIMEOUT covers the whole pending connection attempt,
     // including connect, crypt negotiation, and CS_WAITFORLOGIN. A transport
     // fallback is a fresh attempt and therefore receives a fresh budget.
     let pending_login_deadline = std::time::Instant::now() + context.connect_timeout;
     let use_server_obfuscation = mode.is_obfuscated();
-    let mut login_identity =
-        login_identity_for_server_transport(&context.hello_identity, use_server_obfuscation);
+    let mut login_identity = context.hello_identity.clone();
     login_identity.client_id = context
         .last_client_id
         .load(std::sync::atomic::Ordering::Relaxed);
-    let ports = context
+    let (login_endpoint, snapshot) = context
         .public_ip
-        .snapshot()
-        .advertised_ports(login_identity.tcp_port, login_identity.udp_port);
-    login_identity.tcp_port = ports.tcp;
-    login_identity.udp_port = ports.udp;
+        .callback_endpoint_and_snapshot(login_identity.tcp_port);
+    login_identity.tcp_port = login_endpoint.tcp_port();
+    login_identity.udp_port = snapshot.advertised_udp_port(login_identity.udp_port);
     let (mut session, server) =
         dial_server_candidates(candidates, context, mode, pending_login_deadline).await?;
     let trace_id = session.trace_id;
@@ -185,10 +195,18 @@ async fn connect_server_transport_attempt(
         server.entry.udp_key != 0,
         transport_endpoint.port(),
     );
+    let expect_probe = || {
+        context.probes.expect(
+            &candidates.binding,
+            &login_endpoint,
+            &context.session_cancel,
+            TokioInstant::from_std(pending_login_deadline),
+        )
+    };
     let login_result = if use_server_obfuscation {
         match tokio::time::timeout_at(
             TokioInstant::from_std(pending_login_deadline),
-            session.negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload),
+            session.negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload, expect_probe),
         )
         .await
         {
@@ -200,6 +218,7 @@ async fn connect_server_transport_attempt(
             ))),
         }
     } else {
+        session.inbound_probe = expect_probe();
         match tokio::time::timeout_at(
             TokioInstant::from_std(pending_login_deadline),
             session.send_packet(OP_LOGINREQUEST, &login_payload),
@@ -222,7 +241,7 @@ async fn connect_server_transport_attempt(
         ServerSessionPhase::AwaitingIdChange,
         "login request sent; awaiting OP_IDCHANGE",
     );
-    Ok((session, server))
+    Ok((session, server, login_endpoint))
 }
 
 async fn dial_server_candidates(
@@ -264,6 +283,8 @@ async fn dial_server_candidates(
                 transport: server.transport_endpoint(mode.is_obfuscated()),
                 base: server.base_endpoint(),
                 directory_key: server.entry.base_endpoint_text(),
+                tcp_probe: (mode.is_obfuscated() && !server.entry.supports_obfuscation_tcp())
+                    .then(|| Arc::clone(&context.tcp_history)),
                 connect_deadline,
             },
             Arc::clone(&context.state),
@@ -333,7 +354,7 @@ pub(super) async fn run_one_server_session(
             reason: "disabled by client setting".to_string(),
         }
     };
-    let (mut session, selected_server) = tokio::select! {
+    let (mut session, selected_server, login_endpoint) = tokio::select! {
         biased;
         () = context.session_cancel.cancelled() => {
             clear_server_connection_state(&context.state).await;
@@ -351,34 +372,21 @@ pub(super) async fn run_one_server_session(
             fixed_mode,
         ) => result?,
     };
+    session.write_budget = Some((context.session_cancel.clone(), context.connect_timeout));
     let server = &selected_server;
     let mut live_server = server.clone();
-    let server_udp_socket = match bind_server_udp_socket(crate::networking::EgressBinding::new(
+    let mut server_udp_socket = StatusSocket::new(crate::networking::EgressBinding::new(
         context.bind_ip,
         context.egress_route.clone(),
-    ))
-    .await
-    {
-        Ok(socket) => {
-            debug!(
-                "bound ED2K server UDP helper local={} remote={} trace_id={}",
-                socket.local_addr()?,
-                server_udp_endpoint(&live_server),
-                session.trace_id
-            );
-            Some(socket)
-        }
-        Err(error) => {
-            warn!(
-                "failed to bind ED2K server UDP helper for {}: {error}",
-                server.base_endpoint()
-            );
-            None
-        }
-    };
+    ));
     {
         let mut guard = context.state.write().await;
         guard.endpoint = Some(server.base_endpoint());
+        guard.login_callback = Some(login_endpoint.clone());
+        // A plaintext fallback must not replace an existing listener with
+        // weaker IDCHANGE evidence. The live socket keeps its own endpoint.
+        guard.server_obfuscation_port_tcp =
+            (server.entry.obfuscation_port_tcp != 0).then_some(server.entry.obfuscation_port_tcp);
         guard.connected = false;
         guard.client_id = None;
         guard.server_flags = None;
@@ -387,9 +395,20 @@ pub(super) async fn run_one_server_session(
     let rotation_deadline = context
         .rotation_interval
         .map(|interval| TokioInstant::now() + interval);
-    let mut queued_background_search = None;
+    let mut queued_background_search: Option<BackgroundServerSearchRequest> = None;
     let mut pending_background_search = None;
+    // While this drain is pending the current reply has been consumed and
+    // no More request is on the wire. A cancellation owes no stale page.
+    let mut pending_more: Option<tokio::task::JoinHandle<()>> = None;
+    // WHY: OP_SEARCHRESULT carries no search ID, including after a More request.
+    // Relinquishing the local caller does not relinquish the outstanding page.
+    let mut abandoned_page = false;
+    let mut drain_deadline = None;
     let mut status_probe: Option<ServerStatusProbe> = None;
+    let mut poll_lease = None;
+    // The selected listener can subsequently change through the recheck
+    // owner. The publisher reads that assignment at packet admission.
+    let publication_port = login_endpoint.tcp_port();
     // Anchor the timer once so a stream of TCP packets and background
     // commands cannot postpone status indefinitely.
     let mut status_tick = tokio::time::interval_at(
@@ -407,11 +426,12 @@ pub(super) async fn run_one_server_session(
     };
 
     loop {
-        let udp_public_ip = context.public_ip.get();
+        let udp_address = context.public_ip.public_ip_cursor();
+        let udp_public_ip = udp_address.address;
         if !live_server.entry.udp_key_is_valid_for(udp_public_ip) {
             live_server.entry.udp_key = 0;
         }
-        if status_probe.is_some_and(|probe| probe.public_ip != udp_public_ip) {
+        if status_probe.is_some_and(|probe| probe.cursor != udp_address) {
             status_probe = None;
         }
         if context.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -440,7 +460,15 @@ pub(super) async fn run_one_server_session(
             return Ok(ServerSessionExit::ContinueOrder);
         }
 
+        let queued_keyword_at = queued_background_search
+            .as_ref()
+            .and_then(BackgroundServerSearchRequest::keyword_cancel)
+            .and_then(|_| session.keyword_wait_until());
         let offer_files_wakeup = session.offer_files_wakeup_at();
+        let recheck_wakeup = session
+            .firewall_recheck
+            .as_ref()
+            .map(FirewallRecheck::wakeup);
         let pending_login_deadline = session.pending_login_deadline;
         let keepalive_deadline = context
             .keepalive_interval
@@ -452,6 +480,75 @@ pub(super) async fn run_one_server_session(
                     () = wait_for_resolver_retirement(candidates), if pending_login_deadline.is_some() => {}
                 }
             } => continue,
+            () = wait_for_recheck(recheck_wakeup, reachability_writer), if poll_lease.is_some() => {
+                if superseded(false) || !context.activation.is_active() || context.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                let Some(observed) = reachability_writer.tcp_recheck_observation(login_endpoint.bound_port()) else {
+                    let failure = BackgroundSearchFailure::interrupted("ED2K selected listener owner retired");
+                    fail_background_search_request(&mut queued_background_search, &failure);
+                    fail_pending_background_search(&mut pending_background_search, &failure);
+                    clear_server_connection_state(&context.state).await;
+                    return Ok(ServerSessionExit::IntentionalShutdown);
+                };
+                let Some(check) = &mut session.firewall_recheck else { continue };
+                let now = TokioInstant::now();
+                let legacy_allowed = context.reconnect_plan.as_ref().is_none_or(|plans| {
+                    let plan = plans.borrow();
+                    plan.config().reconnect_enabled && plan.mode().directed_endpoint().is_none_or(|key| key.eq_ignore_ascii_case(&session.directory_key))
+                });
+                let idle = queued_background_search.is_none() && pending_background_search.is_none()
+                    && pending_more.is_none() && drain_deadline.is_none()
+                    && !matches!(session.probe_search_state, ProbeSearchState::Active { .. })
+                    && session.callback_requests.idle_for_relogin(now)
+                    && search_inbox.try_lock().is_ok_and(|inbox| inbox.idle_for_relogin());
+                let low = session.assigned_client_id.is_some_and(super::is_low_id);
+                match check.advance(observed, low, legacy_allowed, idle, now) {
+                    RecheckAction::Wait => {}
+                    RecheckAction::Request(port) => {
+                        info!(
+                            generation = session.trace_id,
+                            listener_generation = check.observed().endpoint.tcp_revision(),
+                            independently_verified = check.observed().confirmed,
+                            recheck_count = check.requests(),
+                            low_id = low,
+                            "ED2K requesting selected server TCP recheck"
+                        );
+                        session.inbound_probe = context.probes.expect(
+                            &candidates.binding,
+                            &check.observed().endpoint,
+                            &context.session_cancel,
+                            now + context.connect_timeout,
+                        );
+                        session.send_packet(super::OP_RECHECKFIREWALL, &port.to_le_bytes()).await?;
+                    }
+                    RecheckAction::Confirmed => {
+                        let endpoint = check.observed().endpoint.clone();
+                        let mut state = session.state.write().await;
+                        if state.session_generation == session.trace_id && endpoint.is_current()
+                            && reachability_writer.tcp_recheck_observation(endpoint.bound_port())
+                                .is_some_and(|proof| proof.confirmed && proof.endpoint == endpoint) {
+                            check.confirm_observed();
+                            state.login_callback = Some(endpoint);
+                            drop(state);
+                            session.refresh_listener_offers();
+                        }
+                    }
+                    RecheckAction::Relogin => {
+                        info!(generation = session.trace_id, "ED2K refreshing the selected legacy server login");
+                        clear_server_connection_state(&context.state).await;
+                        return Ok(ServerSessionExit::CallbackPortChanged);
+                    }
+                    RecheckAction::AddressChanged => {
+                        // The server can only dial its existing login address.
+                        let failure = BackgroundSearchFailure::interrupted("ED2K public IPv4 route changed");
+                        fail_background_search_request(&mut queued_background_search, &failure);
+                        fail_pending_background_search(&mut pending_background_search, &failure);
+                        clear_server_connection_state(&context.state).await;
+                        return Ok(ServerSessionExit::ContinueOrder);
+                    }
+                }
+            }
             _ = tokio::time::sleep(PENDING_LOGIN_SHUTDOWN_POLL_INTERVAL), if !session.login_accepted => {
                 // The shutdown flag is atomic rather than a Notify. Poll only
                 // while login is pending so shutdown cannot be held hostage by
@@ -533,6 +630,31 @@ pub(super) async fn run_one_server_session(
                     "cancelled queued ED2K background keyword search"
                 );
                 queued_background_search.take();
+                drain_deadline = None;
+            }
+            _ = async {
+                if let Some(deadline) = drain_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if drain_deadline.is_some() => {
+                if queued_background_search.as_ref()
+                    .and_then(BackgroundServerSearchRequest::keyword_cancel)
+                    .is_some_and(|cancel| cancel.is_cancelled())
+                {
+                    queued_background_search.take();
+                    drain_deadline = None;
+                    continue;
+                }
+                // The core requeues interrupted requests on a fresh session.
+                // No wait or reconnect is needed if there is no competing query.
+                clear_server_connection_state(&context.state).await;
+                fail_background_search_request(
+                    &mut queued_background_search,
+                    &BackgroundSearchFailure::interrupted(
+                        "ED2K server still owes a page from an earlier search",
+                    ),
+                );
+                return Ok(ServerSessionExit::ContinueOrder);
             }
             _ = async {
                 if let Some(deadline) = offer_files_wakeup {
@@ -553,7 +675,7 @@ pub(super) async fn run_one_server_session(
                     &mut session,
                     &context.shared_catalog,
                     context.bind_ip,
-                    context.hello_identity.tcp_port,
+                    publication_port,
                 ).await? {
                     debug!(
                         "ED2K session offer-files pump endpoint={} wake_reason={} entries={} published={} pending={} mode={:?}",
@@ -572,28 +694,85 @@ pub(super) async fn run_one_server_session(
                     );
                 }
             }
+            // Wait only for a fresh keyword request. Keep packet reads, control
+            // commands, publication and cancellation live while it is queued.
+            () = async {
+                if let Some(deadline) = queued_keyword_at {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if session.login_accepted
+                && drain_deadline.is_none()
+                && pending_background_search.is_none()
+                && queued_background_search.is_some() => {
+                let Some(request) = queued_background_search.take() else {
+                    continue;
+                };
+                pending_background_search = start_background_server_search(
+                    &mut session,
+                    BackgroundServerSearchContext {
+                        server: &live_server,
+                        pending_deadline: None,
+                        connect_options: context.hello_identity.connect_options,
+                        shared_catalog: &context.shared_catalog,
+                        bind_ip: context.bind_ip,
+                        tcp_port: publication_port,
+                    },
+                    request,
+                ).await?;
+            }
             request = async {
-                search_inbox.lock().await.receiver.recv().await
+                search_inbox.lock().await.recv(
+                    queued_background_search.is_none() && pending_background_search.is_none()
+                ).await
             }, if context.activation.is_active()
-                && queued_background_search.is_none()
-                && pending_background_search.is_none() => {
+                && (session.login_accepted || queued_background_search.is_none()) => {
                 if let Some(request) = request {
+                    if let Some(cancel) = request.keyword_cancel() {
+                        if cancel.is_cancelled() {
+                            continue;
+                        }
+                        if matches!(session.probe_search_state, ProbeSearchState::Active { .. }) {
+                            session.probe_search_state = ProbeSearchState::Completed;
+                            abandoned_page = true;
+                        }
+                        if abandoned_page {
+                            queued_background_search = Some(request);
+                            drain_deadline = Some(TokioInstant::now() + KEYWORD_REPLY_DRAIN);
+                            continue;
+                        }
+                        if let Some(deadline) = session.keyword_wait_until() {
+                            debug!(
+                                endpoint = %session.endpoint,
+                                trace_id = %session.trace_id,
+                                wait_ms = deadline.saturating_duration_since(TokioInstant::now()).as_millis(),
+                                "spacing ED2K keyword requests on the same stream"
+                            );
+                            queued_background_search = Some(request);
+                            continue;
+                        }
+                    }
                     if session.login_accepted {
-                        match start_background_server_search(
+                        let pending_deadline = drain_deadline.or_else(|| {
+                            pending_background_search
+                                .as_ref()
+                                .map(PendingBackgroundServerSearch::deadline)
+                        });
+                        // WHY: a failed or cancelled write can leave a partial
+                        // frame. Retire this stream before any subsequent send.
+                        // A successful callback leaves the search owner intact.
+                        if let Some(pending) = start_background_server_search(
                             &mut session,
                             BackgroundServerSearchContext {
                                 server: &live_server,
+                                pending_deadline,
                                 connect_options: context.hello_identity.connect_options,
                                 shared_catalog: &context.shared_catalog,
                                 bind_ip: context.bind_ip,
-                                tcp_port: context.hello_identity.tcp_port,
+                                tcp_port: publication_port,
                             },
                             request,
-                        )
-                        .await
-                        {
-                            Ok(pending) => pending_background_search = pending,
-                            Err(error) => warn!("failed to start ED2K background server search on {}: {error}", server.base_endpoint()),
+                        ).await? {
+                            pending_background_search = Some(pending);
                         }
                     } else {
                         match &request {
@@ -614,9 +793,9 @@ pub(super) async fn run_one_server_session(
                                 session.endpoint,
                                 session.trace_id
                             ),
-                            BackgroundServerSearchRequest::Callback { client_id, .. } => debug!(
+                            BackgroundServerSearchRequest::Callback { target, .. } => debug!(
                                 "queued ED2K background callback request client_id={} endpoint={} trace_id={} awaiting login",
-                                client_id,
+                                target.client_id,
                                 session.endpoint,
                                 session.trace_id
                             ),
@@ -648,6 +827,7 @@ pub(super) async fn run_one_server_session(
                     "cancelled pending ED2K background keyword search"
                 );
                 pending_background_search.take();
+                abandoned_page = pending_more.take().is_none();
                 session.set_phase(
                     ServerSessionPhase::Completed,
                     "cancelled background keyword search",
@@ -655,19 +835,19 @@ pub(super) async fn run_one_server_session(
             }
             _ = async {
                 if let Some(pending) = pending_background_search.as_ref() {
-                    let deadline = match pending {
-                        PendingBackgroundServerSearch::Keyword { deadline, .. }
-                        | PendingBackgroundServerSearch::Source { deadline, .. }
-                        | PendingBackgroundServerSearch::SourceBatch { deadline, .. } => *deadline,
-                    };
-                    tokio::time::sleep_until(deadline).await;
+                    tokio::time::sleep_until(pending.deadline()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
             }, if pending_background_search.is_some() => {
                 let timeout_error = match pending_background_search.as_ref() {
                     Some(PendingBackgroundServerSearch::Keyword { .. }) => {
-                        "ED2K background session search timed out waiting for OP_SEARCHRESULT"
+                        abandoned_page = pending_more.take().is_none();
+                        if abandoned_page {
+                            "ED2K background session search timed out waiting for OP_SEARCHRESULT"
+                        } else {
+                            "ED2K background session search timed out before requesting more results"
+                        }
                     }
                     Some(
                         PendingBackgroundServerSearch::Source { .. }
@@ -685,6 +865,19 @@ pub(super) async fn run_one_server_session(
                     &mut pending_background_search,
                     &BackgroundSearchFailure::timed_out(timeout_error),
                 );
+            }
+            result = async {
+                pending_more.as_mut().expect("guarded by pending_more").await
+            }, if pending_more.is_some() => {
+                pending_more = None;
+                if let Err(error) = result {
+                    fail_pending_background_search(
+                        &mut pending_background_search,
+                        &BackgroundSearchFailure::interrupted(format!("ED2K observation delivery failed: {error}")),
+                    );
+                    continue;
+                }
+                request_next_keyword_page(&mut session, &mut pending_background_search).await?;
             }
             packet = session.read_packet() => {
                 // WHY: a ready IDCHANGE can win the fair select alongside resolver
@@ -714,6 +907,18 @@ pub(super) async fn run_one_server_session(
                         "{closed_error}"
                     );
                 };
+                if pending_more.is_some() && packet.opcode == OP_SEARCHRESULT {
+                    debug!(endpoint = %session.endpoint, "ignoring unsolicited search page before More");
+                    continue;
+                }
+                if abandoned_page && packet.opcode == OP_SEARCHRESULT {
+                    if decode_search_result_page(&packet.payload).is_err() {
+                        continue;
+                    }
+                    session.note_keyword_page();
+                    abandoned_page = false;
+                    drain_deadline = None;
+                }
                 if let Some(pending) = pending_background_search.take() {
                     match (packet.opcode, pending) {
                         (OP_SEARCHRESULT, PendingBackgroundServerSearch::Keyword {
@@ -745,22 +950,23 @@ pub(super) async fn run_one_server_session(
                                     continue;
                                 }
                             };
+                            session.note_keyword_page();
+                            // A ready packet and cancellation can win the same
+                            // select. Consume this page without asking for another.
+                            if cancel.is_cancelled() || response.is_closed() {
+                                continue;
+                            }
                             log_search_result_page(session.endpoint, &page.files);
-                            super::background::emit_keyword_observations(
+                            let delivery = super::background::emit_keyword_observations(
                                 result_sink.as_ref(), server.base_endpoint(), &page.files,
-                            ).await;
+                            );
                             page_count += 1;
+                            if cancel.is_cancelled() || response.is_closed() {
+                                continue;
+                            }
                             let request_more = page.should_request_more(page_count);
                             results.extend(page.files);
                             if request_more {
-                                session.set_phase(
-                                    ServerSessionPhase::AwaitingMore,
-                                    format!(
-                                        "received background search page {} query={query:?}; requesting more",
-                                        page_count
-                                    ),
-                                );
-                                session.send_packet(OP_QUERY_MORE_RESULT, &[]).await?;
                                 pending_background_search = Some(PendingBackgroundServerSearch::Keyword {
                                     query,
                                     deadline,
@@ -770,8 +976,15 @@ pub(super) async fn run_one_server_session(
                                     result_sink,
                                     response,
                                 });
+                                pending_more = delivery;
+                                if pending_more.is_none() {
+                                    request_next_keyword_page(&mut session, &mut pending_background_search).await?;
+                                }
                                 continue;
                             }
+                            // Core drains the sink after the terminal response.
+                            // The worker keeps the lane until every row is sent.
+                            drop(delivery);
                             session.set_phase(
                                 ServerSessionPhase::Completed,
                                 format!(
@@ -786,9 +999,14 @@ pub(super) async fn run_one_server_session(
                                 results.len(),
                                 page_count
                             );
-                            let _ = response.send(Ok(
-                                Ed2kBackgroundKeywordSearchOutcome::Replied(results),
-                            ));
+                            // The limit is only partial when the last permitted
+                            // page actually advertises more results.
+                            let outcome = if page.more_results_available {
+                                Ed2kBackgroundKeywordSearchOutcome::PageLimitReached(results)
+                            } else {
+                                Ed2kBackgroundKeywordSearchOutcome::Replied(results)
+                            };
+                            let _ = response.send(Ok(outcome));
                             continue;
                         }
                         (OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU, PendingBackgroundServerSearch::Source {
@@ -884,7 +1102,7 @@ pub(super) async fn run_one_server_session(
                         (OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU, PendingBackgroundServerSearch::SourceBatch {
                             mut pending_hashes,
                             deadline,
-                            mut results_by_hash,
+                            progress,
                             response,
                         }) => {
                             let Some(response_hash) = packet
@@ -900,7 +1118,7 @@ pub(super) async fn run_one_server_session(
                                     Some(PendingBackgroundServerSearch::SourceBatch {
                                         pending_hashes,
                                         deadline,
-                                        results_by_hash,
+                                        progress,
                                         response,
                                     });
                                 continue;
@@ -916,7 +1134,7 @@ pub(super) async fn run_one_server_session(
                                     Some(PendingBackgroundServerSearch::SourceBatch {
                                         pending_hashes,
                                         deadline,
-                                        results_by_hash,
+                                        progress,
                                         response,
                                     });
                                 continue;
@@ -935,7 +1153,7 @@ pub(super) async fn run_one_server_session(
                                         Some(PendingBackgroundServerSearch::SourceBatch {
                                             pending_hashes,
                                             deadline,
-                                            results_by_hash,
+                                            progress,
                                             response,
                                         });
                                     continue;
@@ -962,13 +1180,13 @@ pub(super) async fn run_one_server_session(
                                     Some(PendingBackgroundServerSearch::SourceBatch {
                                         pending_hashes,
                                         deadline,
-                                        results_by_hash,
+                                        progress,
                                         response,
                                     });
                                 continue;
                             }
                             pending_hashes.remove(&response_hash);
-                            results_by_hash.insert(
+                            let _ = progress.try_send(SourceBatchProgress::Replied(
                                 response_hash,
                                 Ed2kServerSourceSearchResult {
                                     server_endpoint: server.base_endpoint(),
@@ -977,28 +1195,18 @@ pub(super) async fn run_one_server_session(
                                     response_opcode: packet.opcode,
                                     sources: results,
                                 },
-                            );
+                            ));
                             if pending_hashes.is_empty() {
                                 session.set_phase(
                                     ServerSessionPhase::Completed,
-                                    format!(
-                                        "completed background source batch result_sets={}",
-                                        results_by_hash.len()
-                                    ),
+                                    "completed background source batch",
                                 );
-                                debug!(
-                                    "completed ED2K background source batch endpoint={} trace_id={} result_sets={} obfuscated={}",
-                                    session.endpoint,
-                                    session.trace_id,
-                                    results_by_hash.len(),
-                                    packet.opcode == OP_FOUNDSOURCES_OBFU
-                                );
-                                let _ = response.send(Ok(results_by_hash));
+                                let _ = response.send(Ok(()));
                             } else {
                                 pending_background_search = Some(PendingBackgroundServerSearch::SourceBatch {
                                     pending_hashes,
                                     deadline,
-                                    results_by_hash,
+                                    progress,
                                     response,
                                 });
                             }
@@ -1009,38 +1217,46 @@ pub(super) async fn run_one_server_session(
                         }
                     }
                 }
-                handle_server_packet(
+                let handled = handle_server_packet(
                     &mut session,
                     packet,
                     context,
                     reachability_writer,
-                    queued_background_search.is_none() && pending_background_search.is_none(),
+                    !abandoned_page && queued_background_search.is_none() && pending_background_search.is_none(),
                 )
-                .await?;
-                if session.login_accepted
-                    && pending_background_search.is_none()
-                    && let Some(request) = queued_background_search.take()
+                .await;
+                // WHY: activation or an exit observation can retire the route
+                // inside login. Let the loop settle outstanding requests as a
+                // local stop before attributing a failure to the server.
+                if context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                    || superseded(session.pending_login_deadline.is_some())
                 {
-                    match start_background_server_search(
-                        &mut session,
-                        BackgroundServerSearchContext {
-                            server: &live_server,
-                            connect_options: context.hello_identity.connect_options,
-                            shared_catalog: &context.shared_catalog,
-                            bind_ip: context.bind_ip,
-                            tcp_port: context.hello_identity.tcp_port,
-                        },
-                        request,
-                    )
-                    .await
-                    {
-                        Ok(pending) => pending_background_search = pending,
-                        Err(error) => warn!("failed to start ED2K background server search on {}: {error}", server.base_endpoint()),
+                    continue;
+                }
+                handled?;
+                // A login may have waited for selection or been revoked by VPN Guard.
+                // Drop the matching lease on every exit, including task cancellation.
+                if session.login_accepted && poll_lease.is_none() {
+                    let Some(observed) = reachability_writer.tcp_recheck_observation(login_endpoint.bound_port()) else {
+                        clear_server_connection_state(&context.state).await;
+                        return Ok(ServerSessionExit::IntentionalShutdown);
+                    };
+                    let now = TokioInstant::now();
+                    let after = context.callback_relogin_after.as_ref().map(|deadline| {
+                        *deadline.get_or_init(|| now + RELOGIN_INTERVAL)
+                    });
+                    if session.endpoint.is_ipv4() {
+                        session.firewall_recheck = Some(FirewallRecheck::selected(
+                            login_endpoint.clone(), observed, session.server_flags, after, now,
+                        ));
                     }
+                    poll_lease = Some(PollSessionLease::admit(
+                        &context.poll_sessions, session.trace_id, server.base_endpoint(), server.entry.base_endpoint_text(),
+                    ));
                 }
             }
             udp_packet = async {
-                if let Some(socket) = server_udp_socket.as_ref() {
+                if let Some(socket) = server_udp_socket.socket() {
                     let temporary_key = status_probe
                         .and_then(|probe| probe.fallback_at.map(|_| probe.challenge));
                     read_server_udp_packet_with_key(socket, &live_server, temporary_key).await
@@ -1051,33 +1267,61 @@ pub(super) async fn run_one_server_session(
                 match udp_packet {
                     Ok(Some(packet)) => {
                         // The receive future may have started before the address changed.
-                        if context.public_ip.get() != udp_public_ip {
+                        if context.public_ip.public_ip_cursor() != udp_address {
                             continue;
                         }
-                        let mut challenge = status_probe.map(|probe| probe.challenge);
-                        let status_ping_ms = status_probe.map_or(0, |probe| {
-                            u32::try_from(probe.sent_at.elapsed().as_millis()).unwrap_or(u32::MAX)
-                        });
+                        // A server IP may host several instances. Only this connection's
+                        // outstanding status endpoint can update its offer limits.
+                        let Some(probe) = status_probe.filter(|probe| {
+                            packet.opcode == super::OP_GLOBSERVSTATRES
+                                && probe.endpoint == packet.evidence.peer()
+                                && packet.payload.starts_with(&probe.challenge.to_le_bytes())
+                        }) else {
+                            continue;
+                        };
+                        let status_ping_ms = u32::try_from(probe.sent_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+                        // A concurrent status reader must not separate the event
+                        // from the live update. Recheck the grant after the wait.
+                        let mut state = tokio::select! {
+                            biased;
+                            () = context.session_cancel.cancelled() => continue,
+                            guard = context.state.write() => guard,
+                        };
+                        if superseded(false)
+                            || !state.connected
+                            || state.session_generation != session.trace_id
+                            || state.endpoint != Some(live_server.base_endpoint())
+                            || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                            || context.public_ip.public_ip_cursor() != probe.cursor
+                            || probe.sent_at.elapsed() >= SERVER_UDP_STATUS_TICK
+                            || probe.fallback_at.is_some_and(|at| TokioInstant::now() >= at)
+                        {
+                            continue;
+                        }
+                        let mut challenge = Some(probe.challenge);
                         handle_background_udp_packet(
                             &mut live_server,
                             &packet,
-                            &mut pending_background_search,
-                            &context.state,
+                            &mut state,
                             &mut challenge,
-                            status_probe
-                                .and_then(|probe| probe.public_ip)
-                                .map(|ip| u32::from_le_bytes(ip.octets())),
+                            probe.cursor.address.map(|ip| u32::from_le_bytes(ip.octets())),
                             status_ping_ms,
                             context.server_list_events.as_ref(),
-                        ).await?;
+                        );
+                        drop(state);
+                        // Only a decoded status with the correct challenge consumes it.
                         if challenge.is_none() {
                             status_probe = None;
+                            session.observe_live_offer_limits(
+                                live_server.entry.soft_files, live_server.entry.hard_files,
+                            ).await;
                         }
                     }
                     Ok(None) => {}
                     Err(error) => {
+                        server_udp_socket.disconnect();
                         warn!(
-                            "ignoring ED2K server UDP helper receive failure for {}: {error}",
+                            "closing ED2K server UDP helper after receive failure for {}: {error}",
                             server.base_endpoint()
                         );
                     }
@@ -1091,10 +1335,13 @@ pub(super) async fn run_one_server_session(
                 }
             }, if status_probe.is_some_and(|probe| probe.fallback_at.is_some()) => {
                 status_probe = None;
-                let Some(socket) = server_udp_socket.as_ref() else {
+                let Ok(socket) = server_udp_socket.get_or_bind().await else {
                     continue;
                 };
-                if context.public_ip.get() != udp_public_ip {
+                if context.public_ip.public_ip_cursor() != udp_address
+                    || superseded(false)
+                    || context.shutdown.load(std::sync::atomic::Ordering::Acquire)
+                {
                     continue;
                 }
                 // Stock gives the exploratory crypt-ping twenty seconds. A
@@ -1105,9 +1352,10 @@ pub(super) async fn run_one_server_session(
                 match send_server_udp_status_request(socket, &plaintext_server).await {
                     Ok(challenge) => {
                         status_probe = Some(ServerStatusProbe {
+                            endpoint: server_udp_endpoint(&plaintext_server),
                             challenge,
                             sent_at: TokioInstant::now(),
-                            public_ip: udp_public_ip,
+                            cursor: udp_address,
                             fallback_at: None,
                         });
                     }
@@ -1128,8 +1376,10 @@ pub(super) async fn run_one_server_session(
                 debug!("sent ED2K server keepalive to {}", server.base_endpoint());
             }
             _ = status_tick.tick(), if session.login_accepted => {
-                if let Some(socket) = server_udp_socket.as_ref()
-                    && context.public_ip.get() == udp_public_ip
+                if let Ok(socket) = server_udp_socket.get_or_bind().await
+                    && context.public_ip.public_ip_cursor() == udp_address
+                    && !superseded(false)
+                    && !context.shutdown.load(std::sync::atomic::Ordering::Acquire)
                     && context.udp_poll_schedule.claim(
                         live_server.base_endpoint(),
                         TokioInstant::now(),
@@ -1150,9 +1400,14 @@ pub(super) async fn run_one_server_session(
                         Ok(challenge) => {
                             let sent_at = TokioInstant::now();
                             status_probe = Some(ServerStatusProbe {
+                                endpoint: if crypt_discovery {
+                                    super::udp::server_udp_crypt_ping_endpoint(&live_server)
+                                } else {
+                                    server_udp_endpoint(&live_server)
+                                },
                                 challenge,
                                 sent_at,
-                                public_ip: udp_public_ip,
+                                cursor: udp_address,
                                 fallback_at: crypt_discovery
                                     .then(|| sent_at + SERVER_CRYPT_PING_FALLBACK_DELAY),
                             });
@@ -1168,18 +1423,47 @@ pub(super) async fn run_one_server_session(
     }
 }
 
+/// A completed delivery can win the same select as cancellation or expiry.
+/// The previous reply is consumed. Only a successful write creates a new
+/// outstanding page on this stream.
+async fn request_next_keyword_page(
+    session: &mut ServerSession,
+    pending: &mut Option<PendingBackgroundServerSearch>,
+) -> Result<()> {
+    let Some(PendingBackgroundServerSearch::Keyword {
+        query,
+        page_count,
+        deadline,
+        cancel,
+        response,
+        ..
+    }) = pending.as_ref()
+    else {
+        unreachable!("only a pending keyword search can request another page");
+    };
+    if cancel.is_cancelled() || response.is_closed() {
+        pending.take();
+        session.set_phase(
+            ServerSessionPhase::Completed,
+            "cancelled before requesting more results",
+        );
+        return Ok(());
+    }
+    if TokioInstant::now() >= *deadline {
+        let reason = "ED2K background session search timed out before requesting more results";
+        session.set_phase(ServerSessionPhase::TimedOut, reason);
+        fail_pending_background_search(pending, &BackgroundSearchFailure::timed_out(reason));
+        return Ok(());
+    }
+    session.set_phase(
+        ServerSessionPhase::AwaitingMore,
+        format!("received background search page {page_count} query={query:?}; requesting more"),
+    );
+    session
+        .send_packet_with_ticket(OP_QUERY_MORE_RESULT, &[], Some((*deadline, cancel)))
+        .await
+}
+
 pub(super) async fn clear_server_connection_state(state: &Arc<RwLock<Ed2kServerState>>) {
-    let mut guard = state.write().await;
-    guard.connecting = false;
-    guard.connected = false;
-    guard.endpoint = None;
-    guard.client_id = None;
-    guard.server_flags = None;
-    guard.offer_files_mode = None;
-    guard.offer_files_batch_max = None;
-    guard.offer_files_min_interval_ms = None;
-    guard.offer_files_fallback_reason = None;
-    guard.offer_files_published_entries = 0;
-    guard.offer_files_pending_entries = 0;
-    guard.offer_files_publication.reset();
+    state.write().await.retire_session();
 }

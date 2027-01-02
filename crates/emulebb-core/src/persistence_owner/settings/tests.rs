@@ -128,6 +128,107 @@ async fn concurrent_same_revision_writers_commit_only_one_whole_candidate() {
 }
 
 #[tokio::test]
+async fn final_kad_checkpoint_does_not_block_committed_runtime_settings() {
+    use emulebb_kad_dht::{DhtConfig, RpcClassBudgetConfig, RpcWorkClass};
+    use std::net::Ipv4Addr;
+
+    let root = crate::unique_runtime_dir("settings-final-kad");
+    let mut network =
+        crate::tests::test_network_config_with_store(&root, Default::default(), Default::default());
+    network.egress_route = emulebb_ed2k::networking::EgressRoute::DirectSystemRoute;
+    network.vpn_guard.mode = emulebb_settings::product::VpnMode::Off;
+    network.bind_ip = Ipv4Addr::LOCALHOST;
+    network.p2p_bind_ip = None;
+    network.kad_bind_addr = "127.0.0.1:0".parse().unwrap();
+    let core = EmulebbCore::new_with_network(
+        "test",
+        FileIndex::in_memory().unwrap(),
+        &root,
+        Some(network),
+    )
+    .unwrap();
+    crate::tests::install_checkpoint_fixture(
+        &core,
+        DhtConfig {
+            max_outbound_pps: 22,
+            class_budgets: RpcClassBudgetConfig {
+                publish_max_outbound_pps: 16,
+                ..Default::default()
+            },
+            ..DhtConfig::default()
+        },
+        tokio::spawn(async {}),
+    )
+    .await;
+    let owner = core
+        .persistence_owner
+        .owner(&core.metadata_store, &core.state)
+        .unwrap();
+    let gate = Arc::new(PublicationGate::default());
+    *owner.publication_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let writer = {
+        let core = core.clone();
+        tokio::spawn(async move {
+            let change = patch(
+                "1",
+                json!({
+                    "sharing": {"kadBuddyMaxSlots": 0, "kadPublishMaxPacketsPerSecond": 2},
+                    "network": {"hostnameLookup": {"enabled": true, "dnsServers": ["192.0.2.53:53"]}}
+                }),
+            );
+            // Release the reply's byte lease independently of the checkpoint.
+            core.update_settings(&change)
+                .await
+                .map(|reply| reply.value().revision().get())
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("settings commit must reach the publication fence");
+
+    // Stop after commit, start final persistence, then let the settings owner
+    // apply its runtime changes. The checkpoint either queues behind that owner
+    // or waits for its byte quota, depending on the target's type sizes.
+    let checkpoint = core.finish_kad_persistence();
+    tokio::pin!(checkpoint);
+    tokio::select! {
+        result = &mut checkpoint => panic!("unexpected early checkpoint: {result:?}"),
+        () = wait_for_slots(&owner, 2) => {},
+        () = owner.final_quota_wait.notified() => {},
+    }
+    *owner.publication_gate.lock().unwrap() = None;
+    gate.release.notify_one();
+    let (saved, finished) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(writer, checkpoint)
+    })
+    .await
+    .expect("a final checkpoint cannot hold the runtime slot needed by a committed edit");
+    assert_eq!(saved.unwrap().unwrap(), 2);
+    finished.unwrap();
+    assert!(core.hostname_lookup_context().is_some());
+    assert_eq!(core.ed2k_transfers.kad_buddy_max_slots(), 0);
+    {
+        let slot = core.ed2k_runtime.lock().await;
+        let runtime = slot.as_ref().unwrap();
+        assert!(runtime.kad_persistence_finished);
+        let rate = runtime
+            .dht
+            .rpc_observability()
+            .work_classes
+            .into_iter()
+            .find(|row| row.class == RpcWorkClass::Publish)
+            .unwrap()
+            .max_outbound_pps;
+        assert_eq!(rate, 2);
+    }
+    let snapshot = core.metadata_store.load_kad_routing_snapshot().unwrap();
+    assert_eq!(snapshot.contacts.len(), 1);
+    assert_eq!(snapshot.contacts[0].node_id, [78; 16]);
+    core.disconnect_ed2k_after_persistence().await.unwrap();
+    core.drain_persistence().await.unwrap();
+}
+
+#[tokio::test]
 async fn caller_disconnect_after_commit_cannot_abandon_runtime_publication() {
     let core = core();
     let owner = core
@@ -416,6 +517,77 @@ async fn sql_rollback_preserves_runtime_and_allows_explicit_retry() {
             .get(),
         2
     );
+}
+
+#[tokio::test]
+async fn nat_port_hints_retire_only_after_a_committed_scope_change() -> anyhow::Result<()> {
+    use emulebb_metadata::{KadBuddyCandidate, NatHintTransport, NatPortHint};
+
+    let (core, sql) = file_core();
+    let store = &core.metadata_store;
+    let owner = core.persistence_owner.owner(store, &core.state)?;
+    let old = NatPortHint {
+        transport: NatHintTransport::Tcp,
+        scope: [1; 32],
+        external_port: 41001,
+        verified_at_s: 100,
+    };
+    core.update_settings(&patch("1", json!({"network":{"nickname":"Sample"}})))
+        .await?;
+    owner.save_nat_port_hints(&[old], false).await?;
+    assert_eq!(store.load_nat_port_hints(100)?, [old]);
+    let change = patch("2", json!({"network":{"p2p":{"tcpPort":4662}}}));
+    sql.execute_batch(
+        "CREATE TRIGGER deny_clear BEFORE DELETE ON nat_port_hints
+         BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )?;
+    assert!(core.update_settings(&change).await.is_err());
+    assert_eq!(store.load_nat_port_hints(100)?, [old]);
+    sql.execute_batch("DROP TRIGGER deny_clear;")?;
+    let renewed = NatPortHint {
+        external_port: 41002,
+        ..old
+    };
+    owner.save_nat_port_hints(&[renewed], false).await?;
+    assert_eq!(store.load_nat_port_hints(100)?, [renewed]);
+
+    // Both listener configurations allow automatic ports. Queue the old
+    // listener's refresh behind the transaction that clears its scope.
+    let (updated, delayed) = tokio::join!(
+        biased;
+        core.update_settings(&change),
+        owner.save_nat_port_hints(std::slice::from_ref(&renewed), false),
+    );
+    assert_eq!(updated?.value().revision().get(), 3);
+    delayed?;
+    assert!(store.load_nat_port_hints(100)?.is_empty());
+    core.update_settings(&patch("3", json!({"network":{"nickname":"Example"}})))
+        .await?;
+    core.stop_persistence_admission()?;
+    owner.save_nat_port_hints(&[renewed], true).await?;
+    assert!(store.load_nat_port_hints(100)?.is_empty());
+    let buddy = KadBuddyCandidate {
+        route_key: [3; 32],
+        endpoint: "11.2.3.4:4672".parse()?,
+        tcp_port: 4662,
+        client_hash: [4; 16],
+        verified_at_s: 100,
+        retry_at_s: 0,
+        unanswered: 0,
+    };
+    owner.finish_kad_buddy_candidates(&[buddy]).await?;
+    assert_eq!(store.load_kad_buddy_candidates()?, [buddy]);
+    core.drain_persistence().await?;
+
+    let restarted = PersistenceOwner::start(store.clone(), Arc::clone(&core.state))?;
+    let fresh = NatPortHint {
+        scope: [2; 32],
+        ..old
+    };
+    restarted.save_nat_port_hints(&[fresh], false).await?;
+    assert_eq!(store.load_nat_port_hints(100)?, [fresh]);
+    restarted.close_and_drain().await?;
+    Ok(())
 }
 
 #[tokio::test]

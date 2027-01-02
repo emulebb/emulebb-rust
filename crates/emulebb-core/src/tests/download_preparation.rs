@@ -1,5 +1,6 @@
 use super::*;
 use crate::download_preparation::DownloadPreparation;
+mod late_file;
 
 pub(crate) fn local_preparation_core(
     root: &Path,
@@ -48,11 +49,27 @@ pub(crate) fn local_preparation_core_with_port(
             FileIndex::in_memory().unwrap(),
             serde_json::json!({"network":{"kadEnabled":false}, "transfers":{"maxConcurrentDownloads":max_concurrent}}),
         ),
-        root,
+        root.join("transfers"),
         Some(network.clone()),
     )
     .unwrap();
     (core, network)
+}
+
+// A seed may spend seconds indexing files before startup. Let the real listener
+// reserve its own port and use that endpoint for the lifetime of the seed.
+pub(crate) async fn connect_seed(seed: &EmulebbCore) -> u16 {
+    seed.connect_ed2k().await.unwrap();
+    let runtime = seed.ed2k_runtime.lock().await;
+    let endpoint = runtime
+        .as_ref()
+        .unwrap()
+        .local_endpoints
+        .unwrap()
+        .ed2k_peer_tcp;
+    assert_eq!(endpoint.ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(endpoint.port(), 0);
+    endpoint.port()
 }
 
 #[tokio::test]
@@ -64,7 +81,11 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     let library = root.join("library");
     std::fs::create_dir_all(&library).unwrap();
     std::fs::write(library.join("Sample.bin"), [0x61; 2048]).unwrap();
-    let (seed, network) = local_preparation_core(&root.join("seed"), [0x61; 16], None);
+    let second = [0x62; 2048];
+    std::fs::write(library.join("Second.bin"), second).unwrap();
+    std::fs::write(library.join("Ordinary.bin"), [0x63; 2048]).unwrap();
+    std::fs::write(library.join("Blocked.bin"), [0x64; 2048]).unwrap();
+    let (seed, network) = local_preparation_core_with_port(&root.join("seed"), [0x61; 16], None, 0);
     seed.create_library_root(&library.to_string_lossy(), false)
         .await
         .unwrap()
@@ -77,10 +98,11 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
         .hash
         .clone();
     drop(shares);
-    seed.connect_ed2k().await.unwrap();
+    let seed_port = connect_seed(&seed).await;
 
-    let endpoint = format!("127.0.0.1:{}", network.listen_port);
-    let (requester, _) = local_preparation_core(&root.join("requester"), [0x62; 16], None);
+    let endpoint = format!("127.0.0.1:{seed_port}");
+    let (requester, _) =
+        local_preparation_core_with_port(&root.join("requester"), [0x62; 16], None, 0);
     let (_, admitted) = requester
         .create_download(DownloadCreate {
             source: DownloadCreateSource::Ed2kLink {
@@ -140,8 +162,16 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     .await
     .unwrap();
     assert_eq!(page.status, PeerBrowseStatus::Complete);
-    assert_eq!(page.total, 1);
-    let row = &page.files[0].file;
+    assert_eq!(page.total, 4);
+    let advertised = |name: &str| {
+        &page
+            .files
+            .iter()
+            .find(|row| row.file.display_name == name)
+            .unwrap()
+            .file
+    };
+    let row = advertised("Sample.bin");
     assert_eq!(row.file_hash.to_string(), hash);
     assert_eq!(row.file_size, 2048);
     assert_eq!(row.display_name, "Sample.bin");
@@ -155,6 +185,122 @@ async fn stopped_download_browses_a_disconnected_hashless_link_source() {
     assert_eq!(after.token, before.token);
     assert_eq!(after.expected_size_bytes, None);
     drop((before, after, admitted));
+
+    // Discovery is unavailable. Only Sample had a link source. An ordinary
+    // content admission for another advertised file has no implicit hint.
+    let ordinary = advertised("Ordinary.bin");
+    let (_, plain) = requester
+        .create_download(DownloadCreate {
+            source: DownloadCreateSource::Content {
+                hash: ordinary.file_hash.to_string(),
+                name: ordinary.display_name.clone(),
+                size_bytes: Some(ordinary.file_size),
+            },
+            intent: DownloadIntent::Stopped,
+            category: None,
+            redownload: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        requester
+            .download_sources_page(plain.id, 0, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    drop(plain);
+    let selected = |name: &str, intent| {
+        let file = advertised(name);
+        DownloadCreate {
+            source: DownloadCreateSource::PeerBrowse {
+                browse_id: start.search_id.to_string(),
+                hash: file.file_hash.to_string(),
+                name: file.display_name.clone(),
+                size_bytes: file.file_size,
+            },
+            intent,
+            category: None,
+            redownload: false,
+        }
+    };
+    let mut mismatch = selected("Second.bin", DownloadIntent::Started);
+    let DownloadCreateSource::PeerBrowse { hash, .. } = &mut mismatch.source else {
+        unreachable!()
+    };
+    *hash = ordinary.file_hash.to_string();
+    assert!(
+        after_mutation_capacity(|| requester.create_download(mismatch.clone()))
+            .await
+            .is_err()
+    );
+
+    let (new, reply) = after_mutation_capacity(|| {
+        requester.create_download(selected("Second.bin", DownloadIntent::Stopped))
+    })
+    .await
+    .unwrap();
+    assert!(new);
+    let selected_id = reply.id;
+    drop(reply);
+    let (new, duplicate) = after_mutation_capacity(|| {
+        requester.create_download(selected("Second.bin", DownloadIntent::Started))
+    })
+    .await
+    .unwrap();
+    assert!(!new);
+    assert_eq!(duplicate.id, selected_id);
+    drop(duplicate);
+    let stopped = requester
+        .ed2k_transfers
+        .download_job(selected_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.intent, DownloadIntent::Stopped);
+    assert!(stopped.storage.is_none());
+    drop(stopped);
+    let sources = requester
+        .download_sources_page(selected_id, 0, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sources.sources.len(), 1);
+    assert_eq!(sources.sources[0].endpoint, endpoint);
+    assert_eq!(
+        sources.sources[0].user_hash,
+        Some(hex::encode(network.user_hash))
+    );
+    drop(sources);
+    requester.start_download(selected_id).await.unwrap();
+    let hash = advertised("Second.bin").file_hash.to_string();
+    assert_ready_job_published(&requester, selected_id, &hash).await;
+    let share = requester.share(&hash).await.unwrap();
+    assert_eq!(std::fs::read(&share.path).unwrap(), second);
+    drop(share);
+
+    // A current display result is still usable as content after a ban, but
+    // cannot seed a new direct source.
+    requester
+        .ed2k_transfers
+        .ban_client(None, Some(network.user_hash));
+    let (_, blocked) = after_mutation_capacity(|| {
+        requester.create_download(selected("Blocked.bin", DownloadIntent::Stopped))
+    })
+    .await
+    .unwrap();
+    assert!(
+        requester
+            .download_sources_page(blocked.id, 0, 10)
+            .await
+            .unwrap()
+            .unwrap()
+            .sources
+            .is_empty()
+    );
+    drop(blocked);
     requester.disconnect_ed2k().await.unwrap();
     seed.disconnect_ed2k().await.unwrap();
 }
@@ -578,7 +724,7 @@ async fn prepared_source_pair(
 ) -> (
     EmulebbCore,
     EmulebbCore,
-    Ed2kNetworkConfig,
+    u16,
     String,
     Vec<u8>,
     emulebb_metadata::JobToken,
@@ -587,7 +733,7 @@ async fn prepared_source_pair(
     std::fs::create_dir_all(&library).unwrap();
     let payload = vec![0x61; 2048];
     std::fs::write(library.join("Sample.bin"), &payload).unwrap();
-    let (seed, network) = local_preparation_core(&root.join("seed"), [0x61; 16], None);
+    let (seed, network) = local_preparation_core_with_port(&root.join("seed"), [0x61; 16], None, 0);
     seed.create_library_root(&library.to_string_lossy(), false)
         .await
         .unwrap()
@@ -600,7 +746,7 @@ async fn prepared_source_pair(
         .hash
         .clone();
     drop(shares);
-    seed.connect_ed2k().await.unwrap();
+    let seed_port = connect_seed(&seed).await;
     let (download, _) = local_preparation_core(&root.join("download"), [0x62; 16], None);
     let (_, created) = download
         .create_download(DownloadCreate {
@@ -631,7 +777,7 @@ async fn prepared_source_pair(
             original,
             Ed2kSourceHint {
                 ip: Ipv4Addr::LOCALHOST.to_string(),
-                tcp_port: network.listen_port,
+                tcp_port: seed_port,
                 user_hash: Some(hex::encode(network.user_hash)),
                 connect_options: None,
                 file_comment: String::new(),
@@ -640,13 +786,14 @@ async fn prepared_source_pair(
         )
         .await
         .unwrap();
-    (seed, download, network, hash_hex, payload, original)
+    (seed, download, seed_port, hash_hex, payload, original)
 }
 
 #[tokio::test]
 async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_reask() {
     let root = unique_runtime_dir("core-prepared-hydration-recovery");
-    let (seed, download, network, hash_hex, payload, original) = prepared_source_pair(&root).await;
+    let (seed, download, seed_port, hash_hex, payload, original) =
+        prepared_source_pair(&root).await;
     let id = original.job_id;
     let baseline = download
         .ed2k_transfers
@@ -717,7 +864,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
         1,
         "the prepared socket must remain owned during the local wait"
     );
-    let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, network.listen_port);
+    let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, seed_port);
     let cooldown = crate::ed2k_download_retry::ED2K_DIRECT_SOURCE_RETRY_COOLDOWN;
     assert!(
         download
@@ -725,7 +872,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash, id)
             .unwrap()
             > Duration::from_secs(19 * 60)
     );
@@ -777,7 +924,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
             .lock()
             .await
             .download_source_registry
-            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash,)
+            .endpoint_retry_delay(Instant::now(), cooldown, &source, hash, id)
             .unwrap()
             > Duration::from_secs(19 * 60),
         "recovery must not erase the network cooldown"
@@ -807,7 +954,7 @@ async fn prepared_connection_survives_local_hydration_busy_and_delivers_without_
 async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
     for stage in 0..3 {
         let root = unique_runtime_dir("core-prepared-expiry-handoff");
-        let (seed, download, network, hash_hex, _, original) = prepared_source_pair(&root).await;
+        let (seed, download, seed_port, hash_hex, _, original) = prepared_source_pair(&root).await;
         let hash = hash_hex.parse().unwrap();
         let mut guard = download
             .download_attempts
@@ -854,13 +1001,19 @@ async fn expired_prepared_sources_settle_before_and_after_begin_handoff() {
                 CancellationToken::new(),
             )
             .await;
-        let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, network.listen_port);
+        let source = direct_test_source(hash, Ipv4Addr::LOCALHOST, seed_port);
         let state = download.state.lock().await;
         assert!(state.active_download_peer_endpoints.is_empty());
         assert!(
             state
                 .download_source_registry
-                .endpoint_retry_delay(Instant::now(), Duration::from_secs(20 * 60), &source, hash,)
+                .endpoint_retry_delay(
+                    Instant::now(),
+                    Duration::from_secs(20 * 60),
+                    &source,
+                    hash,
+                    original.job_id
+                )
                 .is_none(),
             "unused connection expiry must not penalize its peer at stage {stage}"
         );
@@ -966,10 +1119,11 @@ async fn assert_ready_admission_order(prefer_rare: bool) {
         let library = root.join(format!("library-{index}"));
         std::fs::create_dir_all(&library).unwrap();
         std::fs::write(library.join("Sample.bin"), vec![0x64 + index; size]).unwrap();
-        let (seed, network) = local_preparation_core(
+        let (seed, network) = local_preparation_core_with_port(
             &root.join(format!("seed-{index}")),
             [0x64 + index; 16],
             None,
+            0,
         );
         seed.create_library_root(&library.to_string_lossy(), false)
             .await
@@ -983,11 +1137,12 @@ async fn assert_ready_admission_order(prefer_rare: bool) {
             .hash
             .clone();
         drop(shares);
-        seed.connect_ed2k().await.unwrap();
-        files.push((hash, size as u64, network.listen_port, network.user_hash));
+        let seed_port = connect_seed(&seed).await;
+        files.push((hash, size as u64, seed_port, network.user_hash));
         seeds.push(seed);
     }
-    let (download, _) = local_preparation_core(&root.join("download"), [0x66; 16], Some(1));
+    let (download, _) =
+        local_preparation_core_with_port(&root.join("download"), [0x66; 16], Some(1), 0);
     // Occupy the full 1 + ceil(1/4) ceiling before preparing the ready cohort.
     // Lowering a limit retains existing owners, as it does during real drains.
     download.download_attempts.apply_concurrency_limit(Some(2));

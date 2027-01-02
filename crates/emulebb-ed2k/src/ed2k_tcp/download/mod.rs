@@ -24,8 +24,9 @@ pub use session::{
     Ed2kPreparedPeer, probe_file_from_peer,
 };
 pub use startup::{
-    Ed2kPeerDownloadFile, Ed2kPeerDownloadOptions, Ed2kPeerDownloadReport,
-    Ed2kPeerFileDownloadOutcome, download_file_from_peer, download_files_from_peer,
+    Ed2kPeerDownloadFile, Ed2kPeerDownloadOptions, Ed2kPeerDownloadReport, Ed2kPeerFileBoundary,
+    Ed2kPeerFileChoice, Ed2kPeerFileDownloadOutcome, Ed2kPeerFileReservation, Ed2kPeerFileSelector,
+    download_file_from_peer, download_files_from_peer, download_files_from_peer_with_selector,
 };
 pub(in crate::ed2k_tcp) use window::{
     ActiveDownloadPiece, DownloadRequestWindowOutcome, DownloadRequestWindowState,

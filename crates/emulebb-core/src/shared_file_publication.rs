@@ -34,15 +34,18 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for file_hash in file_hashes {
-            let previous_success = files
-                .get(file_hash)
-                .and_then(|state| state.keywords.get(keyword))
-                .and_then(|attempt| attempt.last_success_at_s);
+            if let Some(attempt) = files
+                .get_mut(file_hash)
+                .and_then(|state| state.keywords.get_mut(keyword))
+            {
+                attempt.phase = TrackedPublishPhase::Publishing;
+                continue;
+            }
             files.entry(file_hash.clone()).or_default().keywords.insert(
-                keyword.to_string(),
+                keyword.to_owned(),
                 TrackedPublishAttempt {
                     phase: TrackedPublishPhase::Publishing,
-                    last_success_at_s: previous_success,
+                    last_success_at_s: None,
                 },
             );
         }
@@ -72,22 +75,20 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for file_hash in file_hashes {
-            let state = files.entry(file_hash.clone()).or_default();
-            let previous_success = state
-                .keywords
-                .get(keyword)
-                .and_then(|attempt| attempt.last_success_at_s);
-            state.keywords.insert(
-                keyword.to_string(),
-                TrackedPublishAttempt {
-                    phase: if succeeded_at_s.is_some() {
-                        TrackedPublishPhase::Published
-                    } else {
-                        TrackedPublishPhase::Failed
-                    },
-                    last_success_at_s: succeeded_at_s.or(previous_success),
-                },
-            );
+            // A rename or withdrawal can retire just one entry while its ACK
+            // is pending. Update the surviving entry without allocating a key.
+            let Some(attempt) = files
+                .get_mut(file_hash)
+                .and_then(|state| state.keywords.get_mut(keyword))
+            else {
+                continue;
+            };
+            if let Some(success) = succeeded_at_s {
+                attempt.phase = TrackedPublishPhase::Published;
+                attempt.last_success_at_s = Some(success);
+            } else {
+                attempt.phase = TrackedPublishPhase::Failed;
+            }
         }
     }
 
@@ -96,7 +97,9 @@ impl SharedKadFilePublication {
             .files
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = files.entry(file_hash.to_string()).or_default();
+        let Some(state) = files.get_mut(file_hash) else {
+            return;
+        };
         let previous_success = state.source.and_then(|attempt| attempt.last_success_at_s);
         state.source = Some(TrackedPublishAttempt {
             phase: if succeeded_at_s.is_some() {
@@ -114,18 +117,16 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for file_hash in file_hashes {
-            if let Some(state) = files.get_mut(file_hash) {
-                let has_previous_success = state
-                    .keywords
-                    .get(keyword)
-                    .is_some_and(|attempt| attempt.last_success_at_s.is_some());
-                if has_previous_success {
-                    if let Some(attempt) = state.keywords.get_mut(keyword) {
-                        attempt.phase = TrackedPublishPhase::Published;
-                    }
-                } else {
-                    state.keywords.remove(keyword);
-                }
+            let Some(state) = files.get_mut(file_hash) else {
+                continue;
+            };
+            let Some(attempt) = state.keywords.get_mut(keyword) else {
+                continue;
+            };
+            if attempt.last_success_at_s.is_some() {
+                attempt.phase = TrackedPublishPhase::Published;
+            } else {
+                state.keywords.remove(keyword);
             }
         }
     }
@@ -136,14 +137,10 @@ impl SharedKadFilePublication {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_mut(file_hash)
+            && let Some(attempt) = state.source.as_mut()
         {
-            if state
-                .source
-                .is_some_and(|attempt| attempt.last_success_at_s.is_some())
-            {
-                if let Some(attempt) = state.source.as_mut() {
-                    attempt.phase = TrackedPublishPhase::Published;
-                }
+            if attempt.last_success_at_s.is_some() {
+                attempt.phase = TrackedPublishPhase::Published;
             } else {
                 state.source = None;
             }
@@ -159,11 +156,28 @@ impl SharedKadFilePublication {
             .unwrap_or_default()
     }
 
-    pub(crate) fn retain_only(&self, keep: &std::collections::HashSet<String>) {
+    pub(crate) fn retain_keywords(&self, hash: &str, terms: &[String]) {
+        let mut files = self
+            .files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = files.get_mut(hash) {
+            state.keywords.retain(|keyword, _| terms.contains(keyword));
+        }
+    }
+
+    pub(crate) fn forget(&self, hash: &str) {
         self.files
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|file_hash, _| keep.contains(file_hash));
+            .remove(hash);
+    }
+
+    pub(crate) fn retain_matching(&self, keep: impl Fn(&str) -> bool) {
+        self.files
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|file_hash, _| keep(file_hash));
     }
 }
 
@@ -175,6 +189,10 @@ mod tests {
     fn keyword_failure_preserves_last_success_and_busy_returns_to_due() {
         let publication = SharedKadFilePublication::default();
         let hashes = vec!["00112233445566778899AABBCCDDEEFF".to_string()];
+
+        publication.keyword_started(&hashes, "shared");
+        publication.keyword_busy(&hashes, "shared");
+        assert!(publication.snapshot(&hashes[0]).keywords.is_empty());
 
         publication.keyword_started(&hashes, "shared");
         publication.keyword_finished(&hashes, "shared", Some(42));
@@ -201,6 +219,10 @@ mod tests {
         let hash = "00112233445566778899AABBCCDDEEFF";
 
         publication.source_started(hash);
+        publication.source_busy(hash);
+        assert!(publication.snapshot(hash).source.is_none());
+
+        publication.source_started(hash);
         publication.source_finished(hash, Some(84));
         publication.source_started(hash);
         publication.source_finished(hash, None);
@@ -217,14 +239,61 @@ mod tests {
     }
 
     #[test]
+    fn delayed_publish_completions_cannot_recreate_a_withdrawn_file() {
+        let publication = SharedKadFilePublication::default();
+        let files = vec!["00112233445566778899AABBCCDDEEFF".to_string()];
+        publication.source_started(&files[0]);
+        publication.keyword_started(&files, "shared");
+        publication.forget(&files[0]);
+        publication.keyword_finished(&files, "shared", Some(24));
+        publication.source_finished(&files[0], Some(24));
+        let snapshot = publication.snapshot(&files[0]);
+        assert!(snapshot.keywords.is_empty());
+        assert!(snapshot.source.is_none());
+        assert!(publication.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn renamed_keyword_ack_preserves_the_rest_of_the_batch() {
+        let publication = SharedKadFilePublication::default();
+        let hashes = ["first".to_owned(), "second".to_owned()];
+        publication.keyword_started(&hashes, "original");
+        publication.keyword_started(&hashes[..1], "retained");
+        publication.source_started(&hashes[0]);
+        publication.retain_keywords(&hashes[0], &["retained".into()]);
+        publication.keyword_finished(&hashes, "original", Some(42));
+        let renamed = publication.snapshot(&hashes[0]);
+        assert!(
+            !renamed.keywords.contains_key("original"),
+            "retired keyword recovered"
+        );
+        assert_eq!(
+            renamed.keywords["retained"].phase,
+            TrackedPublishPhase::Publishing
+        );
+        assert!(renamed.source.is_some());
+        let sibling = publication.snapshot(&hashes[1]);
+        assert_eq!(sibling.keywords["original"].last_success_at_s, Some(42));
+        assert_eq!(
+            sibling.keywords["original"].phase,
+            TrackedPublishPhase::Published
+        );
+        publication.keyword_busy(&hashes, "original");
+        assert!(
+            !publication
+                .snapshot(&hashes[0])
+                .keywords
+                .contains_key("original")
+        );
+    }
+
+    #[test]
     fn removed_files_are_pruned() {
         let publication = SharedKadFilePublication::default();
         publication.source_started("00112233445566778899AABBCCDDEEFF");
         publication.source_started("FFEEDDCCBBAA99887766554433221100");
 
-        publication.retain_only(&std::collections::HashSet::from([
-            "00112233445566778899AABBCCDDEEFF".to_string(),
-        ]));
+        publication.retain_matching(|hash| hash == "00112233445566778899AABBCCDDEEFF");
 
         assert!(
             publication

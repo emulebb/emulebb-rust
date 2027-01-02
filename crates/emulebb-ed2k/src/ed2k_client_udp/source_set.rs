@@ -30,14 +30,51 @@ impl ReaskSourceSet {
     pub(crate) fn retire_execution(
         &mut self,
         token: emulebb_metadata::JobToken,
-        mut release: impl FnMut((Ipv4Addr, u16), (Ipv4Addr, u16)),
+        mut release: impl FnMut(&ReaskSource),
     ) {
         self.sources.retain(|endpoint, source| {
             if source.job_token != token {
                 return true;
             }
             self.pending.take_reply(endpoint.0, endpoint.1);
-            release(*endpoint, source.lease_endpoint);
+            release(source);
+            false
+        });
+    }
+
+    /// Selection inherits only this job's queued LowID reasks. Preserve
+    /// the pending nonce-free UDP window, peer identity and next deadline.
+    pub(crate) fn select_buddy_waiters(
+        &mut self,
+        queued: emulebb_metadata::JobToken,
+        selected: emulebb_metadata::JobToken,
+    ) -> usize {
+        if queued.job_id != selected.job_id
+            || queued.generation.checked_add(1) != Some(selected.generation)
+        {
+            return 0;
+        }
+        let mut moved = 0;
+        for source in self.sources.values_mut() {
+            if source.low_id && source.lease_id.is_none() && source.job_token == queued {
+                source.job_token = selected;
+                moved += 1;
+            }
+        }
+        moved
+    }
+
+    pub(crate) fn prune_buddy_waiters(
+        &mut self,
+        current: Option<emulebb_metadata::JobToken>,
+        mut forget: impl FnMut((Ipv4Addr, u16)),
+    ) {
+        self.sources.retain(|&endpoint, source| {
+            if !source.low_id || source.lease_id.is_some() || Some(source.job_token) == current {
+                return true;
+            }
+            self.pending.take_reply(endpoint.0, endpoint.1);
+            forget(endpoint);
             false
         });
     }
@@ -80,6 +117,53 @@ impl ReaskSourceSet {
             return false;
         }
         source.next_reask = now;
+        true
+    }
+
+    /// Deadline processing is independent of new UDP traffic and also
+    /// consumes pending gates, so a late ACK cannot resurrect a release.
+    pub(crate) fn drain_tcp_due(&mut self, now: Instant, mut release: impl FnMut(ReaskSource)) {
+        for ((ip, port), source) in self.sources.extract_if(|_, source| source.tcp_due(now)) {
+            self.pending.take_reply(ip, port);
+            release(source);
+        }
+    }
+
+    pub(crate) fn has_due_source(
+        &self,
+        now: Instant,
+        available: impl Fn((Ipv4Addr, u16)) -> bool,
+    ) -> bool {
+        self.sources.values().any(|source| {
+            source.is_due(now)
+                && !source.fallback_tcp_only
+                && !self
+                    .pending
+                    .is_pending(source.endpoint.0, source.endpoint.1)
+                && available(source.endpoint)
+        })
+    }
+
+    /// Spend one direct opportunity even on a local skip. The uploader
+    /// may not recognize our new IPv4 (aMule PlanDirectUdpReask). Leave
+    /// the TCP deadline intact and open no reply gate on a known change.
+    pub(crate) fn admit_refresh(
+        &mut self,
+        endpoint: (Ipv4Addr, u16),
+        address: Option<Ipv4Addr>,
+    ) -> bool {
+        let Some(source) = self.sources.get_mut(&endpoint) else {
+            return false;
+        };
+        if let Some(deadline) = source.tcp_eligible_at {
+            source.next_reask = deadline;
+            if let (Some(detached), Some(current)) = (source.detached_public_ip, address)
+                && detached != current
+            {
+                tracing::debug!("deferring direct UDP reask to TCP after public IPv4 change");
+                return false;
+            }
+        }
         true
     }
 
@@ -227,6 +311,9 @@ impl ReaskSourceSet {
         // Anti-spoof correlation gate: only accept a reply we asked for.
         self.pending.take_reply(ip, udp_port)?;
         let source = self.sources.get_mut(&(ip, udp_port))?;
+        if source.tcp_due(now) {
+            return None;
+        }
         let action = apply_reask_reply(source, reply, now);
         if matches!(action, ReaskAction::DropSource) {
             self.sources.remove(&(ip, udp_port));
