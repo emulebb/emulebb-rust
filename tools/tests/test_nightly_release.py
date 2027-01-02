@@ -340,7 +340,16 @@ class TestNightlyNotes(unittest.TestCase):
                     source_sha="9" * 40, schema_version=154, previous_schema_version=152,
                     minimum_upgrade_schema=147, changes=(),
                 )
-                if (channel, version) == ("stable", "0.1.2"):
+                current = (channel, version) == ("stable", "0.1.2")
+                for marker in (
+                    "Windows-1252 conversion", "recently confirmed peers with useful parts",
+                    "**Shared addresses.**", "independent Buddy or server callback",
+                    "automatic UPnP port", "previously verified port", "TCP and UDP leases",
+                    "stops requesting new mappings", "recheck HighID", "learn the new ID",
+                    "UDP replies use the current network binding",
+                ):
+                    self.assertEqual(marker in notes, current, marker)
+                if current:
                     self.assertLess(notes.index("Retry delivery"), notes.index("## Profile compatibility"))
                     self.assertIn("**Sources**", notes)
                     self.assertIn("**Minimum complete sources**", notes)

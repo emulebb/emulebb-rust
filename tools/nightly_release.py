@@ -516,7 +516,8 @@ def render_notes(
             "**Minimum complete sources**. Clear it to include Kad. To compare conflicting names, hover over a result "
             "name or press Tab to focus it. **Reported file names** shows up to six names. Press Escape to "
             "dismiss the preview or open **Details** for more. Global server searches stream results as they "
-            "arrive. Large Kad searches limit optional file verification hints to keep space for saving "
+            "arrive. Older search results keep leading filename characters that could disappear during "
+            "Windows-1252 conversion. Large Kad searches limit optional file verification hints to keep space for saving "
             "the final results. In Kad, a required phrase can supply the lookup word for a search such as "
             "`(alpha OR beta) AND \"red pine\"`. A search for `rain` skips `Train.bin` without using a result slot.",
             "- **Media searches.** An eD2K server can match an artist, album or title in the filename. "
@@ -542,7 +543,8 @@ def render_notes(
             "keep unrelated source replies and uploads active. When the availability of a partial file is "
             "uncertain, the daemon can renew a peer's queue rank without advertising unconfirmed parts. "
             "New upload requests recheck which parts are available. The daemon caches a block only "
-            "after it finishes reading and checking it.",
+            "after it finishes reading and checking it. When sharing sources for a partial download, "
+            "the daemon makes room for recently confirmed peers with useful parts.",
             "- **Delivery.** Edit an unfinished name before delivery. After a storage failure, restore space or "
             "access and check whether delivery retries automatically. Use **Retry delivery** when offered to "
             "reuse the verified file. The daemon rechecks ownership when storage returns. Lost parts need "
@@ -575,7 +577,18 @@ def render_notes(
             "Buddy changes ports, the daemon can refresh a recent Kad index within the usual packet limits. "
             "Compatible IPv4 peers can use a Buddy to coordinate a direct connection. Restrictive NAT can "
             "still block it.",
-            "- **Network changes.** After a public IP change the daemon rechecks reachability. Follow an "
+            "- **Shared addresses.** Peers behind the same router or VPN can share a public IPv4 address. "
+            "Kad keeps distinct TCP listeners within its per-address limits. A direct callback to the "
+            "daemon's own UDP endpoint no longer delays an independent Buddy or server callback.",
+            "- **Port mapping.** If an automatic UPnP port is busy, the daemon can try another without "
+            "displacing its owner. On the same gateway it can request a previously verified port after "
+            "restart. It checks the new assignment before using it. TCP and UDP leases recover separately. "
+            "On shutdown it stops requesting new mappings and tries to release the mappings it owns on the original route.",
+            "- **Network changes.** At the connection limit, the daemon gives expected callbacks "
+            "and server checks a chance to finish. A compatible server can recheck HighID without a "
+            "reconnect. After a verified promotion, compatible peers can learn the new ID on existing "
+            "connections. UDP replies use the current network binding. After a public IP change the "
+            "daemon rechecks reachability. Follow an "
             "externally assigned VPN port or use one local number for TCP and UDP. See the [networking "
             "guide](https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-NETWORKING/) "
             "before changing bindings.",
