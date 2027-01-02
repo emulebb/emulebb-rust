@@ -1,5 +1,6 @@
 mod buddy_refresh;
 mod publish_admission;
+mod udp_binding;
 
 use super::*;
 use emulebb_kad_dht::SourceResult;

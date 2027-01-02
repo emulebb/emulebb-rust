@@ -545,6 +545,17 @@ impl EmulebbCore {
         network: &Arc<crate::Ed2kNetworkConfig>,
         cancel: &Arc<CancellationToken>,
     ) -> anyhow::Result<Arc<VpnP2pRegistration>> {
+        // WHY: a wildcard Kad socket can answer peer UDP from a different local
+        // address. Check the active generation before opening sockets or mapping
+        // ports. An offline profile can still wait with an unspecified address.
+        let source = network.bind_ip;
+        anyhow::ensure!(
+            !source.is_unspecified()
+                && !source.is_multicast()
+                && !source.is_broadcast()
+                && network.kad_bind_addr.ip() == source,
+            "shared Kad and eD2K UDP listener must use the admitted unicast IPv4 address"
+        );
         let shutdown = Arc::new(AtomicBool::new(false));
         let registered = self.vpn_guard_egress.send_if_modified(|state| {
             if state.p2p.is_some()
