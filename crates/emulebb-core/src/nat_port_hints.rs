@@ -79,7 +79,7 @@ impl Checkpoint {
         // overwritten by a background save delayed before queue admission.
         let _saving = self.saving.lock().await;
         if let Some(rows) = self.hints.pending() {
-            owner.save_nat_port_hints(rows.clone(), final_write).await?;
+            owner.save_nat_port_hints(&rows, final_write).await?;
             self.hints.acknowledge(&rows);
         }
         Ok(())

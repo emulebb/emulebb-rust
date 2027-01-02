@@ -28,15 +28,14 @@ impl PersistenceOwner {
     /// the worker discards old listener snapshots until the next daemon start.
     pub(crate) async fn save_nat_port_hints(
         &self,
-        hints: Vec<NatPortHint>,
+        hints: &[NatPortHint],
         final_write: bool,
     ) -> Result<(), PersistenceError> {
         if hints.len() > 2 {
             return Err(PersistenceError::TooLarge);
         }
-        // Drop excess caller capacity before a shutdown save can wait for quota.
-        let hints = hints.into_boxed_slice();
-        self.save_network_hints(&hints, NetworkHints::Ports, final_write)
+        // Copy only after reserving queue capacity, including during shutdown.
+        self.save_network_hints(hints, NetworkHints::Ports, final_write)
             .await
     }
 

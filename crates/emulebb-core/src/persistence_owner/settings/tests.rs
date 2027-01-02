@@ -534,7 +534,7 @@ async fn nat_port_hints_retire_only_after_a_committed_scope_change() -> anyhow::
     };
     core.update_settings(&patch("1", json!({"network":{"nickname":"Sample"}})))
         .await?;
-    owner.save_nat_port_hints(vec![old], false).await?;
+    owner.save_nat_port_hints(&[old], false).await?;
     assert_eq!(store.load_nat_port_hints(100)?, [old]);
     let change = patch("2", json!({"network":{"p2p":{"tcpPort":4662}}}));
     sql.execute_batch(
@@ -548,7 +548,7 @@ async fn nat_port_hints_retire_only_after_a_committed_scope_change() -> anyhow::
         external_port: 41002,
         ..old
     };
-    owner.save_nat_port_hints(vec![renewed], false).await?;
+    owner.save_nat_port_hints(&[renewed], false).await?;
     assert_eq!(store.load_nat_port_hints(100)?, [renewed]);
 
     // Both listener configurations allow automatic ports. Queue the old
@@ -556,7 +556,7 @@ async fn nat_port_hints_retire_only_after_a_committed_scope_change() -> anyhow::
     let (updated, delayed) = tokio::join!(
         biased;
         core.update_settings(&change),
-        owner.save_nat_port_hints(vec![renewed], false),
+        owner.save_nat_port_hints(std::slice::from_ref(&renewed), false),
     );
     assert_eq!(updated?.value().revision().get(), 3);
     delayed?;
@@ -564,7 +564,7 @@ async fn nat_port_hints_retire_only_after_a_committed_scope_change() -> anyhow::
     core.update_settings(&patch("3", json!({"network":{"nickname":"Example"}})))
         .await?;
     core.stop_persistence_admission()?;
-    owner.save_nat_port_hints(vec![renewed], true).await?;
+    owner.save_nat_port_hints(&[renewed], true).await?;
     assert!(store.load_nat_port_hints(100)?.is_empty());
     let buddy = KadBuddyCandidate {
         route_key: [3; 32],
@@ -584,7 +584,7 @@ async fn nat_port_hints_retire_only_after_a_committed_scope_change() -> anyhow::
         scope: [2; 32],
         ..old
     };
-    restarted.save_nat_port_hints(vec![fresh], false).await?;
+    restarted.save_nat_port_hints(&[fresh], false).await?;
     assert_eq!(store.load_nat_port_hints(100)?, [fresh]);
     restarted.close_and_drain().await?;
     Ok(())

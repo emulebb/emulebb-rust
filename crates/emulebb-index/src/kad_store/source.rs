@@ -151,10 +151,10 @@ impl StoredSourcePublish {
                     }
                     tcp = true;
                 }
-                TagName::Short(tag_name::SOURCEUPORT) => {
-                    if source_port_tag_value(&tag.value) != Some(self.source_udp_port) {
-                        return false;
-                    }
+                TagName::Short(tag_name::SOURCEUPORT)
+                    if source_port_tag_value(&tag.value) != Some(self.source_udp_port) =>
+                {
+                    return false;
                 }
                 _ => {}
             }

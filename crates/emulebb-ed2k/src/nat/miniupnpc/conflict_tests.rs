@@ -357,7 +357,10 @@ fn upnp_repeated_legacy_conflicts_have_a_small_paced_budget_and_no_deletes() {
         session.release();
     });
     let mut tried = std::collections::BTreeSet::new();
-    for probe in requests[1..].chunks_exact(3) {
+    let (probes, trailing) = requests[1..].as_chunks::<3>();
+    assert_eq!(probes.len(), 3);
+    assert!(trailing.is_empty());
+    for probe in probes {
         let port = probe[0].1;
         assert!(port >= 49_152 && tried.insert(port));
         assert!(
