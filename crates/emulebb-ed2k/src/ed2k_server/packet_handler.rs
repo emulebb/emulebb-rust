@@ -154,6 +154,7 @@ pub(super) async fn handle_server_packet(
                     // `last_client_id` is successful-login history. A zero ID
                     // rejects this login attempt but cannot erase that history.
                     reachability_writer.clear_server_public_ip();
+                    reachability_writer.publish_peer_assignment(session.trace_id, None);
                 }
                 {
                     let mut guard = session.state.write().await;
@@ -309,6 +310,16 @@ pub(super) async fn handle_server_packet(
             }
             let was_low = previous.is_some_and(is_low_id);
             let now_low = is_low_id(id_change.client_id);
+            // The server can revise an assignment without attributing it to
+            // the current listener. Only a winning login or a matched recheck
+            // can authorize a new HighID on a separate established peer.
+            if first_login || listener_updated || previous != Some(id_change.client_id) {
+                let authorized = first_login || listener_updated || now_low;
+                reachability_writer.publish_peer_assignment(
+                    session.trace_id,
+                    authorized.then_some(id_change.client_id),
+                );
+            }
             if selected
                 && (was_low != now_low
                     || (!now_low && (listener_updated || previous != Some(id_change.client_id))))

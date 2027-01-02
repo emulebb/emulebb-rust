@@ -27,7 +27,7 @@ const MAX_UPLOAD_BATCHES: usize = 27;
 const INPUT_BURST: u8 = 4;
 
 pub(in crate::ed2k_tcp) enum PeerInput {
-    Socket(Option<Vec<u8>>),
+    Socket(Option<crate::ed2k_tcp::peer_dispatcher::PeerCommand>),
     Upload,
 }
 

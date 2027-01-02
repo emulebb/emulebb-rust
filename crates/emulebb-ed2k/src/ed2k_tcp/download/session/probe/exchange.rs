@@ -85,10 +85,8 @@ pub(super) async fn exchange_probe(
             }
         };
         let read = match input {
-            Ok(Some(frame)) => {
-                transport
-                    .write_all_diagnostic("source_probe", peer_addr, "peer_browse_request", &frame)
-                    .await?;
+            Ok(Some(command)) => {
+                transport.send_command("source_probe", command).await?;
                 continue;
             }
             Ok(None) => {

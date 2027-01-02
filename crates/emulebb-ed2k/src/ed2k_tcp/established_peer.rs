@@ -24,6 +24,9 @@ use super::{
     hello::DecodedHelloProfile,
 };
 
+mod client_id_promotion;
+pub(super) use client_id_promotion::PromotionWatch;
+
 /// Live control-plane dependencies needed by any established peer connection.
 #[derive(Clone)]
 pub struct Ed2kEstablishedPeerContext {
@@ -263,8 +266,8 @@ mod tests {
         let new_server = Ipv4Addr::new(203, 0, 113, 11);
         let new_endpoint = SocketAddr::new(IpAddr::V4(new_server), 4661);
         let mut identity = identity(0x0102_0304, old_server, 4661);
-        let mut payload = 0x0000_1234_u32.to_le_bytes().to_vec();
-        payload.extend_from_slice(&u32::from_le_bytes(new_server.octets()).to_le_bytes());
+        // Numeric LowID followed by the server's IPv4 octets, with no port.
+        let payload = [0x34, 0x12, 0, 0, 203, 0, 113, 11];
 
         let applied = identity
             .apply_client_id_change(
@@ -275,6 +278,9 @@ mod tests {
             .unwrap();
 
         assert!(applied.accepted);
+        assert_eq!(applied.change.new_user_id, 0x1234);
+        assert_eq!(applied.change.new_server_ip, 0x0b71_00cb);
+        assert_eq!(applied.change.trailing_len, 0);
         assert_eq!(identity.client_id(), Some(0x0000_1234));
         assert_eq!(identity.server_endpoint(), Some(new_endpoint));
         assert!(identity.is_low_id());
@@ -285,10 +291,7 @@ mod tests {
         let old_server = Ipv4Addr::new(203, 0, 113, 10);
         let mut identity = identity(0x0102_0304, old_server, 4661);
         let original = identity;
-        let mut payload = 0x0000_1234_u32.to_le_bytes().to_vec();
-        payload.extend_from_slice(
-            &u32::from_le_bytes(Ipv4Addr::new(203, 0, 113, 99).octets()).to_le_bytes(),
-        );
+        let payload = [0x56, 0x34, 0x12, 0, 203, 0, 113, 99];
 
         let applied = identity
             .apply_client_id_change(
@@ -302,6 +305,8 @@ mod tests {
             .unwrap();
 
         assert!(!applied.accepted);
+        assert_eq!(applied.change.new_user_id, 0x0012_3456);
+        assert_eq!(applied.change.new_server_ip, 0x6371_00cb);
         assert_eq!(identity, original);
     }
 

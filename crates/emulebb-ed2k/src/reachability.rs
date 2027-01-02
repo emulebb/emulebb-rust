@@ -22,7 +22,10 @@
 //!   by `(ip, udp_port)` (UDP). [`advertised_tcp_port`]/[`advertised_udp_port`]
 //!   return the learned external port when known, else the given internal port.
 
+mod peer_assignment;
 mod tcp_recheck;
+
+pub(crate) use peer_assignment::PeerAssignment;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
@@ -365,6 +368,7 @@ pub struct PublicIpCursor {
 
 #[derive(Default, Debug)]
 struct ReachabilityState {
+    peer_assignments: peer_assignment::Assignments,
     observer: Option<std::sync::Weak<dyn PublicIpObserver>>,
     port_hints: Option<Arc<crate::nat::AutomaticPortHints>>,
     port_scopes: crate::nat::PortScopes,
@@ -727,6 +731,7 @@ impl ReachabilityRuntimeAuthority {
         state.observer = None;
         state.port_hints = None;
         state.port_scopes = crate::nat::PortScopes::default();
+        state.peer_assignments.clear();
         state.active_runtime_generation = Some(generation);
         state.tcp_proof = None;
         state.udp_retired_at = None;
@@ -784,6 +789,7 @@ impl ReachabilityRuntimeLease {
         state.observer = None;
         state.port_hints = None;
         state.port_scopes = crate::nat::PortScopes::default();
+        state.peer_assignments.clear();
         state.active_runtime_generation = None;
         state.tcp_proof = None;
         state.active_server_generation = None;
@@ -1097,6 +1103,7 @@ impl ServerReachabilityLease {
             || state.snapshot.server_public_ip.is_some();
         state.expire_fallback(Instant::now());
         let previous = state.snapshot;
+        state.peer_assignments.clear();
         state.active_server_generation = Some(server_generation);
         state.snapshot.server_public_ip = None;
         state.callback_changed.notify_waiters();
@@ -1119,6 +1126,7 @@ impl ServerReachabilityLease {
         let previous = state.snapshot;
         let changed = state.snapshot.server_public_ip.take().is_some();
         state.address_updated(previous);
+        state.peer_assignments.clear();
         state.active_server_generation = None;
         state.callback_changed.notify_waiters();
         update_outcome(changed)

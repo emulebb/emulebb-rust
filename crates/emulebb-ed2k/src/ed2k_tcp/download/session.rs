@@ -863,9 +863,11 @@ async fn run_download_session(
                     }
                     continue;
                 },
-                PeerOrBrowse::Browse(frame) => {
-                    first_read_poll = None;
-                    transport.write_all_diagnostic("native_download", peer_addr, "peer_browse_request", &frame).await?;
+                PeerOrBrowse::Command(command) => {
+                    if matches!(command, crate::ed2k_tcp::peer_dispatcher::PeerCommand::Browse(_)) {
+                        first_read_poll = None;
+                    }
+                    transport.send_command("native_download", command).await?;
                     continue;
                 }
                 PeerOrBrowse::Packet(read) => {
@@ -1081,6 +1083,7 @@ async fn run_download_session(
                                 )
                             })?;
                     }
+                    transport.learned_hello(&wire_identity, &hello_profile, established_context.map(|ctx| &ctx.server_state)).await;
                     session_state.hello_complete = true;
                     session_state.peer_user_hash = Some(hello_profile.identity.user_hash);
                     let peer = transport.browse.negotiate_hello(&hello_profile);
@@ -1159,6 +1162,7 @@ async fn run_download_session(
                             software.clone(),
                         );
                     }
+                    transport.learned_hello(&hello_identity, &hello_profile, established_context.map(|ctx| &ctx.server_state)).await;
                     session_state.hello_complete = true;
                     session_state.peer_user_hash = Some(hello_profile.identity.user_hash);
                     let peer = transport.browse.negotiate_hello(&hello_profile);
@@ -1365,7 +1369,8 @@ async fn run_download_session(
                     }
                 }
                 (OP_EMULEPROT, OP_PUBLICIP_ANSWER) => {
-                    notify::handle_public_ip_answer(transport, peer_addr, &packet.payload)?;
+                    let seen = notify::handle_public_ip_answer(transport, peer_addr, &packet.payload)?;
+                    transport.complete_address_check("native_download", seen).await?;
                 }
                 (OP_EMULEPROT, OP_CALLBACK) => {
                     if let Some(context) = established_context {

@@ -298,7 +298,7 @@ async fn authorized(runtime: &Ed2kTransferRuntime, identity: BrowseIdentity<'_>)
 
 pub(super) enum PeerOrBrowse {
     Packet(std::result::Result<Result<Option<EmuleTcpPacket>>, Elapsed>),
-    Browse(Vec<u8>),
+    Command(super::peer_dispatcher::PeerCommand),
     LocalWork,
     Upload,
 }
@@ -319,7 +319,7 @@ pub(super) async fn read_peer_or_browse(
     };
     let read = match input {
         Ok(Ok(PeerInput::Upload)) => return PeerOrBrowse::Upload,
-        Ok(Ok(PeerInput::Socket(Some(frame)))) => return PeerOrBrowse::Browse(frame),
+        Ok(Ok(PeerInput::Socket(Some(frame)))) => return PeerOrBrowse::Command(frame),
         Ok(Ok(PeerInput::Socket(None))) => {
             Ok(read_ready_packet(transport, deadline, flow, peer_addr).await)
         }

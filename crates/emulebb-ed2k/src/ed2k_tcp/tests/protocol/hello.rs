@@ -5,6 +5,8 @@ use crate::reachability::{NatPortGrant, ReachabilityRuntimeAuthority, Reachabili
 use emulebb_settings::product::DEFAULT_NICKNAME;
 use time::OffsetDateTime;
 
+mod client_id_change;
+
 /// Serializes tests that read the exact hello tag count or mutate the
 /// process-wide hello buddy snapshot, so a concurrent buddy advertisement does
 /// not change another test's observed tag count.

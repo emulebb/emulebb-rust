@@ -3,6 +3,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+use super::established_peer::PromotionWatch;
 use anyhow::Result;
 
 use super::{
@@ -22,6 +23,11 @@ pub(in crate::ed2k_tcp) enum Ed2kPeerConnectionOrigin {
     OutboundEstablished,
 }
 
+pub(super) enum PeerCommand {
+    Browse(Vec<u8>),
+    ConfirmAddress,
+}
+
 /// Connection-scoped owner for one established eD2K peer transport.
 ///
 /// Keeping the transport whole under one task avoids split-half coordination,
@@ -32,6 +38,8 @@ pub(in crate::ed2k_tcp) enum Ed2kPeerConnectionOrigin {
 pub(in crate::ed2k_tcp) struct Ed2kPeerDispatcher {
     pub(super) browse: super::browse::BrowseConnection,
     transport: Ed2kTransport,
+    promotion: Option<Box<PromotionWatch>>,
+    queried_address: bool,
     peer_addr: SocketAddr,
     origin: Ed2kPeerConnectionOrigin,
     hello_udp_reachability: Option<PeerHelloUdpReachability>,
@@ -45,6 +53,8 @@ impl Ed2kPeerDispatcher {
     ) -> Self {
         Self {
             browse: Default::default(),
+            promotion: None,
+            queried_address: false,
             transport,
             peer_addr,
             origin,
@@ -71,22 +81,93 @@ impl Ed2kPeerDispatcher {
         current_peer_hello_udp_port(self.hello_udp_reachability.as_ref(), fallback_port).await
     }
 
+    /// Track only the HELLO actually exchanged on this physical connection.
+    /// A re-HELLO cancels pending work. The untagged public-IP reply cannot
+    /// safely be matched to a second query after ownership changes.
+    pub(super) async fn learned_hello(
+        &mut self,
+        sent: &Ed2kHelloIdentity,
+        peer: &super::hello::DecodedHelloProfile,
+        state: Option<&std::sync::Arc<tokio::sync::RwLock<crate::ed2k_server::Ed2kServerState>>>,
+    ) {
+        self.promotion = match (self.queried_address, peer.client_id_change_reader, state) {
+            (false, Some(reader), Some(state)) => {
+                PromotionWatch::subscribe(sent, reader, state).await
+            }
+            _ => None,
+        };
+    }
+
+    pub(super) async fn complete_address_check(
+        &mut self,
+        flow: &'static str,
+        seen: std::net::Ipv4Addr,
+    ) -> Result<()> {
+        if self.queried_address
+            && let Some(pending) = self.promotion.take()
+            && let Some(frame) = pending.answer(seen).await
+        {
+            self.write_all_diagnostic(flow, self.peer_addr, "change_client_id", &frame)
+                .await?;
+            tracing::debug!(peer = %self.peer_addr, "sent verified server HighID on established eD2K stream");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn send_command(
+        &mut self,
+        flow: &'static str,
+        command: PeerCommand,
+    ) -> Result<()> {
+        let (phase, frame) = match command {
+            PeerCommand::Browse(frame) => ("peer_browse_request", frame),
+            PeerCommand::ConfirmAddress => {
+                let Some(watch) = self.promotion.as_mut() else {
+                    return Ok(());
+                };
+                let Some(request) = watch.request().await else {
+                    return Ok(());
+                };
+                self.queried_address = true;
+                ("verify_peer_view", request)
+            }
+        };
+        self.write_all_diagnostic(flow, self.peer_addr, phase, &frame)
+            .await
+    }
+
     /// A command can interrupt only the cancellation-safe initial buffer fill.
     /// None means the socket has bytes or EOF ready for the packet reader.
-    pub(super) async fn wait_for_input(&mut self) -> std::io::Result<Option<Vec<u8>>> {
-        if let Some(session) = &mut self.browse.session {
-            let info_deadline = self.browse.legacy_info_deadline;
+    pub(super) async fn wait_for_input(&mut self) -> std::io::Result<Option<PeerCommand>> {
+        let input = Self::prefetch(&mut self.transport, &mut self.browse);
+        if !self.queried_address
+            && let Some(promotion) = &mut self.promotion
+        {
+            tokio::select! {
+                () = promotion.wait() => return Ok(Some(PeerCommand::ConfirmAddress)),
+                ready = input => return ready,
+            }
+        }
+        input.await
+    }
+
+    async fn prefetch(
+        transport: &mut Ed2kTransport,
+        browse: &mut super::browse::BrowseConnection,
+    ) -> std::io::Result<Option<PeerCommand>> {
+        if let Some(session) = &mut browse.session {
+            let info_deadline = browse.legacy_info_deadline;
             tokio::select! {
                 Some(frame) = async {
                     if let Some(deadline) = info_deadline {
                         tokio::time::sleep_until(deadline).await;
                     }
                     session.recv().await
-                } => return Ok(Some(frame)),
-                ready = self.transport.prefetch_frame() => ready?,
+                } => return Ok(Some(PeerCommand::Browse(frame))),
+                ready = transport.prefetch_frame() => ready?,
             }
         } else {
-            self.transport.prefetch_frame().await?;
+            transport.prefetch_frame().await?;
         }
         Ok(None)
     }

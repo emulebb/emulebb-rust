@@ -515,8 +515,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
                 continue;
             }
-            Ok(Ok(PeerInput::Socket(Some(frame)))) => {
-                transport.write_all_diagnostic("listener", peer_addr, "peer_browse_request", &frame).await?;
+            Ok(Ok(PeerInput::Socket(Some(command)))) => {
+                transport.send_command("listener", command).await?;
                 continue;
             }
             Ok(Ok(PeerInput::Socket(None))) => match read_ready_packet(&mut transport, deadline, "listener", peer_addr).await {
@@ -676,6 +676,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                         .await
                         .with_context(|| format!("failed to reply to OP_HELLO from {peer_addr}"))?;
                 }
+                transport.learned_hello(&response_identity, &hello_profile, Some(server_state)).await;
                 if !attach_pending_promoted_grant(
                     &mut pending_promoted_grant,
                     &mut upload.upload_queue,
@@ -984,6 +985,7 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 peer.bind(transfer_runtime, hello_profile.identity.user_hash, peer_addr, &mut transport.browse.session);
                 browse_peer = Some(peer);
                 session_phase = PeerSessionPhase::Established;
+                transport.learned_hello(&response_identity, &hello_profile, Some(server_state)).await;
                 debug!(
                     "received eD2k OP_HELLOANSWER from {peer_addr} transport={}",
                     transport.mode.as_str()
@@ -1193,7 +1195,8 @@ pub(in crate::ed2k_tcp) async fn handle_connection(
                 }
             }
             (OP_EMULEPROT, OP_PUBLICIP_ANSWER) => {
-                notify::handle_public_ip_answer(&transport, peer_addr, &packet.payload)?;
+                let seen = notify::handle_public_ip_answer(&transport, peer_addr, &packet.payload)?;
+                transport.complete_address_check("listener", seen).await?;
             }
             (OP_EMULEPROT, OP_CALLBACK) => {
                 let Some(callback) = handle_established_kad_callback(

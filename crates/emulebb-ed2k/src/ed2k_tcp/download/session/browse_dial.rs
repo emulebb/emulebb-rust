@@ -167,10 +167,8 @@ async fn exchange_browse(
                 }
                 result => result?.context("browse peer closed connection")?,
             },
-            PeerOrBrowse::Browse(frame) => {
-                dispatcher
-                    .write_all_diagnostic(FLOW, remote, "browse_request", &frame)
-                    .await?;
+            PeerOrBrowse::Command(command) => {
+                dispatcher.send_command(FLOW, command).await?;
                 continue;
             }
             PeerOrBrowse::Upload => unreachable!("browse-only peers have no upload slot"),

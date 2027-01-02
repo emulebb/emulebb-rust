@@ -28,6 +28,7 @@ use super::{
 // to bit 12 of CT_EMULE_MISCOPTIONS2 (direct UDP callback).
 const CT_MOD_MISCOPTIONS: u8 = 0xaa;
 const MOD_MISCOPT_KADCALLBACK_CRYPT: u32 = 1 << 12;
+const CT_EMULECOMPAT_OPTIONS: u8 = 0xef;
 
 pub(super) fn encode_hello_request(identity: &Ed2kHelloIdentity) -> Vec<u8> {
     encode_hello_request_with_share_policy(identity, false)
@@ -513,6 +514,7 @@ pub(super) struct DecodedHelloProfile {
     pub(super) kad_version: u8,
     pub(super) is_mule_hello: bool,
     pub(super) emule_version_tag: Option<u32>,
+    pub(super) client_id_change_reader: Option<ClientIdChangeReader>,
     pub(super) supports_aich: bool,
     pub(super) supports_secure_ident: bool,
     pub(super) supports_multipacket: bool,
@@ -538,6 +540,63 @@ pub(super) struct DecodedHelloProfile {
     /// `None` for pure-eDonkey peers that send no eMule version tag.
     pub(super) client_software: Option<String>,
     pub(super) stock_software: StockUploadSoftware,
+}
+
+/// Per-connection HELLO evidence for the two reviewed OP_CHANGE_CLIENT_ID readers.
+/// A software claim alone cannot establish that a particular transition is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClientIdChangeReader {
+    Stock072a,
+    AMuleGit320,
+}
+
+impl ClientIdChangeReader {
+    // WHY: the ordinary HELLO decoder tolerates duplicate and float-valued
+    // version tags. Limit this optional control to the actual SendHelloTypePacket
+    // layouts, including the optional Buddy pair, without changing that decoder.
+    fn tag_name(tag: &DecodedHelloTag<'_>) -> Option<u8> {
+        let name = tag.tag_name?;
+        let expected = match name {
+            CT_NAME => tag.base_type == TAGTYPE_STRING,
+            CT_VERSION => {
+                tag.base_type == TAGTYPE_UINT32 && tag.value == EDONKEY_VERSION.to_le_bytes()
+            }
+            CT_MOD_VERSION => tag.base_type == TAGTYPE_STRING && tag.value == b"aMule GIT",
+            _ => tag.base_type == TAGTYPE_UINT32,
+        };
+        expected.then_some(name)
+    }
+
+    fn from_tags(version: Option<u32>, names: &[u8]) -> Option<Self> {
+        let names = names.strip_prefix(&[CT_NAME, CT_VERSION, CT_EMULE_UDPPORTS])?;
+        let names = names
+            .strip_prefix(&[CT_EMULE_BUDDYIP, CT_EMULE_BUDDYUDP])
+            .unwrap_or(names);
+        match (version?, names) {
+            (
+                0x0001_2000,
+                [
+                    CT_EMULE_MISCOPTIONS1,
+                    CT_EMULE_MISCOPTIONS2,
+                    CT_EMULE_VERSION,
+                ],
+            ) => Some(Self::Stock072a),
+            // Official aMule 946b85e advertises 3.2.0-dev with its Git marker.
+            // No transport, callback or other capability bit implies support.
+            (
+                0x0306_0800,
+                [
+                    CT_EMULE_VERSION,
+                    CT_EMULE_MISCOPTIONS1,
+                    CT_EMULE_MISCOPTIONS2,
+                    CT_EMULECOMPAT_OPTIONS,
+                    CT_MOD_MISCOPTIONS,
+                    CT_MOD_VERSION,
+                ],
+            ) => Some(Self::AMuleGit320),
+            _ => None,
+        }
+    }
 }
 
 fn decode_hello_tag_u32(tag: &DecodedHelloTag<'_>) -> Option<u32> {
@@ -649,8 +708,15 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
     let mut misc_options1 = MiscOptions1::default();
     let mut has_misc_options1 = false;
     let (mut buddy_ip, mut buddy_udp) = (None, None);
-    for _ in 0..tag_count {
+    // The larger writer has nine tags plus the optional Buddy pair.
+    let mut reader_tags = [0; 11];
+    for index in 0..tag_count {
         let tag = decode_hello_tag(cursor)?;
+        if let Some(name) = reader_tags.get_mut(index)
+            && cursor[0] & TAG_SHORT_NAME_MASK == 0
+        {
+            *name = ClientIdChangeReader::tag_name(&tag).unwrap_or_default();
+        }
         named |= tag.tag_name == Some(CT_NAME)
             && matches!(tag.base_type, TAGTYPE_STRING | TAGTYPE_STR1..=TAGTYPE_STR22);
         hybrid_tag |= tag.hybrid_tag;
@@ -733,6 +799,10 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
         kad_version,
         is_mule_hello,
         emule_version_tag,
+        client_id_change_reader: reader_tags
+            .get(..tag_count)
+            .filter(|_| cursor.len() == 6 && identity.user_hash != [0; 16])
+            .and_then(|names| ClientIdChangeReader::from_tags(emule_version_tag, names)),
         supports_aich: misc_options1.supports_aich(),
         supports_secure_ident: misc_options1.supports_secure_ident(),
         supports_multipacket: misc_options1.multipacket,
@@ -755,11 +825,13 @@ fn decode_hello_profile_from_type_payload(type_payload: &[u8]) -> Result<Decoded
 }
 
 pub(super) fn decode_hello_profile(payload: &[u8]) -> Result<DecodedHelloProfile> {
-    let type_payload = match payload.split_first() {
-        Some((&16, rest)) => rest,
-        _ => payload,
-    };
-    decode_hello_profile_from_type_payload(type_payload)
+    if let Some(rest) = payload.strip_prefix(&[16]) {
+        return decode_hello_profile_from_type_payload(rest);
+    }
+    // Legacy requests without the hash length still participate in HELLO.
+    let mut profile = decode_hello_profile_from_type_payload(payload)?;
+    profile.client_id_change_reader = None;
+    Ok(profile)
 }
 
 pub(super) fn decode_hello_answer_profile(payload: &[u8]) -> Result<DecodedHelloProfile> {
