@@ -319,6 +319,7 @@ impl SmartServerId {
 pub(super) struct ServerSessionContext {
     pub(super) bind_ip: Ipv4Addr,
     pub(super) egress_route: crate::networking::EgressRoute,
+    pub(super) probes: Arc<super::probe_admission::ServerProbes>,
     pub(super) nat: Arc<NatManager>,
     pub(super) hello_identity: Ed2kHelloIdentity,
     pub(super) nickname: String,

@@ -101,9 +101,9 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
         tcp_error_flooder_interval,
         tcp_error_flooder_threshold,
     ));
-    let bind_ip = match listener.local_addr() {
+    let (bind_ip, bound_port) = match listener.local_addr() {
         Ok(addr) => match addr.ip() {
-            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V4(v4) => (v4, addr.port()),
             _ => {
                 warn!("eD2K listener disabled: non-IPv4 listener addresses are not supported");
                 return;
@@ -118,6 +118,11 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     // were opened by this listener, including its outbound helpers.
     let cancel = cancel.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
+    let probes = server_search.probes.listener(
+        crate::networking::EgressBinding::new(bind_ip, egress_route.clone()),
+        bound_port,
+        reachability.clone(),
+    );
     transfer_runtime
         .attach_upload_listener(cancel.clone())
         .await;
@@ -168,6 +173,8 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
     );
     let mut retry = accept::Retry::default();
     let mut descriptor_ceiling = accept::inbound_ceiling();
+    let mut local_descriptor_refusals = 0_u64;
+    let mut local_connection_refusals = 0_u64;
     loop {
         let accepted = tokio::select! {
             biased;
@@ -178,7 +185,11 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                 }
                 continue;
             }
-            accepted = retry.accept(|| listener.accept()) => accepted,
+            accepted = probes.accept(
+                &transfer_runtime,
+                descriptor_ceiling,
+                retry.accept(|| listener.accept()),
+            ) => accepted,
         };
         match accepted {
             Ok((stream, peer_addr)) => {
@@ -215,11 +226,18 @@ pub async fn run_ed2k_listener(options: Ed2kListenerOptions) {
                     if descriptor_ceiling
                         .is_some_and(|limit| transfer_runtime.inbound_connection_count() >= limit)
                     {
+                        local_descriptor_refusals = local_descriptor_refusals.saturating_add(1);
+                        debug!(
+                            local_descriptor_refusals,
+                            "refusing inbound eD2k connection from {peer_addr}: at descriptor ceiling"
+                        );
                         continue;
                     }
                 }
                 let Some(inbound_guard) = transfer_runtime.try_admit_inbound_connection() else {
+                    local_connection_refusals = local_connection_refusals.saturating_add(1);
                     debug!(
+                        local_connection_refusals,
                         "refusing inbound eD2k connection from {peer_addr}: at concurrent-connection cap"
                     );
                     drop(stream);

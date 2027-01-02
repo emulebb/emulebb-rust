@@ -16,6 +16,7 @@ use std::sync::{
 use super::{Ed2kDownloadCoordinatorConfig, Ed2kTransferRuntime, upload_queue_config_from_policy};
 use crate::buddy_socket::MAX_SERVED_BUDDIES;
 use crate::config::Ed2kUploadQueueRuntimeConfig;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 /// Each enabled period owns its pending and connected serving relationships.
@@ -44,6 +45,12 @@ pub(crate) struct ServedBuddyAdmission {
     pub(crate) enabled: CancellationToken,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct InboundConnections {
+    live: AtomicUsize,
+    pub(super) changed: Notify,
+}
+
 /// RAII guard for one admitted inbound (accepted) eD2k peer connection. Held by
 /// the listener's per-connection handler task; its `Drop` decrements the live
 /// inbound-connection counter so the admission slot is freed on EVERY handler
@@ -51,23 +58,21 @@ pub(crate) struct ServedBuddyAdmission {
 /// closed client socket no longer counts toward `GetOpenSockets()`.
 #[derive(Debug)]
 pub struct Ed2kInboundConnectionGuard {
-    inbound_connections: Arc<AtomicUsize>,
+    inbound_connections: Arc<InboundConnections>,
 }
 
 impl Drop for Ed2kInboundConnectionGuard {
     fn drop(&mut self) {
         // Saturating: never wrap below zero even under an unexpected double-drop.
-        let mut current = self.inbound_connections.load(Ordering::Acquire);
-        while current > 0 {
-            match self.inbound_connections.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current = observed,
-            }
+        if self
+            .inbound_connections
+            .live
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+        {
+            self.inbound_connections.changed.notify_waiters();
         }
     }
 }
@@ -149,6 +154,19 @@ impl Ed2kTransferRuntime {
         self.download_coordinator.lock().config().max_connections
     }
 
+    /// Subscribe before reading so a release or cap edit cannot be lost,
+    /// including a cap reduction while accept is pending. This grants no slot.
+    pub(crate) fn inbound_capacity(
+        &self,
+        descriptor_ceiling: Option<usize>,
+    ) -> (bool, impl Future<Output = ()> + '_) {
+        let changed = self.inbound_connections.changed.notified();
+        let cap = self.concurrent_connection_cap();
+        let live = self.inbound_connection_count();
+        let available = (cap == 0 || live < cap) && descriptor_ceiling.is_none_or(|n| live < n);
+        (available, changed)
+    }
+
     /// Try to admit one inbound (accepted) eD2k peer connection, mirroring the
     /// master `CListenSocket::OnAccept` -> `TooManySockets()` gate: an inbound
     /// connection is refused once the live inbound count is at/over the
@@ -159,12 +177,12 @@ impl Ed2kTransferRuntime {
     #[must_use]
     pub fn try_admit_inbound_connection(&self) -> Option<Ed2kInboundConnectionGuard> {
         let cap = self.concurrent_connection_cap();
-        let mut current = self.inbound_connections.load(Ordering::Acquire);
+        let mut current = self.inbound_connection_count();
         loop {
             if cap != 0 && current >= cap {
                 return None;
             }
-            match self.inbound_connections.compare_exchange_weak(
+            match self.inbound_connections.live.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
@@ -184,7 +202,7 @@ impl Ed2kTransferRuntime {
     /// exposed for diagnostics / tests.
     #[must_use]
     pub fn inbound_connection_count(&self) -> usize {
-        self.inbound_connections.load(Ordering::Acquire)
+        self.inbound_connections.live.load(Ordering::Acquire)
     }
 }
 

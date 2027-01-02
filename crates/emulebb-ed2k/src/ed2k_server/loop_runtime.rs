@@ -37,6 +37,7 @@ use super::{
 
 const ESTABLISHED_SESSION_RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const PARALLEL_ATTEMPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const MAX_PARALLEL_LOGINS: usize = 2;
 
 struct AbortOnDropTask<T> {
     handle: Option<JoinHandle<T>>,
@@ -101,6 +102,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     } = options;
     let server_enabled = server_control.enabled_flag();
     let reconnect_signal = server_control.wake_signal();
+    let probes = Arc::clone(&search_inbox.probes);
     search_inbox.retire().await;
     let search_inbox = Arc::new(Mutex::new(search_inbox));
     let mut server_connect_plan = ServerPlanCursor::new(server_connect_plan);
@@ -109,6 +111,7 @@ async fn run_server_loop(options: Ed2kServerLoopOptions, udp_status_interval: Du
     let mut session_context_base = ServerSessionContext {
         bind_ip,
         egress_route: initial_config.egress_route.clone(),
+        probes,
         nat,
         hello_identity: hello_identity.clone(),
         nickname: initial_config.server_nickname(),
@@ -1093,7 +1096,7 @@ fn max_simultaneous_server_attempts(
     if safe_server_connect || target_endpoint.is_some() {
         1
     } else {
-        2
+        MAX_PARALLEL_LOGINS
     }
 }
 
@@ -2683,6 +2686,7 @@ mod tests {
         let context = ServerSessionContext {
             bind_ip,
             egress_route: config.egress_route.clone(),
+            probes: Arc::default(),
             nat: Arc::new(NatManager::default()),
             hello_identity: Ed2kHelloIdentity {
                 advertisement: Default::default(),

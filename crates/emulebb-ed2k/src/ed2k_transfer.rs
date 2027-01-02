@@ -10,6 +10,8 @@
 //! - verified local file exposure for upload serving
 //! - compatibility catalog hints for server-side `OP_OFFERFILES`
 
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
@@ -17,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -539,7 +541,7 @@ pub struct Ed2kTransferRuntime {
     /// refuses/stops accepting when `TooManySockets()`), then decrements it on
     /// every handler exit path. An `AtomicUsize` so the listener's accept loop
     /// can check/bump it without holding the coordinator mutex across an await.
-    inbound_connections: Arc<AtomicUsize>,
+    inbound_connections: Arc<inbound_admission::InboundConnections>,
     served_buddy_policy: parking_lot::Mutex<inbound_admission::ServedBuddyPolicy>,
     /// Every established ED2K peer TCP connection, inbound or outbound and
     /// independent of its current upload/download role. Upload per-IP admission
@@ -1103,7 +1105,7 @@ impl Ed2kTransferRuntime {
             download_coordinator: Arc::new(parking_lot::Mutex::new(Ed2kDownloadCoordinator::new(
                 coordinator_config,
             ))),
-            inbound_connections: Arc::new(AtomicUsize::new(0)),
+            inbound_connections: Arc::default(),
             served_buddy_policy: parking_lot::Mutex::new(
                 inbound_admission::ServedBuddyPolicy::new(
                     upload_queue_config.upload_limit_bytes_per_sec,
@@ -1367,6 +1369,7 @@ impl Ed2kTransferRuntime {
     /// update). Counters are preserved; the new caps apply on the next decision.
     pub fn apply_download_coordinator_config(&self, config: Ed2kDownloadCoordinatorConfig) {
         self.download_coordinator.lock().set_config(config);
+        self.inbound_connections.changed.notify_waiters();
     }
 
     pub(crate) fn reserve_source_exchange(

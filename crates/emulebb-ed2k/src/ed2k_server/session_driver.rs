@@ -195,10 +195,18 @@ async fn connect_server_transport_attempt(
         server.entry.udp_key != 0,
         transport_endpoint.port(),
     );
+    let expect_probe = || {
+        context.probes.expect(
+            &candidates.binding,
+            &login_endpoint,
+            &context.session_cancel,
+            TokioInstant::from_std(pending_login_deadline),
+        )
+    };
     let login_result = if use_server_obfuscation {
         match tokio::time::timeout_at(
             TokioInstant::from_std(pending_login_deadline),
-            session.negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload),
+            session.negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload, expect_probe),
         )
         .await
         {
@@ -210,6 +218,7 @@ async fn connect_server_transport_attempt(
             ))),
         }
     } else {
+        session.inbound_probe = expect_probe();
         match tokio::time::timeout_at(
             TokioInstant::from_std(pending_login_deadline),
             session.send_packet(OP_LOGINREQUEST, &login_payload),
@@ -504,6 +513,12 @@ pub(super) async fn run_one_server_session(
                             recheck_count = check.requests(),
                             low_id = low,
                             "ED2K requesting selected server TCP recheck"
+                        );
+                        session.inbound_probe = context.probes.expect(
+                            &candidates.binding,
+                            &check.observed().endpoint,
+                            &context.session_cancel,
+                            now + context.connect_timeout,
                         );
                         session.send_packet(super::OP_RECHECKFIREWALL, &port.to_le_bytes()).await?;
                     }

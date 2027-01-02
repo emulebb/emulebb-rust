@@ -196,6 +196,8 @@ pub(super) struct ServerSession {
     /// attempt. It starts before TCP connect and is cleared only after a valid,
     /// non-zero `OP_IDCHANGE` accepts the login.
     pub(super) pending_login_deadline: Option<Instant>,
+    /// Owned by this transport through the login or recheck assignment.
+    pub(super) inbound_probe: Option<super::probe_admission::ProbeLease>,
     pub(super) login_accepted: bool,
     pub(super) pending_metadata: PendingServerMetadata,
     pub(super) probe_search_state: ProbeSearchState,
@@ -418,7 +420,7 @@ impl ServerSession {
         obfuscated: bool,
     ) -> Result<OneShotLoginOutcome> {
         if obfuscated {
-            self.negotiate_obfuscation_and_send(OP_LOGINREQUEST, payload)
+            self.negotiate_obfuscation_and_send(OP_LOGINREQUEST, payload, || None)
                 .await
                 .with_context(|| {
                     format!(
@@ -584,6 +586,7 @@ impl ServerSession {
             write_budget: None,
             send_cipher: None,
             pending_login_deadline: Some(pending_login_deadline),
+            inbound_probe: None,
             login_accepted: false,
             pending_metadata: PendingServerMetadata::default(),
             probe_search_state: ProbeSearchState::NotStarted,
@@ -639,6 +642,7 @@ impl ServerSession {
             write_budget: None,
             send_cipher: None,
             pending_login_deadline: None,
+            inbound_probe: None,
             login_accepted: false,
             pending_metadata: PendingServerMetadata::default(),
             probe_search_state: ProbeSearchState::NotStarted,
@@ -1297,6 +1301,7 @@ impl ServerSession {
         &mut self,
         opcode: u8,
         payload: &[u8],
+        expect_probe: impl FnOnce() -> Option<super::probe_admission::ProbeLease>,
     ) -> Result<()> {
         let first_packet = encode_packet(opcode, payload, false)?;
         let prime = BigUint::from_bytes_be(&SERVER_OBFUSCATION_PRIME_BYTES);
@@ -1415,6 +1420,7 @@ impl ServerSession {
         );
         #[cfg(not(feature = "packet-diagnostics"))]
         dump_ed2k_server_packet(self, "tx", first_packet[0], opcode, payload);
+        self.inbound_probe = expect_probe();
         let send_result = self.stream.write_all(&response).await.with_context(|| {
             format!(
                 "failed to send ED2K server obfuscation response to {}",

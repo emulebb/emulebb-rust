@@ -1374,7 +1374,7 @@ async fn server_obfuscation_handshake_encrypts_login_request() {
     .await
     .unwrap();
     session
-        .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload)
+        .negotiate_obfuscation_and_send(OP_LOGINREQUEST, &login_payload, || None)
         .await
         .unwrap();
 
@@ -1424,6 +1424,7 @@ fn background_test_context(
     let reachability_authority = ReachabilityRuntimeAuthority::new();
     let session = ServerSessionContext {
         egress_route: crate::networking::EgressRoute::StrictInterface,
+        probes: Arc::default(),
         bind_ip: crate::test_bind_ip(),
         nat: Arc::new(NatManager::default()),
         hello_identity: Ed2kHelloIdentity {

@@ -44,6 +44,7 @@ mod obfuscation;
 mod offer_policy;
 mod packet_codec;
 mod packet_handler;
+mod probe_admission;
 mod result_decoder;
 mod search_expr;
 mod server_control;

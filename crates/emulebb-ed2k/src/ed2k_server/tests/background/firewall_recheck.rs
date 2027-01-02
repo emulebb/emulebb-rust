@@ -75,6 +75,7 @@ async fn firewall_recheck_promotes_the_selected_socket_without_replaying_startup
     context.session.server_list_events = Some(events);
     let candidates = background_tcp_candidates(&server, &context);
     let (handle, inbox) = new_ed2k_server_search_channel(1);
+    context.session.probes = Arc::clone(&inbox.probes);
     let inbox = Arc::new(Mutex::new(inbox));
     let runtime = context.reachability_authority.begin_runtime();
     let writer = runtime.writer();
@@ -85,8 +86,15 @@ async fn firewall_recheck_promotes_the_selected_socket_without_replaying_startup
     let peer = async {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_login_request(&mut stream).await;
+        let endpoint = || {
+            context
+                .public_ip
+                .callback_endpoint(context.hello_identity.tcp_port)
+        };
+        assert_eq!(handle.probes.issued(), [endpoint()]);
         send_assignment(&mut stream, LOW, SERVER_TCP_FLAG_FIREWALL_RECHECK).await;
         let (opcode, offer) = read_client_frame(&mut stream).await;
+        assert!(handle.probes.issued().is_empty());
         assert_eq!(opcode, OP_OFFERFILES);
         assert_eq!(&offer[20..26], &[0; 6]);
         let hash = Ed2kHash(offer[4..20].try_into().unwrap());
@@ -110,6 +118,7 @@ async fn firewall_recheck_promotes_the_selected_socket_without_replaying_startup
                 read_client_frame(&mut stream).await,
                 (OP_RECHECKFIREWALL, vec![0x36, 0x12])
             );
+            assert_eq!(handle.probes.issued(), [endpoint()]);
             send_assignment(&mut stream, HIGH, SERVER_TCP_FLAG_FIREWALL_RECHECK).await;
             let mut reply = hash.0.to_vec();
             reply.push(0);
@@ -120,6 +129,7 @@ async fn firewall_recheck_promotes_the_selected_socket_without_replaying_startup
         };
         let (result, ()) = tokio::join!(lookup, respond);
         assert!(result.unwrap().is_empty());
+        assert!(handle.probes.issued().is_empty());
         let current = context.state.read().await.clone();
         assert_eq!(current.session_generation, initial.session_generation);
         assert_eq!(current.client_id, Some(HIGH));

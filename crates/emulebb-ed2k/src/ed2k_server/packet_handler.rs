@@ -137,6 +137,7 @@ pub(super) async fn handle_server_packet(
     match packet.opcode {
         OP_IDCHANGE => {
             let id_change = decode_id_change_payload(&packet.payload)?;
+            session.inbound_probe = None;
             if id_change.client_id == 0 {
                 // WHY: Stock leaves an established assignment intact. Its login
                 // deadline is already retired, so returning to pending would

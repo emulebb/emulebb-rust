@@ -115,6 +115,7 @@ fn interrupted_error(message: impl Into<String>) -> anyhow::Error {
 pub struct Ed2kServerSearchHandle {
     senders: Arc<parking_lot::Mutex<BackgroundCommandSenders>>,
     observation_lane: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) probes: Arc<super::probe_admission::ServerProbes>,
 }
 
 /// The lane follows the handle across reconnects. If a slow page outlives
@@ -146,6 +147,7 @@ pub struct Ed2kServerSearchInbox {
     pub(super) receiver: mpsc::Receiver<BackgroundServerSearchRequest>,
     callbacks: mpsc::Receiver<BackgroundServerSearchRequest>,
     senders: std::sync::Weak<parking_lot::Mutex<BackgroundCommandSenders>>,
+    pub(super) probes: Arc<super::probe_admission::ServerProbes>,
 }
 
 impl Ed2kServerSearchInbox {
@@ -642,15 +644,20 @@ pub fn new_ed2k_server_search_channel(
         searches,
         callbacks,
     }));
+    // One pair per P2P runtime. Reopening the session's command lanes
+    // must keep the same listener, while a runtime replacement cannot.
+    let probes = Arc::default();
     (
         Ed2kServerSearchHandle {
             senders: Arc::clone(&senders),
             observation_lane: Arc::default(),
+            probes: Arc::clone(&probes),
         },
         Ed2kServerSearchInbox {
             receiver,
             callbacks: incoming,
             senders: Arc::downgrade(&senders),
+            probes,
         },
     )
 }
