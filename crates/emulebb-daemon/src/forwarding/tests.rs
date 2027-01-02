@@ -85,6 +85,8 @@ fn retired_generation_requires_fresh_input_even_for_the_same_port() {
     assert_eq!(lease.decide(old, 50, now).0, Assigned);
     lease.reset(60);
     assert_eq!(lease.decide(old, 60, now), (Expired, None));
+    assert_eq!(lease.decide(Err(Missing), 60, now), (Missing, None));
+    assert_eq!(lease.decide(file(45679, 60, 201), 61, now), (Expired, None));
     assert_eq!(lease.decide(fresh, 62, now).0, Assigned);
     assert_eq!(lease.decide(file(45679, 61, 201), 63, now), (Invalid, None));
     assert_eq!(lease.decide(fresh, 63, now), (Expired, None));

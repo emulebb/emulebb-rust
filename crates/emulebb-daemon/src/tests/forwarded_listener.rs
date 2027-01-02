@@ -20,6 +20,9 @@ fn reserve_pair() -> (TcpListener, UdpSocket) {
 }
 
 async fn replace_file(dir: &Path, port: u16, previous: &mut u64) {
+    // A route reset retires every grant issued through the sample's
+    // millisecond. Observing Missing need not advance that clock.
+    *previous = (*previous).max(forwarding::unix_ms());
     issue_lease(dir, port, previous, 120_000).await;
 }
 
@@ -364,7 +367,6 @@ async fn externally_assigned_port_rotates_and_revalidates_on_the_same_tunnel() {
         s.forwarded_port.status == AssignmentStatus::Expired && s.endpoints.is_empty()
     })
     .await;
-    last = forwarding::unix_ms();
     replace_file(&forwarding_dir, first.port(), &mut last).await;
     active(&core, first).await;
 
