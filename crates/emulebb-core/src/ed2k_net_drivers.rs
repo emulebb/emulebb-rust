@@ -504,14 +504,18 @@ pub(crate) async fn run_ed2k_server_list_events(
     }
 }
 
+pub(crate) fn requires_fixed_external_port(network: &Ed2kNetworkConfig) -> bool {
+    network.listen_port == network.kad_bind_addr.port()
+        || network.nat_config.external_ip_override.is_some()
+        || network.vpn_guard.mode.is_blocking()
+        || crate::vpn_guard::interface_confirmed(network)
+}
+
 pub(crate) fn ed2k_nat_mappings(network: &Ed2kNetworkConfig) -> Vec<MappingSpec> {
     // TCP and UDP settings bind local sockets. In automatic UPnP mode only
     // their external numbers may change. Preserve a shared number and leave
     // guarded or operator-specified forwarding strictly on the requested port.
-    let strict = network.listen_port == network.kad_bind_addr.port()
-        || network.nat_config.external_ip_override.is_some()
-        || network.vpn_guard.mode.is_blocking()
-        || crate::vpn_guard::interface_confirmed(network);
+    let strict = requires_fixed_external_port(network);
     vec![
         MappingSpec {
             name: "ed2k_tcp".to_string(),

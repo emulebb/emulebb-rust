@@ -206,7 +206,7 @@ pub(super) async fn process_runtime(
                     return Err(PersistenceError::Closing);
                 }
                 if runtime.finished {
-                    return Ok(Response::KadCheckpointed);
+                    return Ok(Response::Checkpointed);
                 }
                 if final_snapshot {
                     dht.seal_persistence().await;
@@ -225,7 +225,7 @@ pub(super) async fn process_runtime(
                         runtime.baseline = None;
                         runtime.dht = None;
                     }
-                    return Ok(Response::KadCheckpointed);
+                    return Ok(Response::Checkpointed);
                 }
                 drop(projection);
                 let (projection, records) = dht
@@ -245,7 +245,7 @@ pub(super) async fn process_runtime(
                     runtime.baseline = None;
                     runtime.dht = None;
                 }
-                return Ok(Response::KadCheckpointed);
+                return Ok(Response::Checkpointed);
             }
             Command::KadImport {
                 input,
@@ -589,7 +589,7 @@ impl PersistenceOwner {
         charge: usize,
         make_command: impl Fn() -> Command,
     ) -> Result<Response, PersistenceError> {
-        let available = self.kad_persistence_available()?;
+        let available = self.quota_available()?;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         let receipt = loop {
             let wake = available.notified();
@@ -647,13 +647,13 @@ impl PersistenceOwner {
             })
             .await?
         {
-            Response::KadCheckpointed => Ok(()),
+            Response::Checkpointed => Ok(()),
             _ => Err(PersistenceError::Worker),
         }
     }
 
     pub(crate) async fn finish_kad(&self, dht: &DhtNode) -> Result<(), PersistenceError> {
-        let available = self.kad_persistence_available()?;
+        let available = self.quota_available()?;
         loop {
             let notified = available.notified();
             tokio::pin!(notified);
@@ -665,33 +665,6 @@ impl PersistenceOwner {
                     notified.await;
                 }
                 other => return other,
-            }
-        }
-    }
-
-    pub(crate) async fn finish_kad_buddy_candidates(
-        &self,
-        candidates: &[emulebb_metadata::KadBuddyCandidate],
-    ) -> Result<(), PersistenceError> {
-        if candidates.len() > emulebb_metadata::KadBuddyCandidate::CAPACITY {
-            return Err(PersistenceError::TooLarge);
-        }
-        let charge = FIXED_CHARGE + std::mem::size_of_val(candidates);
-        let available = self.kad_persistence_available()?;
-        loop {
-            let notified = available.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match self
-                .submit_reserved_inner(charge, true, || {
-                    Ok(Command::KadBuddyCandidates(candidates.into()))
-                })
-                .await
-            {
-                Ok(Response::KadCheckpointed) => return Ok(()),
-                Ok(_) => return Err(PersistenceError::Worker),
-                Err(PersistenceError::Busy) => notified.await,
-                Err(error) => return Err(error),
             }
         }
     }
@@ -712,7 +685,7 @@ impl PersistenceOwner {
                 .checked_add(change.payload_bytes())
                 .ok_or(PersistenceError::TooLarge)
         })?;
-        let available = self.kad_persistence_available()?;
+        let available = self.quota_available()?;
         loop {
             let notified = available.notified();
             tokio::pin!(notified);
@@ -729,18 +702,6 @@ impl PersistenceOwner {
                 Err(error) => return Err(error),
             }
         }
-    }
-
-    fn kad_persistence_available(&self) -> Result<Arc<tokio::sync::Notify>, PersistenceError> {
-        let admission = self
-            .admission
-            .lock()
-            .map_err(|_| PersistenceError::Worker)?;
-        let quota = admission
-            .quota
-            .lock()
-            .map_err(|_| PersistenceError::Worker)?;
-        Ok(Arc::clone(&quota.available))
     }
 
     pub(crate) async fn import_kad_owned(

@@ -111,6 +111,13 @@ impl RuntimeReachabilityWriter {
             listener,
             valid_until: MappingDeadline::after(now, PROOF_TTL),
         });
+        if reachable {
+            state.remember_verified_port(
+                crate::nat::TransportProtocol::Tcp,
+                endpoint.tcp_port(),
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            );
+        }
         if changed {
             state.callback_changed.notify_waiters();
         }

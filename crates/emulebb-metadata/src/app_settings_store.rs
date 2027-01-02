@@ -49,11 +49,17 @@ pub struct PreparedAppSettings {
     expected: SettingsRevision,
     snapshot: MetadataAppSettings,
     document: String,
+    clear_nat_port_hints: bool,
 }
 
 impl PreparedAppSettings {
     pub fn snapshot(&self) -> &MetadataAppSettings {
         &self.snapshot
+    }
+
+    /// A successful commit invalidates port snapshots from the running network.
+    pub fn clears_nat_port_hints(&self) -> bool {
+        self.clear_nat_port_hints
     }
 }
 
@@ -103,6 +109,25 @@ pub(crate) fn remembers_kad_buddies(conn: &Connection) -> Result<bool> {
         .network
         .remember_kad_buddies
         .value)
+}
+
+pub(crate) fn permits_nat_port_hints(conn: &Connection) -> Result<bool> {
+    let saved = read_document(conn)?.saved;
+    let network = &saved.network;
+    Ok(network.nat.enabled.value
+        && !network.p2p.forwarded_port_source.value.is_external()
+        && network.nat.external_ip_override.value.is_none()
+        && network.p2p.tcp_port.value != network.p2p.udp_port.value
+        && !saved.security.vpn_guard.mode.value.is_blocking())
+}
+
+fn nat_hint_settings_changed(before: &SavedSettings, after: &SavedSettings) -> bool {
+    before.network.p2p != after.network.p2p
+        || before.network.nat != after.network.nat
+        || before.security.vpn_guard != after.security.vpn_guard
+        || before.network.ed2k_enabled != after.network.ed2k_enabled
+        || before.network.kad_enabled != after.network.kad_enabled
+        || before.network.public_stun != after.network.public_stun
 }
 
 fn read_document(conn: &Connection) -> Result<MetadataAppSettings> {
@@ -188,6 +213,7 @@ impl crate::MetadataStore {
         Ok(PreparedAppSettings {
             store: self.clone(),
             expected: current.revision,
+            clear_nat_port_hints: nat_hint_settings_changed(&current.saved, &saved),
             snapshot: MetadataAppSettings { revision, saved },
             document,
         })
@@ -221,6 +247,9 @@ impl crate::MetadataStore {
         // same commit outcome. Current sockets and in-memory hints are separate.
         if !prepared.snapshot.saved.network.remember_kad_buddies.value {
             tx.execute("DELETE FROM kad_buddy_candidates", [])?;
+        }
+        if prepared.clear_nat_port_hints {
+            tx.execute("DELETE FROM nat_port_hints", [])?;
         }
         // A COMMIT error must not become a promise that no durable write took
         // place. The runtime owner will handle this typed uncertainty explicitly.

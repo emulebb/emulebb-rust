@@ -366,12 +366,15 @@ pub struct PublicIpCursor {
 #[derive(Default, Debug)]
 struct ReachabilityState {
     observer: Option<std::sync::Weak<dyn PublicIpObserver>>,
+    port_hints: Option<Arc<crate::nat::AutomaticPortHints>>,
+    port_scopes: crate::nat::PortScopes,
     address_changed: Arc<tokio::sync::Notify>,
     callback_changed: Arc<tokio::sync::Notify>,
     address_revision: u64,
     tcp_revision: u64,
     tcp_proof: Option<tcp_recheck::TcpProof>,
     udp_retired_at: Option<time::OffsetDateTime>,
+    udp_assigned_at: Option<time::OffsetDateTime>,
     snapshot: ReachabilitySnapshot,
     active_runtime_generation: Option<u64>,
     active_server_generation: Option<u64>,
@@ -380,6 +383,45 @@ struct ReachabilityState {
 }
 
 impl ReachabilityState {
+    // Called only from completed, route-owned Kad checks. The gateway's
+    // claimed WAN address and the independently tested address must agree.
+    fn remember_verified_port(
+        &self,
+        protocol: crate::nat::TransportProtocol,
+        port: u16,
+        verified_at_s: i64,
+    ) {
+        let Some(hints) = &self.port_hints else {
+            return;
+        };
+        let Some(scope) = self.port_scopes.get(protocol) else {
+            return;
+        };
+        let Some(grant) = (match protocol {
+            crate::nat::TransportProtocol::Tcp => self.snapshot.nat_mapped_tcp_port,
+            crate::nat::TransportProtocol::Udp => self.snapshot.nat_mapped_udp_port,
+        }) else {
+            return;
+        };
+        if grant.port() == port
+            && grant.is_current_at(Instant::now(), SystemTime::now())
+            && grant.source.is_some_and(|source| {
+                source.backend == crate::nat::NatBackend::Upnp
+                    && Some(source.reported_ip) == self.snapshot.public_ip()
+                    && emulebb_settings::product::is_public_ipv4_range_only(
+                        &source.reported_ip.into(),
+                    )
+            })
+        {
+            hints.verified(emulebb_metadata::NatPortHint {
+                transport: protocol.into(),
+                scope,
+                external_port: port,
+                verified_at_s,
+            });
+        }
+    }
+
     // Gateway leases belong to the local route. Peer proof belongs to a
     // particular public endpoint and cannot survive its replacement.
     fn address_updated(&mut self, previous: ReachabilitySnapshot) {
@@ -683,9 +725,12 @@ impl ReachabilityRuntimeAuthority {
             .expect("reachability runtime generation exhausted");
         let generation = state.next_runtime_generation;
         state.observer = None;
+        state.port_hints = None;
+        state.port_scopes = crate::nat::PortScopes::default();
         state.active_runtime_generation = Some(generation);
         state.tcp_proof = None;
         state.udp_retired_at = None;
+        state.udp_assigned_at = None;
         state.active_server_generation = None;
         state.address_revision = state.address_revision.wrapping_add(1);
         state.tcp_revision = state.tcp_revision.wrapping_add(1);
@@ -705,6 +750,14 @@ impl ReachabilityRuntimeLease {
         let mut state = self.inner.write();
         if self.generation.is_some() && state.active_runtime_generation == self.generation {
             state.observer = Some(Arc::downgrade(observer));
+        }
+    }
+
+    /// Retire this association with the rest of the admitted route.
+    pub fn observe_port_hints(&self, hints: Arc<crate::nat::AutomaticPortHints>) {
+        let mut state = self.inner.write();
+        if self.generation.is_some() && state.active_runtime_generation == self.generation {
+            state.port_hints = Some(hints);
         }
     }
 
@@ -729,6 +782,8 @@ impl ReachabilityRuntimeLease {
         }
         let changed = state.snapshot != ReachabilitySnapshot::default();
         state.observer = None;
+        state.port_hints = None;
+        state.port_scopes = crate::nat::PortScopes::default();
         state.active_runtime_generation = None;
         state.tcp_proof = None;
         state.active_server_generation = None;
@@ -828,10 +883,48 @@ impl RuntimeReachabilityWriter {
         udp_port: Option<NatPortGrant>,
         generation: u64,
     ) -> ReachabilityUpdate {
-        self.update(|snapshot| {
-            snapshot.gateway_generation = generation;
-            snapshot.nat_mapped_tcp_port = tcp_port;
-            snapshot.nat_mapped_udp_port = udp_port;
+        self.publish_scoped_grants(
+            tcp_port,
+            udp_port,
+            generation,
+            crate::nat::PortScopes::default(),
+        )
+    }
+
+    pub(crate) fn publish_scoped_grants(
+        &self,
+        tcp_port: Option<NatPortGrant>,
+        udp_port: Option<NatPortGrant>,
+        generation: u64,
+        scopes: crate::nat::PortScopes,
+    ) -> ReachabilityUpdate {
+        self.update_state(|state| {
+            // Delayed proof of a previous assignment cannot qualify a new
+            // preference, even if the gateway later hands out the same number.
+            if state.port_hints.is_some() {
+                let identity = |grant: NatPortGrant| (grant.port, grant.source);
+                let prior = state.snapshot.nat_mapped_udp_port;
+                if prior.map(identity) != udp_port.map(identity)
+                    || prior.is_some_and(|p| !p.is_current_at(Instant::now(), SystemTime::now()))
+                    || state.port_scopes.get(crate::nat::TransportProtocol::Udp)
+                        != scopes.get(crate::nat::TransportProtocol::Udp)
+                {
+                    state.udp_assigned_at = udp_port.map(|_| time::OffsetDateTime::now_utc());
+                }
+            }
+            state.snapshot.gateway_generation = generation;
+            state.snapshot.nat_mapped_tcp_port = tcp_port;
+            state.snapshot.nat_mapped_udp_port = udp_port;
+            state.port_scopes = scopes;
+            if let Some(hints) = &state.port_hints {
+                hints.retain_current(
+                    scopes,
+                    [
+                        tcp_port.map(NatPortGrant::port),
+                        udp_port.map(NatPortGrant::port),
+                    ],
+                );
+            }
         })
     }
 
@@ -900,6 +993,16 @@ impl RuntimeReachabilityWriter {
             }
         }
         state.snapshot.peer_confirmed_udp_port = Some(proof);
+        if state
+            .udp_assigned_at
+            .is_some_and(|start| completed_at > start)
+        {
+            state.remember_verified_port(
+                crate::nat::TransportProtocol::Udp,
+                port,
+                completed_at.unix_timestamp(),
+            );
+        }
         update_outcome(before.is_none_or(|prior| prior.port != port || !prior.is_current_at(now)))
     }
 
@@ -926,12 +1029,16 @@ impl RuntimeReachabilityWriter {
     }
 
     fn update(&self, apply: impl FnOnce(&mut ReachabilitySnapshot)) -> ReachabilityUpdate {
+        self.update_state(|state| apply(&mut state.snapshot))
+    }
+
+    fn update_state(&self, apply: impl FnOnce(&mut ReachabilityState)) -> ReachabilityUpdate {
         let mut state = self.inner.write();
         if state.active_runtime_generation != Some(self.runtime_generation) {
             return ReachabilityUpdate::RejectedStale;
         }
         let before = state.snapshot;
-        apply(&mut state.snapshot);
+        apply(&mut state);
         let restarted = before.gateway_generation != state.snapshot.gateway_generation;
         if restarted
             || before

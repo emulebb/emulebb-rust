@@ -69,6 +69,7 @@ fn write_error(error: anyhow::Error) -> Result<SettingsMutationError, Persistenc
 pub(super) fn execute(
     store: &MetadataStore,
     command: &SqlCommand,
+    nat_ports_retired: &mut bool,
 ) -> Result<SqlOutcome, PersistenceError> {
     match command {
         SqlCommand::Read => store
@@ -87,7 +88,13 @@ pub(super) fn execute(
         )),
         SqlCommand::Commit(prepared) => Ok(SqlOutcome::Committed(
             match store.commit_app_settings(prepared) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    // WHY: The running listeners can submit a late snapshot even
+                    // when the next settings also allow automatic ports. Only
+                    // this SQL worker orders the committed clear with those saves.
+                    *nat_ports_retired |= prepared.clears_nat_port_hints();
+                    Ok(())
+                }
                 Err(error) => Err(write_error(error)?),
             },
         )),

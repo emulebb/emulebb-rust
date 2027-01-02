@@ -467,6 +467,9 @@ fn retain_timed_grants(
                 && mapping.is_current_at(now)
         }) {
             current.mappings.push(grant.clone());
+            if let Some(scope) = previous.port_scopes.get(grant.protocol) {
+                current.port_scopes.set(grant.protocol, scope);
+            }
         }
     }
 }
@@ -770,6 +773,57 @@ pub(super) fn partial_pcp_renewal(history: &mut History) -> &mut MappingDeadline
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_renewal_retains_only_the_unchanged_gateway_and_transport_scope() {
+        use crate::nat::TransportProtocol::{Tcp, Udp};
+        let spec = MappingSpec {
+            name: "kad_udp".into(),
+            local_addr: ([192, 168, 1, 50], 4672).into(),
+            protocol: Udp,
+            exposure: MappingExposure::Preferred,
+            preferred_external_port: None,
+        };
+        let grant = MappedEndpoint {
+            name: spec.name.clone(),
+            protocol: spec.protocol,
+            local_addr: spec.local_addr,
+            external_addr: ([93, 184, 216, 34], 41328).into(),
+            lease: MappingLease::finite(Duration::from_secs(120)),
+            backend: NatBackend::Upnp,
+        };
+        let mut previous = NatStatus {
+            backend: Some(NatBackend::Upnp),
+            gateway_generation: 7,
+            mappings: vec![grant.clone()],
+            ..Default::default()
+        };
+        previous.port_scopes.set(Udp, [7; 32]);
+        previous.port_scopes.set(Tcp, [3; 32]);
+        for gateway_generation in [7, 8] {
+            let mut current = NatStatus {
+                backend: Some(NatBackend::Upnp),
+                gateway_generation,
+                ..Default::default()
+            };
+            current.port_scopes.set(Tcp, [9; 32]);
+            retain_timed_grants(
+                std::slice::from_ref(&spec),
+                &previous,
+                &mut current,
+                Instant::now(),
+            );
+            assert_eq!(current.port_scopes.get(Tcp), Some([9; 32]));
+            assert_eq!(
+                current.port_scopes.get(Udp),
+                (gateway_generation == 7).then_some([7; 32])
+            );
+            assert_eq!(
+                current.mappings.first(),
+                (gateway_generation == 7).then_some(&grant)
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn expired_partial_renewal_wakes_before_an_unrelated_retry() {

@@ -322,7 +322,12 @@ fn prior_source_profile(profile: &Path, revision: i64) -> Connection {
     if revision < 153 {
         db.execute_batch(include_str!("../../tests/fixtures/pre_153_sources.sql"))
             .unwrap();
-    } else if revision < 161 {
+        return db;
+    }
+    if revision < 162 {
+        db.execute_batch("DROP TABLE nat_port_hints").unwrap();
+    }
+    if revision < 161 {
         db.execute_batch(
             "DROP INDEX download_job_sources_verified_direct_idx;
              ALTER TABLE download_job_sources DROP COLUMN verified_direct_at_s;",
@@ -770,16 +775,98 @@ fn schema_160_preserves_routes_and_backup_without_inventing_direct_verification(
 }
 
 #[test]
+fn schema_161_adds_empty_nat_hints_and_preserves_the_listener_and_backup() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path();
+    let db = profile_with_source_availability(profile, 161)?;
+    let overrides =
+        r#"{"network":{"p2p":{"tcpPort":4662}},"transfers":{"maxConcurrentDownloads":null}}"#;
+    db.execute(
+        "UPDATE app_settings SET overrides_json=?1,revision=23 WHERE id=1",
+        [overrides],
+    )?;
+    db.execute(
+        "UPDATE download_job_sources SET verified_direct_at_s=20 WHERE id=11",
+        [],
+    )?;
+    let identity = profile_identity(&db)?;
+    drop(db);
+
+    let prepared = prepare_owned(
+        profile,
+        "stable",
+        migrations::MIN_SUPPORTED_SCHEMA,
+        migrations::STEPS,
+    )?;
+    let id = prepared.pending.as_ref().unwrap().id;
+    prepared.finish(profile)?;
+    check_upgrade_backup(profile, id)?;
+    let backup = backup_directory(profile, id);
+    for (directory, version) in [(backup.as_path(), 161), (profile, SCHEMA_VERSION)] {
+        let db = existing_database(directory)?.unwrap();
+        assert_eq!(schema_version(&db)?, version);
+        assert_eq!(profile_identity(&db)?, identity);
+        assert_eq!(
+            fs::read_to_string(directory.join(PROFILE_SETTINGS_FILE))?,
+            BOOTSTRAP
+        );
+        assert_eq!(has_table(&db, "nat_port_hints")?, version >= 162);
+        if version >= 162 {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM nat_port_hints", [], |row| row
+                    .get::<_, i64>(0))?,
+                0
+            );
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT revision,overrides_json FROM app_settings WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            )?,
+            (23, overrides.to_owned())
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT verified_direct_at_s FROM download_job_sources WHERE id=11",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            20
+        );
+    }
+    let reopened = crate::DaemonProfile::load_for_import(profile.to_owned())?;
+    let store = reopened.open_metadata_store()?;
+    assert!(store.load_nat_port_hints(20)?.is_empty());
+    assert_eq!(
+        store.load_app_settings()?.saved.network.p2p.tcp_port.value,
+        4662
+    );
+    Ok(())
+}
+
+#[test]
 fn schema_160_rejects_a_current_layout_with_a_downgraded_marker() {
+    rejects_current_layout_with_downgraded_marker(160);
+}
+
+#[test]
+fn schema_161_rejects_a_current_layout_with_a_downgraded_marker() {
+    rejects_current_layout_with_downgraded_marker(161);
+}
+
+fn rejects_current_layout_with_downgraded_marker(version: i64) {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path();
-    let db = synthetic_profile(profile, 160);
+    let db = synthetic_profile(profile, version);
     db.execute_batch(ENSURE_COMPATIBILITY_TABLE).unwrap();
-    db.execute_batch(
-        "INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,160);
-         UPDATE app_settings SET overrides_json='{}' WHERE id=1;",
+    db.execute(
+        "INSERT INTO profile_compatibility(id,stable_schema) VALUES (1,?1)",
+        [version],
     )
     .unwrap();
+    db.execute("UPDATE app_settings SET overrides_json='{}' WHERE id=1", [])
+        .unwrap();
     let error = prepare_owned(
         profile,
         "stable",
@@ -791,9 +878,9 @@ fn schema_160_rejects_a_current_layout_with_a_downgraded_marker() {
     assert!(
         error
             .to_string()
-            .contains("migration from profile schema 160 failed")
+            .contains(&format!("migration from profile schema {version} failed"))
     );
-    assert_eq!(schema_version(&db).unwrap(), 160);
+    assert_eq!(schema_version(&db).unwrap(), version);
     assert!(!profile.join(PENDING).exists());
 }
 

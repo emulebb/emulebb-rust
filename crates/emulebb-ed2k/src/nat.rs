@@ -26,8 +26,10 @@ use crate::reachability::{NatPortGrant, RuntimeReachabilityWriter};
 mod miniupnpc;
 #[path = "nat/pcpnatpmp.rs"]
 mod pcpnatpmp;
+mod preferences;
 mod retry;
 
+pub use preferences::{AutomaticPortHints, PortScopes};
 pub use retry::NatRetryHistory;
 use retry::reconcile_once;
 
@@ -332,6 +334,8 @@ mod types {
         pub mappings: Vec<MappedEndpoint>,
         /// Route-local gateway epoch, shared across independently renewed transports.
         pub gateway_generation: u64,
+        /// Only automatic grants on a reliably identified gateway have a scope.
+        pub port_scopes: super::PortScopes,
         /// Explicitly denied optional grants for the current attempt. Manager-local.
         pub refused_mappings: Vec<MappingSpec>,
         /// Optional mappings the gateway showed absent or reassigned. Manager-local.
@@ -514,10 +518,11 @@ impl ReachabilityStrategy for NatPortPublisher {
                     NatPortGrant::from_mapping(mapping, gateway, status.gateway_generation)
                 })
         };
-        self.writer.publish_gateway_grants(
+        self.writer.publish_scoped_grants(
             grant(TransportProtocol::Tcp, self.tcp_port),
             grant(TransportProtocol::Udp, self.udp_port),
             status.gateway_generation,
+            status.port_scopes,
         );
     }
 }
@@ -542,11 +547,23 @@ pub fn built_in_port_mapping_providers() -> Vec<Arc<dyn PortMappingProvider>> {
 pub fn port_mapping_providers_for(
     binding: crate::networking::EgressBinding,
 ) -> Vec<Arc<dyn PortMappingProvider>> {
+    port_mapping_providers_with_hints(binding, None)
+}
+
+/// Automatic preferences are only admissible on a direct system route.
+#[must_use]
+pub fn port_mapping_providers_with_hints(
+    binding: crate::networking::EgressBinding,
+    hints: Option<Arc<AutomaticPortHints>>,
+) -> Vec<Arc<dyn PortMappingProvider>> {
     if matches!(
         binding.route,
         crate::networking::EgressRoute::DirectSystemRoute
     ) {
-        return built_in_port_mapping_providers();
+        return vec![
+            Arc::new(PcpNatPmpPortMappingProvider::default()),
+            Arc::new(MiniupnpcPortMappingProvider::with_hints(hints)),
+        ];
     }
     vec![
         Arc::new(PcpNatPmpPortMappingProvider::for_binding(Some(binding))),

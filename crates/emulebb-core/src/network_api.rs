@@ -1018,16 +1018,22 @@ impl EmulebbCore {
                 vpn_registration.clone();
             reachability_lease.observe_public_ips(&observer);
         }
+        let port_hints = self.nat_port_hints.as_ref().and_then(|checkpoint| {
+            let hints = checkpoint.for_route(&network, external)?;
+            reachability_lease.observe_port_hints(Arc::clone(&hints));
+            Some((Arc::clone(checkpoint), hints))
+        });
         let startup_candidate = Ed2kStartupCandidate::new(
             Arc::new(
                 NatManagerBuilder::new(network.nat_config.clone())
                     .with_retry_history(self.vpn_guard_egress.borrow().nat_history.clone())
                     .with_mappings(ed2k_nat_mappings(&network))
-                    .with_providers(emulebb_ed2k::nat::port_mapping_providers_for(
+                    .with_providers(emulebb_ed2k::nat::port_mapping_providers_with_hints(
                         emulebb_ed2k::networking::EgressBinding::new(
                             network.bind_ip,
                             network.egress_route.clone(),
                         ),
+                        port_hints.as_ref().map(|(_, hints)| Arc::clone(hints)),
                     ))
                     .with_reachability(Arc::new(emulebb_ed2k::nat::NatPortPublisher::new(
                         reachability_lease.writer(),
@@ -1269,6 +1275,9 @@ impl EmulebbCore {
             let persistence = self
                 .persistence_owner
                 .owner(&self.metadata_store, &self.state)?;
+            if let Some((checkpoint, _)) = port_hints {
+                tasks.push(tokio::spawn(checkpoint.run(Arc::clone(&persistence))));
+            }
             let checkpoint_dht = dht.clone();
             let checkpoint_shutdown = Arc::clone(&shutdown);
             tasks.push(tokio::spawn(async move {
@@ -1815,6 +1824,12 @@ impl EmulebbCore {
         let persistence = self
             .persistence_owner
             .owner(&self.metadata_store, &self.state)?;
+        if let Some(hints) = &self.nat_port_hints
+            && let Err(error) = hints.save(&persistence, true).await
+        {
+            // Like startup, an optional preference must not prevent safe retirement.
+            tracing::warn!(%error, "automatic port preferences could not be saved at shutdown");
+        }
         let publish_result =
             if let (Some(checkpoint), Some(local_store)) = (checkpoint, &self.kad_local_store) {
                 checkpoint.finish(local_store, &persistence).await

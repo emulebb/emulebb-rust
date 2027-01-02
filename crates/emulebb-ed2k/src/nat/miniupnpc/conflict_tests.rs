@@ -76,7 +76,7 @@ impl Session {
                 ..NatConfig::default()
             },
             specs,
-            &self.gateway,
+            (&self.gateway).into(),
             &mut self.owned,
             self.marker,
             &self.lost,
@@ -539,4 +539,93 @@ fn upnp_retired_route_stops_after_native_reservation_without_late_lookup_or_dele
         session.release();
     });
     assert_eq!(requests, [(GET.into(), LOCAL, Tcp), (ANY.into(), 0, Tcp)]);
+}
+
+fn fresh_attempt(session: &mut Session, automatic: bool) -> anyhow::Result<u16> {
+    let mut check = MappingCheck {
+        receipt: MappingReceipt {
+            protocol: Tcp,
+            external_port: LOCAL,
+            internal_addr: "192.0.2.10:4662".parse().unwrap(),
+        },
+        invalidated: false,
+    };
+    GatewayMappings {
+        gateway: &session.gateway,
+        marker: session.marker,
+        route_lost: &session.lost,
+        owned: &mut session.owned,
+        lease_secs: 120,
+        added: Vec::new(),
+    }
+    .acquire(&mut check, automatic, Some(41327))?;
+    Ok(check.receipt.external_port)
+}
+
+#[test]
+fn upnp_previous_port_is_a_fresh_checked_suggestion_and_never_an_explicit_assignment() {
+    for (automatic, expected) in [(true, 41327), (false, LOCAL)] {
+        let requests = scripted(
+            V2,
+            WAN,
+            vec![
+                (GET, Err(714)),
+                (ADD, Ok(String::new())),
+                lookup(MARKER, 120),
+                lookup(MARKER, 119),
+                (DELETE, Ok(String::new())),
+            ],
+            |session| {
+                assert!(session.owned.is_empty());
+                assert_eq!(fresh_attempt(session, automatic).unwrap(), expected);
+                assert_eq!(session.owned.len(), 1);
+                session.release();
+            },
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(_, port, protocol)| *port == expected && *protocol == Tcp)
+        );
+    }
+}
+
+#[test]
+fn upnp_occupied_or_refused_previous_port_falls_back_without_deleting_it() {
+    for mut trial in [
+        vec![lookup(OTHER, 0)],
+        vec![(GET, Err(714)), (ADD, Err(718)), lookup(OTHER, 0)],
+        vec![(GET, Err(714)), (ADD, Err(724)), (GET, Err(714))],
+    ] {
+        let attempted = trial.len();
+        trial.extend([
+            (GET, Err(714)),
+            (ADD, Ok(String::new())),
+            lookup(MARKER, 120),
+            lookup(MARKER, 119),
+            (DELETE, Ok(String::new())),
+        ]);
+        let requests = scripted(V2, WAN, trial, |session| {
+            assert_eq!(fresh_attempt(session, true).unwrap(), LOCAL);
+            assert_eq!(session.owned.len(), 1);
+            assert_eq!(session.owned[0].external_port, LOCAL);
+            session.release();
+        });
+        assert!(
+            requests[..attempted]
+                .iter()
+                .all(|(action, port, _)| action != DELETE && *port == 41327)
+        );
+        assert!(
+            requests[attempted..]
+                .iter()
+                .all(|(_, port, _)| *port == LOCAL)
+        );
+    }
+    scripted(V2, WAN, vec![(GET, Err(606))], |session| {
+        assert!(permanent_refusal(
+            &fresh_attempt(session, true).unwrap_err()
+        ));
+        assert!(session.owned.is_empty());
+    });
 }

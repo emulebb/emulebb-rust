@@ -19,6 +19,10 @@ use super::{
     NatConfig, NatStatus, PortMappingProvider, SelectedGateway, TransportProtocol,
 };
 
+#[path = "miniupnpc/scope.rs"]
+mod scope;
+use scope::{GatewayScope, Selection};
+
 #[path = "miniupnpc/worker.rs"]
 mod worker;
 pub(super) use worker::Busy;
@@ -26,6 +30,7 @@ pub(super) use worker::Busy;
 /// Owns the UPnP grants of one NAT runtime.
 pub struct MiniupnpcPortMappingProvider {
     strict_interface: bool,
+    hints: Option<Arc<super::AutomaticPortHints>>,
     route_lost: CancellationToken,
     marker: String,
     owned: Arc<Mutex<Vec<OwnedGateway>>>,
@@ -35,6 +40,7 @@ impl Default for MiniupnpcPortMappingProvider {
     fn default() -> Self {
         Self {
             strict_interface: false,
+            hints: None,
             route_lost: CancellationToken::new(),
             marker: format!("emulebb-{:016x}", rand::random::<u64>()),
             owned: Arc::default(),
@@ -54,6 +60,13 @@ impl std::fmt::Display for UnpinnableUpnp {
 impl std::error::Error for UnpinnableUpnp {}
 
 impl MiniupnpcPortMappingProvider {
+    pub(super) fn with_hints(hints: Option<Arc<super::AutomaticPortHints>>) -> Self {
+        Self {
+            hints,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn for_strict_interface() -> Self {
         Self {
             strict_interface: true,
@@ -110,6 +123,8 @@ struct MappingCheck {
 #[derive(Debug)]
 struct ReconcileOutcome {
     gateway: SelectedGateway,
+    port_scopes: super::PortScopes,
+    gateway_generation: u64,
     observed_external_addresses: Vec<String>,
     mappings: Vec<MappedEndpoint>,
     preferred_error: Option<String>,
@@ -149,13 +164,14 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         let status_config = config.clone();
         let mappings = mappings.to_vec();
         let owned = Arc::clone(&self.owned);
+        let hints = self.hints.clone();
         let marker = self.marker.clone();
         let route_lost = self.route_lost.clone();
         let outcome = worker::call(&status_config, &self.route_lost, move || {
             let mut ledger = owned
                 .lock()
                 .map_err(|_| anyhow!("UPnP ownership ledger poisoned"))?;
-            let gateway =
+            let (gateway, device) =
                 discover_gateway(&config, &route_lost).context("gateway discovery failed")?;
             let identity = GatewayIdentity::from(&gateway);
             let owner =
@@ -174,7 +190,11 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
                 backend_name,
                 &config,
                 &mappings,
-                &gateway,
+                Selection {
+                    gateway: &gateway,
+                    device,
+                    hints: hints.as_deref(),
+                },
                 &mut owner.receipts,
                 &marker,
                 &route_lost,
@@ -206,6 +226,8 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         guard.ssdp_local_port = status_config.ssdp_local_port;
         guard.external_ip_override = status_config.external_ip_override.clone();
         guard.gateway = Some(outcome.gateway);
+        guard.port_scopes = outcome.port_scopes;
+        guard.gateway_generation = outcome.gateway_generation;
         guard.observed_external_addresses = outcome.observed_external_addresses;
         guard.mappings = outcome.mappings;
         guard.last_refresh_unix_secs = Some(now);
@@ -274,12 +296,17 @@ fn reconcile_blocking(
     backend_name: NatBackend,
     config: &NatConfig,
     mappings: &[MappingSpec],
-    gateway: &Gateway,
+    selected: Selection<'_>,
     owned: &mut Vec<MappingReceipt>,
     marker: &str,
     route_lost: &CancellationToken,
 ) -> Result<ReconcileOutcome> {
     route_available(route_lost)?;
+    let Selection {
+        gateway,
+        device,
+        hints,
+    } = selected;
     let local_ip = gateway_local_ip(config, gateway)?;
     // A configured public hint is not a report from the IGD. Preserve private
     // WAN addresses too, and leave the address unknown when only a port is known.
@@ -291,6 +318,9 @@ fn reconcile_blocking(
         .as_deref()
         .map_or(Ok(Ipv4Addr::UNSPECIFIED), str::parse)
         .context("invalid UPnP external IPv4")?;
+    let identity = device
+        .and_then(|id| GatewayScope::from_discovery(gateway.summary(), id, config, external_ip));
+    let mut port_scopes = super::PortScopes::default();
     let mut mapped = Vec::with_capacity(mappings.len());
     let mut session = GatewayMappings {
         gateway,
@@ -328,7 +358,24 @@ fn reconcile_blocking(
                 },
                 invalidated: false,
             };
-            let lease = match session.ensure(&mut check, spec.preferred_external_port.is_none()) {
+            let scope = identity.and_then(|id| id.for_listener(spec));
+            let suggestion = scope.and_then(|key| {
+                if session.owned.iter().any(|prior| {
+                    prior.protocol == spec.protocol && prior.internal_addr == internal_addr
+                }) {
+                    return None;
+                }
+                hints?.preference(
+                    spec.protocol,
+                    key,
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
+                )
+            });
+            let lease = match session.acquire(
+                &mut check,
+                spec.preferred_external_port.is_none(),
+                suggestion,
+            ) {
                 Ok(lease) => lease,
                 Err(error) if exposure == MappingExposure::Preferred => {
                     if check.invalidated {
@@ -353,7 +400,12 @@ fn reconcile_blocking(
                         .with_context(|| format!("required UPnP mapping {} failed", spec.name));
                 }
             };
-            if check.receipt.external_port != external_port {
+            if let Some(key) = scope {
+                port_scopes.set(spec.protocol, key);
+            }
+            if check.receipt.external_port != external_port
+                && Some(check.receipt.external_port) != suggestion
+            {
                 info!(
                     protocol = spec.protocol.as_upnp_token(),
                     port = check.receipt.external_port,
@@ -376,6 +428,8 @@ fn reconcile_blocking(
 
     route_available(route_lost)?;
     Ok(ReconcileOutcome {
+        port_scopes,
+        gateway_generation: identity.map_or(0, GatewayScope::generation),
         gateway: SelectedGateway {
             backend: backend_name,
             control_url: gateway.control_url().to_string(),
@@ -517,6 +571,57 @@ impl GatewayMappings<'_> {
         self.confirm(check, result)
     }
 
+    fn acquire(
+        &mut self,
+        check: &mut MappingCheck,
+        automatic: bool,
+        suggestion: Option<u16>,
+    ) -> Result<MappingLease> {
+        if automatic
+            && let Some(port) = suggestion.filter(|p| *p != 0 && *p != check.receipt.external_port)
+        {
+            let mut trial = MappingCheck {
+                receipt: MappingReceipt {
+                    external_port: port,
+                    ..check.receipt
+                },
+                invalidated: false,
+            };
+            let protocol = trial.receipt.protocol.as_upnp_token();
+            // Inspect first. A previous success confers no ownership. A lost
+            // response can leave an owned grant, so never race it with a new add.
+            match self.exact(&mut trial) {
+                Ok(Some(lease)) => {
+                    info!(
+                        protocol,
+                        port, "UPnP verified a fresh grant on the previous external port"
+                    );
+                    *check = trial;
+                    return Ok(lease);
+                }
+                Ok(None) => debug!(
+                    protocol,
+                    port, "previous UPnP port occupied, using ordinary selection"
+                ),
+                Err(error)
+                    if error
+                        .downcast_ref::<AddPortMappingError>()
+                        .is_some_and(|error| {
+                            matches!(error.code, Some(501 | 724 | 725 | 726 | 727 | 728 | 729))
+                        })
+                        && !self.owned.contains(&trial.receipt) =>
+                {
+                    debug!(
+                        protocol,
+                        port, "previous UPnP port refused, using ordinary selection"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.ensure(check, automatic)
+    }
+
     fn ensure(&mut self, check: &mut MappingCheck, automatic: bool) -> Result<MappingLease> {
         let internal = check.receipt.internal_addr;
         anyhow::ensure!(
@@ -641,7 +746,10 @@ fn discovery_options(config: &NatConfig) -> DiscoveryOptions {
     }
 }
 
-fn discover_gateway(config: &NatConfig, route_lost: &CancellationToken) -> Result<Gateway> {
+fn discover_gateway(
+    config: &NatConfig,
+    route_lost: &CancellationToken,
+) -> Result<(Gateway, Option<uuid::Uuid>)> {
     route_available(route_lost)?;
     if config.igd_ip.is_some() {
         let urls = match worker::Gateway::for_config(config)? {
@@ -653,7 +761,7 @@ fn discover_gateway(config: &NatConfig, route_lost: &CancellationToken) -> Resul
             route_available(route_lost)?;
             if let Some(gateway) = gateway_from_url(&root_description_url)? {
                 debug!("UPnP direct IGD selection succeeded");
-                return Ok(gateway);
+                return Ok((gateway, None));
             }
         }
         return Err(anyhow!("no matching IGD found for configured nat.igd_ip"));
@@ -669,7 +777,8 @@ fn discover_gateway(config: &NatConfig, route_lost: &CancellationToken) -> Resul
     );
 
     if let Some(gateway) = gateway {
-        return Ok(gateway);
+        let identity = scope::device_id(&discovery.devices, gateway.root_description_url());
+        return Ok((gateway, identity));
     }
 
     if config.bind_ip.is_some() {

@@ -114,7 +114,7 @@ impl Command {
             | Self::KadIdentity
             | Self::KadAttach(_)
             | Self::KadPublishCache(_)
-            | Self::KadBuddyCandidates(_) => Class::Background,
+            | Self::NetworkHints(_) => Class::Background,
             Self::Settings(_)
             | Self::Servers(_)
             | Self::RootRead(_)

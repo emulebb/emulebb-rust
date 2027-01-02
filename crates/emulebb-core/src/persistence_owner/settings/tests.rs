@@ -520,6 +520,77 @@ async fn sql_rollback_preserves_runtime_and_allows_explicit_retry() {
 }
 
 #[tokio::test]
+async fn nat_port_hints_retire_only_after_a_committed_scope_change() -> anyhow::Result<()> {
+    use emulebb_metadata::{KadBuddyCandidate, NatHintTransport, NatPortHint};
+
+    let (core, sql) = file_core();
+    let store = &core.metadata_store;
+    let owner = core.persistence_owner.owner(store, &core.state)?;
+    let old = NatPortHint {
+        transport: NatHintTransport::Tcp,
+        scope: [1; 32],
+        external_port: 41001,
+        verified_at_s: 100,
+    };
+    core.update_settings(&patch("1", json!({"network":{"nickname":"Sample"}})))
+        .await?;
+    owner.save_nat_port_hints(vec![old], false).await?;
+    assert_eq!(store.load_nat_port_hints(100)?, [old]);
+    let change = patch("2", json!({"network":{"p2p":{"tcpPort":4662}}}));
+    sql.execute_batch(
+        "CREATE TRIGGER deny_clear BEFORE DELETE ON nat_port_hints
+         BEGIN SELECT RAISE(ABORT,'injected'); END;",
+    )?;
+    assert!(core.update_settings(&change).await.is_err());
+    assert_eq!(store.load_nat_port_hints(100)?, [old]);
+    sql.execute_batch("DROP TRIGGER deny_clear;")?;
+    let renewed = NatPortHint {
+        external_port: 41002,
+        ..old
+    };
+    owner.save_nat_port_hints(vec![renewed], false).await?;
+    assert_eq!(store.load_nat_port_hints(100)?, [renewed]);
+
+    // Both listener configurations allow automatic ports. Queue the old
+    // listener's refresh behind the transaction that clears its scope.
+    let (updated, delayed) = tokio::join!(
+        biased;
+        core.update_settings(&change),
+        owner.save_nat_port_hints(vec![renewed], false),
+    );
+    assert_eq!(updated?.value().revision().get(), 3);
+    delayed?;
+    assert!(store.load_nat_port_hints(100)?.is_empty());
+    core.update_settings(&patch("3", json!({"network":{"nickname":"Example"}})))
+        .await?;
+    core.stop_persistence_admission()?;
+    owner.save_nat_port_hints(vec![renewed], true).await?;
+    assert!(store.load_nat_port_hints(100)?.is_empty());
+    let buddy = KadBuddyCandidate {
+        route_key: [3; 32],
+        endpoint: "11.2.3.4:4672".parse()?,
+        tcp_port: 4662,
+        client_hash: [4; 16],
+        verified_at_s: 100,
+        retry_at_s: 0,
+        unanswered: 0,
+    };
+    owner.finish_kad_buddy_candidates(&[buddy]).await?;
+    assert_eq!(store.load_kad_buddy_candidates()?, [buddy]);
+    core.drain_persistence().await?;
+
+    let restarted = PersistenceOwner::start(store.clone(), Arc::clone(&core.state))?;
+    let fresh = NatPortHint {
+        scope: [2; 32],
+        ..old
+    };
+    restarted.save_nat_port_hints(vec![fresh], false).await?;
+    assert_eq!(store.load_nat_port_hints(100)?, [fresh]);
+    restarted.close_and_drain().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn uncertain_sql_commit_stops_coherent_reads_and_further_mutation() {
     let (core, sql) = file_core();
     sql.execute_batch("CREATE TABLE synthetic_parent(id INTEGER PRIMARY KEY);

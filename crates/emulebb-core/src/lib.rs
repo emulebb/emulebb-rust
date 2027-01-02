@@ -222,6 +222,7 @@ mod kad_tcp_firewall_check;
 mod kad_udp_firewall_check;
 mod lifecycle;
 mod local_search_response;
+mod nat_port_hints;
 mod network_api;
 pub use network_api::{
     AutomaticStartupRouteInterrupted, DiscoveryImportReport, InitialMappingUnavailable,
@@ -624,6 +625,7 @@ pub struct EmulebbCore {
     kad_notes_dirty: Arc<std::sync::Mutex<HashSet<String>>>,
     kad_publish_schedule: Arc<KadPublishScheduleSlot>,
     kad_buddy_candidates: kad_buddy::SharedCandidates,
+    nat_port_hints: Option<Arc<nat_port_hints::Checkpoint>>,
     kad_file_publication: shared_file_publication::SharedKadFilePublication,
     ed2k_publish_diagnostics: ed2k_publish_diagnostics::SharedEd2kPublishDiagnostics,
     kad_publish_diagnostics: kad_publish_diagnostics::SharedKadPublishDiagnostics,
@@ -733,6 +735,11 @@ impl EmulebbCore {
             .collect::<Vec<_>>();
         let core_state = profile_state::load_core_state(&metadata_store, shared_directories)?;
         let network_settings = &core_state.settings.values().network;
+        let nat_port_hints = nat_port_hints::Checkpoint::open(
+            &metadata_store,
+            ed2k_network.as_ref(),
+            network_settings.p2p.forwarded_port_source.is_external(),
+        );
         let kad_buddy_candidates = if network_settings.kad_enabled
             && network_settings.remember_kad_buddies
             && ed2k_network
@@ -977,6 +984,7 @@ impl EmulebbCore {
             kad_notes_dirty: Arc::new(std::sync::Mutex::new(HashSet::new())),
             kad_publish_schedule: Arc::default(),
             kad_buddy_candidates,
+            nat_port_hints,
             kad_file_publication: shared_file_publication::SharedKadFilePublication::default(),
             ed2k_publish_diagnostics: ed2k_publish_diagnostics::new_shared(),
             kad_publish_diagnostics: kad_publish_diagnostics::new_shared(),

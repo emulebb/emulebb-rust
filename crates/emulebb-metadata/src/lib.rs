@@ -124,6 +124,7 @@ pub use local_ingest_store::{
 };
 mod library_scan_store;
 mod model;
+mod nat_port_hint_store;
 mod native_file;
 mod native_path;
 mod peer_model;
@@ -191,6 +192,7 @@ pub use model::{
     MetadataIndexedFile, MetadataIndexedFileOrigin, MetadataLibraryRoot, MetadataLibraryRootDelete,
     MetadataLibraryRootPage, MetadataSharedDirectoryRoot,
 };
+pub use nat_port_hint_store::{NatHintTransport, NatPortHint};
 pub use native_file::{
     NativeFileFingerprint, NativeFileIdentity, NativeFileIdentityEvidence, NativeFileTimestamp,
 };

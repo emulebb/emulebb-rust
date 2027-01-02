@@ -206,7 +206,7 @@ fn upnp_replaced_required_entry_carries_revocation_on_error() {
                 ..NatConfig::default()
             },
             std::slice::from_ref(&spec),
-            &gateway,
+            (&gateway).into(),
             &mut Vec::new(),
             MARKER,
             &super::CancellationToken::new(),
@@ -539,7 +539,7 @@ fn smart_id_existing_gateway_check_is_useful_only_after_proven_tcp_grant_loss() 
                     NatBackend::Upnp,
                     &config,
                     std::slice::from_ref(&spec),
-                    &gateway,
+                    (&gateway).into(),
                     &mut owned,
                     MARKER,
                     &super::CancellationToken::new(),

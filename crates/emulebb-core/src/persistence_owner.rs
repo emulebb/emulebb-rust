@@ -32,6 +32,8 @@ mod library_metadata;
 mod library_roots;
 mod library_sharing;
 mod library_tags;
+mod network_hints;
+use network_hints::NetworkHints;
 pub(crate) mod search_create;
 mod search_read;
 mod search_sessions;
@@ -148,7 +150,7 @@ enum Command {
         final_snapshot: bool,
     },
     KadPublishCache(KadPublishCacheWork),
-    KadBuddyCandidates(Box<[emulebb_metadata::KadBuddyCandidate]>),
+    NetworkHints(NetworkHints),
     KadImport {
         input: KadInput,
         pending_only: bool,
@@ -182,7 +184,7 @@ enum Response {
     KadLoaded(LeasedKadSnapshot),
     KadIdentity(KadNodeId),
     KadAttached(KadAttachGuard),
-    KadCheckpointed,
+    Checkpointed,
     KadPublishCacheWritten(Option<i64>),
     KadImported(Result<DiscoveryImportReport, String>),
 }
@@ -468,7 +470,7 @@ enum DbCommand {
         contacts: Vec<KadRoutingContact>,
     },
     KadPublishCache(KadPublishCacheWork),
-    KadBuddyCandidates(Box<[emulebb_metadata::KadBuddyCandidate]>),
+    NetworkHints(NetworkHints),
     KadMerge {
         input: KadInput,
         seed: Vec<RoutingSnapshotContact>,
@@ -506,7 +508,7 @@ enum DbResponse {
     KadLoaded(KadRoutingSnapshot),
     KadIdentity(KadNodeId),
     KadReplaced(Option<i64>),
-    KadBuddyCandidatesSaved,
+    NetworkHintsSaved,
     KadPublishCacheWritten(Option<i64>),
     KadMerged(KadMergeOutcome),
 }
@@ -662,10 +664,13 @@ impl PersistenceOwner {
         let worker = std::thread::Builder::new()
             .name("emulebb-persistence".into())
             .spawn(move || {
+                let mut nat_ports_retired = false;
                 while let Ok(request) = db_rx.recv() {
                     if let DbCommand::Settings(command) = &request.command {
                         let writing = command.writes();
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| settings::execute(&store, command)));
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            settings::execute(&store, command, &mut nat_ports_retired)
+                        }));
                         let result = match outcome {
                             Ok(value) => value.map(|outcome| DbResponse::Settings(Box::new(outcome))),
                             Err(_) => Err(if writing { PersistenceError::CommitUnknown } else { PersistenceError::Worker }),
@@ -895,11 +900,11 @@ impl PersistenceOwner {
                     if matches!(
                         &request.command,
                         DbCommand::KadLoad | DbCommand::KadIdentity | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
+                            | DbCommand::KadPublishCache(_) | DbCommand::NetworkHints(_)
                     ) {
                         let writing = matches!(
                             &request.command,
-                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
+                            DbCommand::KadIdentity | DbCommand::KadReplace { .. } | DbCommand::KadPublishCache(_) | DbCommand::NetworkHints(_)
                         );
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                             || match &request.command {
@@ -915,9 +920,9 @@ impl PersistenceOwner {
                                 } => store
                                     .checkpoint_kad_routing_snapshot(*expected_revision, contacts)
                                     .map(DbResponse::KadReplaced),
-                                DbCommand::KadBuddyCandidates(candidates) => store
-                                    .replace_kad_buddy_candidates(candidates)
-                                    .map(|()| DbResponse::KadBuddyCandidatesSaved),
+                                DbCommand::NetworkHints(hints) => hints
+                                    .apply(&store, nat_ports_retired)
+                                    .map(|()| DbResponse::NetworkHintsSaved),
                                 DbCommand::KadPublishCache(work) => {
                                     #[cfg(test)]
                                     {
@@ -935,7 +940,7 @@ impl PersistenceOwner {
                         let result = match outcome {
                             Ok(Ok(value)) => Ok(value),
                             Ok(Err(error)) => {
-                                tracing::warn!(%error, "Kad persistence SQL failed");
+                                tracing::warn!(%error, "network persistence SQL failed");
                                 Err(PersistenceError::Storage(
                                     "database operation failed".into(),
                                 ))
@@ -977,7 +982,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
+                            | DbCommand::KadPublishCache(_) | DbCommand::NetworkHints(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         #[cfg(test)]
@@ -1036,7 +1041,7 @@ impl PersistenceOwner {
                                 | DbCommand::KadLoad
                                 | DbCommand::KadIdentity
                                 | DbCommand::KadReplace { .. }
-                                | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
+                                | DbCommand::KadPublishCache(_) | DbCommand::NetworkHints(_)
                                 | DbCommand::KadMerge { .. } => {
                                     unreachable!()
                                 }
@@ -1070,7 +1075,7 @@ impl PersistenceOwner {
                             | DbCommand::KadLoad
                             | DbCommand::KadIdentity
                             | DbCommand::KadReplace { .. }
-                            | DbCommand::KadPublishCache(_) | DbCommand::KadBuddyCandidates(_)
+                            | DbCommand::KadPublishCache(_) | DbCommand::NetworkHints(_)
                             | DbCommand::KadMerge { .. } => unreachable!(),
                         };
                         DbResponse::Friend(friend, recovered)
@@ -1370,7 +1375,7 @@ impl PersistenceOwner {
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
             | Command::KadPublishCache(_)
-            | Command::KadBuddyCandidates(_)
+            | Command::NetworkHints(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }
@@ -1382,6 +1387,18 @@ impl PersistenceOwner {
             Response::Friend(friend) => Ok(friend),
             _ => Err(PersistenceError::Worker),
         }
+    }
+
+    fn quota_available(&self) -> Result<Arc<tokio::sync::Notify>, PersistenceError> {
+        let admission = self
+            .admission
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        let quota = admission
+            .quota
+            .lock()
+            .map_err(|_| PersistenceError::Worker)?;
+        Ok(Arc::clone(&quota.available))
     }
 
     async fn submit_reserved(
@@ -1646,12 +1663,12 @@ async fn process(
         Command::KadLoad
             | Command::KadIdentity
             | Command::KadPublishCache(_)
-            | Command::KadBuddyCandidates(_)
+            | Command::NetworkHints(_)
     ) {
         let command = match std::mem::replace(&mut request.command, Command::KadLoad) {
             Command::KadLoad => DbCommand::KadLoad,
             Command::KadIdentity => DbCommand::KadIdentity,
-            Command::KadBuddyCandidates(candidates) => DbCommand::KadBuddyCandidates(candidates),
+            Command::NetworkHints(hints) => DbCommand::NetworkHints(hints),
             Command::KadPublishCache(work) => DbCommand::KadPublishCache(work),
             _ => unreachable!(),
         };
@@ -1675,7 +1692,7 @@ async fn process(
                 }))
             }
             DbResponse::KadIdentity(id) => Ok(Response::KadIdentity(id)),
-            DbResponse::KadBuddyCandidatesSaved => Ok(Response::KadCheckpointed),
+            DbResponse::NetworkHintsSaved => Ok(Response::Checkpointed),
             DbResponse::KadPublishCacheWritten(cursor) => {
                 Ok(Response::KadPublishCacheWritten(cursor))
             }
@@ -1750,7 +1767,7 @@ async fn process(
             | Command::KadAttach(_)
             | Command::KadCheckpoint { .. }
             | Command::KadPublishCache(_)
-            | Command::KadBuddyCandidates(_)
+            | Command::NetworkHints(_)
             | Command::KadImport { .. } => {
                 unreachable!()
             }

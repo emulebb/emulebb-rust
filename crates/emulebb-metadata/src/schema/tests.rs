@@ -14,6 +14,7 @@ fn current_marker_cannot_hide_missing_indexes_triggers_or_wrong_columns() {
         "DELETE FROM discovery_initialization WHERE domain = 'kad'",
         "DELETE FROM kad_routing_revision",
         "DROP TABLE kad_buddy_candidates",
+        "DROP TABLE nat_port_hints",
     ] {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::SCHEMA_SQL).unwrap();
@@ -133,6 +134,11 @@ fn schema_rejects_wrong_storage_types_null_keys_and_out_of_range_values() {
         "INSERT INTO metadata_schema(schema_id,schema_version,created_at_s) VALUES ('second-schema',1,0)",
         "UPDATE discovery_initialization SET status = 'invalid' WHERE domain = 'kad'",
         "INSERT INTO discovery_initialization(domain,status) VALUES ('invalid','pending')",
+        "INSERT INTO nat_port_hints VALUES ('other',zeroblob(32),41327,1)",
+        "INSERT INTO nat_port_hints VALUES ('tcp',zeroblob(31),41327,1)",
+        "INSERT INTO nat_port_hints VALUES ('udp',zeroblob(32),0,1)",
+        "INSERT INTO nat_port_hints VALUES ('tcp',zeroblob(32),65536,1)",
+        "INSERT INTO nat_port_hints VALUES ('udp',zeroblob(32),41327,-1)",
         "INSERT INTO shared_file_ignore_patterns(pattern,created_at_s) VALUES (NULL,0)",
         "INSERT INTO peer_credits(user_hash,first_seen_at_s,last_seen_at_s) VALUES(NULL,0,0)",
         "INSERT INTO peer_credits(user_hash,secure_ident_pubkey,first_seen_at_s,last_seen_at_s) VALUES(zeroblob(16),zeroblob(81),0,0)",

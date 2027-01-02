@@ -51,6 +51,13 @@ CREATE TABLE app_settings (
     )
 ) STRICT;
 
+CREATE TABLE nat_port_hints (
+    transport TEXT PRIMARY KEY CHECK(transport IN ('tcp', 'udp')),
+    scope_sha256 BLOB NOT NULL CHECK(length(scope_sha256) = 32),
+    external_port INTEGER NOT NULL CHECK(external_port BETWEEN 1 AND 65535),
+    verified_at_s INTEGER NOT NULL CHECK(verified_at_s >= 0)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0),
     name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK(instr(name, char(0)) = 0 AND length(name) BETWEEN 1 AND 64 AND substr(name, 1, 1) GLOB '[A-Za-z0-9]' AND name NOT GLOB '*[^A-Za-z0-9-]*'),
