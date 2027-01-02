@@ -275,6 +275,46 @@ fn shared_udp_extra_slot_never_evicts_or_acknowledges_at_capacity() {
 }
 
 #[test]
+fn same_endpoint_replacement_replays_only_the_new_publisher_until_expiry() -> anyhow::Result<()> {
+    let replacement = Publisher { id: B.id, ..A };
+    // In the same second, only the publisher ID differs in SQLite. A later
+    // replacement must also survive the original publisher's expiry.
+    for at in [1, 10] {
+        let database = MetadataStore::in_memory()?;
+        let load = || crate::publish_snapshot_from_metadata(database.load_kad_publish_cache()?);
+        let mut store = store_with_limits(1, 1);
+        assert_eq!(A.send(&mut store, 1, 1), Inserted(1));
+        database.apply_kad_publish_cache_delta(&store.take_publish_cache_delta().unwrap())?;
+        assert_eq!(load()?.source_publishes[0].publisher_id, A.publisher_id());
+        assert_eq!(replacement.send(&mut store, 1, at), Refreshed(100));
+        database.apply_kad_publish_cache_delta(&store.take_publish_cache_delta().unwrap())?;
+
+        let expires = at + 60;
+        let new_id = replacement.publisher_id();
+        let live = query(&mut store, 0, 2, expires - 1);
+        assert_eq!(live.results.len(), 1);
+        assert_eq!(live.results[0].entry_id, source_entry_id(new_id));
+        drop(store);
+
+        let snapshot = load()?;
+        assert_eq!(snapshot.source_publishes.len(), 1);
+        assert_eq!(snapshot.source_publishes[0].publisher_id, new_id);
+        assert_eq!(snapshot.source_publishes[0].observed_at, ts(at));
+        let mut restored = store_with_limits(1, 1);
+        restored.merge_publish_snapshot(snapshot, ts(expires - 1));
+        assert_eq!(query(&mut restored, 0, 2, expires - 1), live);
+
+        restored.expire_publish_cache_at(ts(expires));
+        assert_eq!(restored.source_entry_count(), 0);
+        let delta = restored.take_publish_cache_delta().unwrap();
+        assert_eq!(delta.as_ref(), &[MetadataKadPublishChange::Delete(A.key())]);
+        database.apply_kad_publish_cache_delta(&delta)?;
+        assert!(load()?.source_publishes.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_udp_replays_moved_keys_and_expires_each_listener_independently() -> anyhow::Result<()> {
     let database = MetadataStore::in_memory()?;
     let mut store = store_with_limits(2, 2);
