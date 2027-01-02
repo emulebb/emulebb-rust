@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::*;
 use crate::nat::{
-    MappingExposure, MappingSpec, NatBackend,
+    MappingExposure, MappingSpec, MappingStop,
     retry::{InvalidatedMapping, permanent_refusal},
 };
 use TransportProtocol::{Tcp, Udp};
@@ -68,7 +68,7 @@ impl Session {
 
     fn map(&mut self, specs: &[MappingSpec]) -> anyhow::Result<ReconcileOutcome> {
         reconcile_blocking(
-            NatBackend::Upnp,
+            &MappingStop::default(),
             &NatConfig {
                 bind_ip: Some("192.0.2.10".into()),
                 external_ip_override: Some("203.0.113.99".into()),
@@ -556,6 +556,7 @@ fn fresh_attempt(session: &mut Session, automatic: bool) -> anyhow::Result<u16> 
     GatewayMappings {
         gateway: &session.gateway,
         marker: session.marker,
+        stop: &MappingStop::default(),
         route_lost: &session.lost,
         owned: &mut session.owned,
         lease_secs: 120,

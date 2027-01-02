@@ -448,6 +448,32 @@ pub trait NatCapableAgent: Send + Sync + 'static {
     fn nat_mappings(&self) -> Vec<MappingSpec>;
 }
 
+/// Stop new mapping attempts while letting in-flight grants drain to their owner.
+#[derive(Clone, Default)]
+struct MappingStop(Arc<AtomicBool>);
+
+impl MappingStop {
+    fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.0.load(Ordering::Acquire), MappingStopped);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct MappingStopped;
+
+impl std::fmt::Display for MappingStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NAT mapping stopped")
+    }
+}
+
+impl std::error::Error for MappingStopped {}
+
 /// Backend interface for UPnP/NAT-PMP-style port mapping providers.
 #[async_trait]
 pub trait PortMappingProvider: Send + Sync + 'static {
@@ -459,6 +485,9 @@ pub trait PortMappingProvider: Send + Sync + 'static {
         mappings: &[MappingSpec],
         status: Arc<RwLock<NatStatus>>,
     ) -> Result<()>;
+
+    /// Stop issuing new grants and renewals. Keep owned grants available for release.
+    fn request_stop(&self) {}
 
     /// Synchronously forbid further operations on a route which ceased to be safe.
     /// Providers with native operations must also check this during cleanup.
@@ -745,6 +774,9 @@ impl NatManager {
     /// Requests retirement without waiting for an outstanding gateway call.
     pub fn request_stop(&self) {
         self.retirement.requested.cancel();
+        for provider in &self.providers {
+            provider.request_stop();
+        }
     }
 
     /// Stops reconciliation and waits for the owner task to finish releasing its grants.
@@ -792,7 +824,7 @@ impl NatManager {
 impl Drop for NatManager {
     fn drop(&mut self) {
         // Dropping the join handle detaches the task so it can finish cleanup.
-        self.retirement.requested.cancel();
+        self.request_stop();
     }
 }
 

@@ -14,6 +14,9 @@ use super::{
 #[path = "miniupnpc/conflict_tests.rs"]
 mod conflicts;
 
+#[path = "miniupnpc/retirement_tests.rs"]
+mod retirement;
+
 const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 const OWNED_PORT: u16 = 41000;
 const REPLACED_PORT: u16 = 41001;
@@ -187,7 +190,7 @@ fn upnp_cleanup_checks_each_protocol_even_when_the_ports_match() {
 
 #[test]
 fn upnp_replaced_required_entry_carries_revocation_on_error() {
-    use super::super::{MappingExposure, MappingSpec, NatBackend, retry::InvalidatedMapping};
+    use super::super::{MappingExposure, MappingSpec, retry::InvalidatedMapping};
     let spec = MappingSpec {
         name: "ed2k_tcp".into(),
         protocol: TransportProtocol::Tcp,
@@ -200,7 +203,7 @@ fn upnp_replaced_required_entry_carries_revocation_on_error() {
             .unwrap()
             .unwrap();
         super::reconcile_blocking(
-            NatBackend::Upnp,
+            &super::MappingStop::default(),
             &NatConfig {
                 bind_ip: Some("192.0.2.10".into()),
                 ..NatConfig::default()
@@ -247,6 +250,7 @@ fn denied_upnp_renewal_with_readable_owned_entry_stays_denied() {
         let error = GatewayMappings {
             gateway: &gateway,
             marker: MARKER,
+            stop: &super::MappingStop::default(),
             route_lost: &super::CancellationToken::new(),
             lease_secs: NatConfig::default().lease_duration_secs,
             owned: &mut vec![receipt],
@@ -500,7 +504,7 @@ impl GatewayEntry {
 
 #[test]
 fn smart_id_existing_gateway_check_is_useful_only_after_proven_tcp_grant_loss() {
-    use super::super::{MappingExposure, MappingSpec, NatBackend};
+    use super::super::{MappingExposure, MappingSpec};
     use EntryState::{Foreign, Missing, Owned, Unsupported};
     // Compare reachability at the next candidate login, before the normal
     // renewal. The scheduled control also has to recover at renewal.
@@ -536,7 +540,7 @@ fn smart_id_existing_gateway_check_is_useful_only_after_proven_tcp_grant_loss() 
             };
             let mut renew = || {
                 let outcome = super::reconcile_blocking(
-                    NatBackend::Upnp,
+                    &super::MappingStop::default(),
                     &config,
                     std::slice::from_ref(&spec),
                     (&gateway).into(),

@@ -15,8 +15,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::{
-    MappedEndpoint, MappingDeadline, MappingExposure, MappingLease, MappingSpec, NatBackend,
-    NatConfig, NatStatus, PortMappingProvider, SelectedGateway, TransportProtocol,
+    MappedEndpoint, MappingDeadline, MappingExposure, MappingLease, MappingSpec, MappingStop,
+    MappingStopped, NatBackend, NatConfig, NatStatus, PortMappingProvider, SelectedGateway,
+    TransportProtocol,
 };
 
 #[path = "miniupnpc/scope.rs"]
@@ -31,6 +32,7 @@ pub(super) use worker::Busy;
 pub struct MiniupnpcPortMappingProvider {
     strict_interface: bool,
     hints: Option<Arc<super::AutomaticPortHints>>,
+    stop: MappingStop,
     route_lost: CancellationToken,
     marker: String,
     owned: Arc<Mutex<Vec<OwnedGateway>>>,
@@ -41,6 +43,7 @@ impl Default for MiniupnpcPortMappingProvider {
         Self {
             strict_interface: false,
             hints: None,
+            stop: MappingStop::default(),
             route_lost: CancellationToken::new(),
             marker: format!("emulebb-{:016x}", rand::random::<u64>()),
             owned: Arc::default(),
@@ -138,6 +141,10 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         NatBackend::Upnp
     }
 
+    fn request_stop(&self) {
+        self.stop.request();
+    }
+
     fn request_route_loss(&self) {
         self.route_lost.cancel();
     }
@@ -159,7 +166,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
         }
         info!(listeners = mappings.len(), "UPnP discovery started");
 
-        let backend_name = self.backend();
+        let stop = self.stop.clone();
         let config = config.clone();
         let status_config = config.clone();
         let mappings = mappings.to_vec();
@@ -171,8 +178,8 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
             let mut ledger = owned
                 .lock()
                 .map_err(|_| anyhow!("UPnP ownership ledger poisoned"))?;
-            let (gateway, device) =
-                discover_gateway(&config, &route_lost).context("gateway discovery failed")?;
+            let (gateway, device) = discover_gateway(&config, &route_lost, &stop)
+                .context("gateway discovery failed")?;
             let identity = GatewayIdentity::from(&gateway);
             let owner =
                 if let Some(index) = ledger.iter().position(|owner| owner.identity == identity) {
@@ -187,7 +194,7 @@ impl PortMappingProvider for MiniupnpcPortMappingProvider {
                         .expect("just recorded the selected gateway")
                 };
             let result = reconcile_blocking(
-                backend_name,
+                &stop,
                 &config,
                 &mappings,
                 Selection {
@@ -293,7 +300,7 @@ fn release_gateway(
 }
 
 fn reconcile_blocking(
-    backend_name: NatBackend,
+    stop: &MappingStop,
     config: &NatConfig,
     mappings: &[MappingSpec],
     selected: Selection<'_>,
@@ -302,6 +309,7 @@ fn reconcile_blocking(
     route_lost: &CancellationToken,
 ) -> Result<ReconcileOutcome> {
     route_available(route_lost)?;
+    stop.check()?;
     let Selection {
         gateway,
         device,
@@ -325,6 +333,7 @@ fn reconcile_blocking(
     let mut session = GatewayMappings {
         gateway,
         marker,
+        stop,
         route_lost,
         owned,
         lease_secs: config.lease_duration_secs,
@@ -335,6 +344,7 @@ fn reconcile_blocking(
     let mut invalidated_mappings = Vec::new();
     for exposure in [MappingExposure::Required, MappingExposure::Preferred] {
         for spec in mappings.iter().filter(|spec| spec.exposure == exposure) {
+            session.check_attempt()?;
             let internal_addr = SocketAddrV4::new(
                 mapping_internal_ip(config, spec, &local_ip),
                 spec.local_addr.port(),
@@ -377,6 +387,7 @@ fn reconcile_blocking(
                 suggestion,
             ) {
                 Ok(lease) => lease,
+                Err(error) if error.is::<MappingStopped>() => return Err(error),
                 Err(error) if exposure == MappingExposure::Preferred => {
                     if check.invalidated {
                         invalidated_mappings.push(spec.clone());
@@ -385,7 +396,7 @@ fn reconcile_blocking(
                         refused_mappings.push(spec.clone());
                     }
                     let message = format!("preferred mapping {} failed: {error:#}", spec.name);
-                    warn!("UPnP backend {backend_name} {message}");
+                    warn!("UPnP backend {} {message}", NatBackend::Upnp);
                     preferred_errors.push(message);
                     continue;
                 }
@@ -421,7 +432,7 @@ fn reconcile_blocking(
                     check.receipt.external_port,
                 ),
                 lease,
-                backend: backend_name,
+                backend: NatBackend::Upnp,
             });
         }
     }
@@ -431,7 +442,7 @@ fn reconcile_blocking(
         port_scopes,
         gateway_generation: identity.map_or(0, GatewayScope::generation),
         gateway: SelectedGateway {
-            backend: backend_name,
+            backend: NatBackend::Upnp,
             control_url: gateway.control_url().to_string(),
             local_ip: gateway.local_ip().map(ToString::to_string),
             gateway_ip: gateway.gateway_ip().map(ToString::to_string),
@@ -459,6 +470,7 @@ enum Entry {
 struct GatewayMappings<'a> {
     gateway: &'a Gateway,
     marker: &'a str,
+    stop: &'a MappingStop,
     route_lost: &'a CancellationToken,
     lease_secs: u32,
     owned: &'a mut Vec<MappingReceipt>,
@@ -466,6 +478,13 @@ struct GatewayMappings<'a> {
 }
 
 impl GatewayMappings<'_> {
+    // WHY: a lookup can finish after shutdown starts. Fence the next write
+    // while allowing readback and release of a grant already sent to the IGD.
+    fn check_attempt(&self) -> Result<()> {
+        route_available(self.route_lost)?;
+        self.stop.check()
+    }
+
     fn inspect(&mut self, check: &mut MappingCheck) -> Result<Entry> {
         route_available(self.route_lost)?;
         let receipt = check.receipt;
@@ -532,9 +551,13 @@ impl GatewayMappings<'_> {
     }
 
     fn exact(&mut self, check: &mut MappingCheck) -> Result<Option<MappingLease>> {
+        self.check_attempt()?;
         let receipt = check.receipt;
         let requested_lease = match self.inspect(check)? {
-            Entry::Occupied => return Ok(None),
+            Entry::Occupied => {
+                self.check_attempt()?;
+                return Ok(None);
+            }
             Entry::Ours(MappingLease::Finite(_))
                 if receipt.external_port != receipt.internal_addr.port() =>
             {
@@ -555,15 +578,16 @@ impl GatewayMappings<'_> {
                 lease,
             )
         };
-        route_available(self.route_lost)?;
+        self.check_attempt()?;
         let result = match add(requested_lease) {
             // Some gateways require a finite lease. 501 alone never permits
             // a port change. Recheck ownership before the second write.
             Err(error) if error.code == Some(501) && requested_lease.is_none() => {
+                self.check_attempt()?;
                 if matches!(self.inspect(check)?, Entry::Occupied) {
                     return Ok(None);
                 }
-                route_available(self.route_lost)?;
+                self.check_attempt()?;
                 add(Some(self.lease_secs))
             }
             result => result,
@@ -638,7 +662,7 @@ impl GatewayMappings<'_> {
         let occupied = check.receipt.external_port;
         let protocol = check.receipt.protocol.as_upnp_token();
         if self.gateway.supports_add_any_port_mapping() {
-            route_available(self.route_lost)?;
+            self.check_attempt()?;
             // A lost AddAny reply gives us no port to verify or clean up.
             // Bound this reservation with an IGDv2 finite lease.
             match self.gateway.add_any_port_mapping(
@@ -674,7 +698,7 @@ impl GatewayMappings<'_> {
             .filter(|port| *port != occupied && *port != internal.port())
             .take(LEGACY_ALTERNATIVES)
         {
-            route_available(self.route_lost)?;
+            self.check_attempt()?;
             // Already on the exclusive native thread. The async waiter is
             // cancelled immediately on route loss, and inspect fences the next request.
             std::thread::sleep(ALTERNATIVE_PAUSE);
@@ -749,8 +773,10 @@ fn discovery_options(config: &NatConfig) -> DiscoveryOptions {
 fn discover_gateway(
     config: &NatConfig,
     route_lost: &CancellationToken,
+    stop: &MappingStop,
 ) -> Result<(Gateway, Option<uuid::Uuid>)> {
     route_available(route_lost)?;
+    stop.check()?;
     if config.igd_ip.is_some() {
         let urls = match worker::Gateway::for_config(config)? {
             worker::Gateway::Direct(ip) => candidate_root_description_urls(&ip.to_string()).into(),
@@ -759,6 +785,7 @@ fn discover_gateway(
         };
         for root_description_url in urls {
             route_available(route_lost)?;
+            stop.check()?;
             if let Some(gateway) = gateway_from_url(&root_description_url)? {
                 debug!("UPnP direct IGD selection succeeded");
                 return Ok((gateway, None));

@@ -38,7 +38,12 @@ fn matched_gateway_restart_retires_udp_even_on_a_denied_tcp_renewal() {
     exercise_failed_renewal(2, true);
 }
 
-fn exercise_failed_renewal(error_code: u8, restart: bool) {
+type PcpEvent = (u8, u8, bool, [u8; 12]);
+
+fn with_pcp_gateway(
+    mut before_reply: impl FnMut(u8, u8, bool) -> (u8, u8) + Send + 'static,
+    run: impl FnOnce(MappingFingerprint, &std::sync::atomic::AtomicU8),
+) -> Vec<PcpEvent> {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
@@ -74,13 +79,10 @@ fn exercise_failed_renewal(error_code: u8, restart: bool) {
             let nonce: [u8; 12] = buf[24..36].try_into().unwrap();
             events.push((phase, protocol, deleting, nonce));
             buf[1] |= 128;
-            buf[3] = if phase == 1 && protocol == 6 && !deleting {
-                error_code
-            } else {
-                0
-            };
+            let (error, epoch) = before_reply(phase, protocol, deleting);
+            buf[3] = error;
             buf[8..24].fill(0);
-            buf[11] = if restart && phase == 0 { 90 } else { 1 };
+            buf[11] = epoch;
             let external: u16 = if phase >= 2 && protocol == 6 {
                 45001
             } else {
@@ -93,38 +95,88 @@ fn exercise_failed_renewal(error_code: u8, restart: bool) {
         }
         events
     });
-    let mut request = fingerprint(endpoint);
-    request.mappings[1].local_addr.set_port(41000);
-    let config = NatConfig {
-        discovery_timeout_secs: 1,
-        external_ip_override: Some("192.0.2.1".into()),
-        ..NatConfig::default()
-    };
-    let mut owner = WorkerState::default();
-    let first = reconcile_selected(&mut owner, &config, request.clone()).unwrap();
-    assert_eq!(
-        first.mappings[0].external_addr,
-        "203.0.113.9:45000".parse().unwrap()
-    );
-    assert_eq!(first.gateway.external_ip.as_deref(), Some("203.0.113.9"));
-    phase.store(1, Ordering::SeqCst);
-    let failure = reconcile_selected(&mut owner, &config, request.clone()).unwrap_err();
-    assert_eq!(
-        failure.is::<emulebb_pcpnatpmp::MappingRefusal>(),
-        restart,
-        "{failure:#}"
-    );
-    assert_eq!(owner.generation, u64::from(restart));
-    assert_eq!(owner.active.is_empty(), restart);
-    // The scheduler owns the delay. Simulate its next permitted attempt.
-    phase.store(2, Ordering::SeqCst);
-    let recovered = reconcile_selected(&mut owner, &config, request).unwrap();
-    assert_eq!(recovered.mappings[0].external_addr.port(), 45001);
-    assert_eq!(recovered.mappings[1].external_addr.port(), 45000);
-    phase.store(3, Ordering::SeqCst);
-    owner.release_all(Duration::from_secs(1));
+    run(fingerprint(endpoint), &phase);
     stop.send(()).unwrap();
-    let events = router.join().unwrap();
+    router.join().unwrap()
+}
+
+#[test]
+fn retirement_during_pcp_tcp_add_releases_the_grant_without_opening_udp() {
+    let mut owner = WorkerState::default();
+    let stopping = owner.stopping.clone();
+    let events = with_pcp_gateway(
+        move |_, protocol, deleting| {
+            // Retire after the request left the worker, before its grant
+            // can return. The control route is still safe for cleanup.
+            if protocol == 6 && !deleting {
+                stopping.request();
+            }
+            (0, 1)
+        },
+        |request, _| {
+            let config = NatConfig {
+                discovery_timeout_secs: 2,
+                ..NatConfig::default()
+            };
+            let error = reconcile_selected(&mut owner, &config, request).unwrap_err();
+            assert!(error.is::<crate::nat::MappingStopped>(), "{error:#}");
+            assert!(owner.active.is_empty());
+        },
+    );
+    let first = events.first().expect("expected the TCP mapping request");
+    assert!(!first.2);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.1 == 6 && event.3 == first.3),
+        "{events:?}"
+    );
+    assert!(events.last().unwrap().2, "expected TCP release: {events:?}");
+}
+
+fn exercise_failed_renewal(error_code: u8, restart: bool) {
+    let events = with_pcp_gateway(
+        move |phase, protocol, deleting| {
+            let code = if phase == 1 && protocol == 6 && !deleting {
+                error_code
+            } else {
+                0
+            };
+            let epoch = if restart && phase == 0 { 90 } else { 1 };
+            (code, epoch)
+        },
+        |mut request, phase| {
+            request.mappings[1].local_addr.set_port(41000);
+            let config = NatConfig {
+                discovery_timeout_secs: 1,
+                external_ip_override: Some("192.0.2.1".into()),
+                ..NatConfig::default()
+            };
+            let mut owner = WorkerState::default();
+            let first = reconcile_selected(&mut owner, &config, request.clone()).unwrap();
+            assert_eq!(
+                first.mappings[0].external_addr,
+                "203.0.113.9:45000".parse().unwrap()
+            );
+            assert_eq!(first.gateway.external_ip.as_deref(), Some("203.0.113.9"));
+            phase.store(1, Ordering::SeqCst);
+            let failure = reconcile_selected(&mut owner, &config, request.clone()).unwrap_err();
+            assert_eq!(
+                failure.is::<emulebb_pcpnatpmp::MappingRefusal>(),
+                restart,
+                "{failure:#}"
+            );
+            assert_eq!(owner.generation, u64::from(restart));
+            assert_eq!(owner.active.is_empty(), restart);
+            // The scheduler owns the delay. Simulate its next permitted attempt.
+            phase.store(2, Ordering::SeqCst);
+            let recovered = reconcile_selected(&mut owner, &config, request).unwrap();
+            assert_eq!(recovered.mappings[0].external_addr.port(), 45001);
+            assert_eq!(recovered.mappings[1].external_addr.port(), 45000);
+            phase.store(3, Ordering::SeqCst);
+            owner.release_all(Duration::from_secs(1));
+        },
+    );
     let nonce = |round, transport| {
         events
             .iter()

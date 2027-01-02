@@ -79,6 +79,7 @@ struct OwnedMapping {
 #[derive(Default)]
 struct WorkerState {
     binding: Option<EgressBinding>,
+    stopping: super::MappingStop,
     route_lost: Arc<AtomicBool>,
     route: Option<(Ipv4Addr, ServerSelection)>,
     active: Vec<OwnedMapping>,
@@ -221,6 +222,7 @@ impl WorkerState {
 
 /// PCP v2 / PCP v1 / NAT-PMP v0 provider backed by the shared native fork.
 pub struct PcpNatPmpPortMappingProvider {
+    stopping: super::MappingStop,
     route_lost: Arc<AtomicBool>,
     sender: mpsc::Sender<WorkerCommand>,
     worker: StdMutex<Option<thread::JoinHandle<()>>>,
@@ -237,11 +239,14 @@ impl PcpNatPmpPortMappingProvider {
         let (sender, receiver) = mpsc::channel();
         let route_lost = Arc::default();
         let worker_route = Arc::clone(&route_lost);
+        let stopping = super::MappingStop::default();
+        let worker_stop = stopping.clone();
         let worker = thread::Builder::new()
             .name("emulebb-pcpnatpmp".to_string())
-            .spawn(move || worker_loop(receiver, worker_route, binding))
+            .spawn(move || worker_loop(receiver, worker_route, binding, worker_stop))
             .expect("failed to start libpcpnatpmp worker");
         Self {
+            stopping,
             route_lost,
             sender,
             worker: StdMutex::new(Some(worker)),
@@ -264,6 +269,10 @@ impl Drop for PcpNatPmpPortMappingProvider {
 impl PortMappingProvider for PcpNatPmpPortMappingProvider {
     fn backend(&self) -> NatBackend {
         NatBackend::PcpNatpmp
+    }
+
+    fn request_stop(&self) {
+        self.stopping.request();
     }
 
     fn request_route_loss(&self) {
@@ -352,9 +361,11 @@ fn worker_loop(
     receiver: mpsc::Receiver<WorkerCommand>,
     route_lost: Arc<AtomicBool>,
     binding: Option<EgressBinding>,
+    stopping: super::MappingStop,
 ) {
     let mut state = WorkerState {
         binding,
+        stopping,
         route_lost,
         ..WorkerState::default()
     };
@@ -438,6 +449,9 @@ fn refresh_mappings(
             .iter()
             .filter(|spec| spec.exposure == exposure)
         {
+            // A completed request can still own a grant. Retain it for
+            // cleanup without starting a sibling mapping after shutdown.
+            state.stopping.check()?;
             let result = state.map_or_renew(request, spec, config.lease_duration_secs, timeout);
             let restarted = generation != state.generation;
             if restarted {

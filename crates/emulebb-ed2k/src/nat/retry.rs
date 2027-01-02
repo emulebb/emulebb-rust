@@ -585,7 +585,10 @@ pub(super) async fn reconcile_once(
             // attempted provider so an untouched fallback can run next.
             if !preferred_only
                 && !retirement.route_lost.load(Ordering::Acquire)
-                && (retirement.initial_timeout.load(Ordering::Acquire) || result.is_err())
+                && (retirement.initial_timeout.load(Ordering::Acquire)
+                    || result
+                        .as_ref()
+                        .is_err_and(|error| !error.is::<super::MappingStopped>()))
             {
                 history
                     .required
