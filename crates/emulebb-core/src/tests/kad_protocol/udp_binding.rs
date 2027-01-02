@@ -218,6 +218,7 @@ async fn shared_udp_replies_follow_readmission_and_discard_retired_work() {
     let first = start_listener(&core, PRIMARY).await;
     check_plain_replies(&first, &peer).await;
     let waiting = enqueue(&first.dht, &peer, KadPacket::Ping).await;
+    let (retired_search, _) = enqueue_search(&first, &peer).await;
 
     // On systems without a second loopback address replace the route while
     // retaining the IP. The old socket must be retired in either case.
@@ -232,8 +233,16 @@ async fn shared_udp_replies_follow_readmission_and_discard_retired_work() {
             .await
             .is_err()
     );
+    // Paging deliberately ignores individual send errors. No stale page may
+    // reach the same peer ahead of the replacement listener's PONG.
+    let before = first.dht.rpc_observability().work_classes;
+    handle_kad_local_store_packet(&first, retired_search, &mut JoinSet::new())
+        .await
+        .unwrap();
+    assert_eq!(first.dht.rpc_observability().work_classes, before);
     check_plain_replies(&second, &peer).await;
     check_keyed_reply(&second).await;
+    check_keyed_search(&second, &peer, &search.1).await;
     check_search_pages(&second, &peer, search).await;
     assert!(core.ed2k_reachability.get().is_none());
     assert!(!core.ed2k_reachability.udp_port_is_peer_confirmed());
@@ -241,8 +250,7 @@ async fn shared_udp_replies_follow_readmission_and_discard_retired_work() {
     core.drain_persistence().await.unwrap();
 }
 
-async fn check_keyed_reply(runtime: &KadLocalStoreRuntime) {
-    let local = runtime.dht.bind_addr().unwrap();
+async fn keyed_peer(runtime: &KadLocalStoreRuntime) -> DhtNode {
     let peer = DhtNode::new(DhtConfig {
         bind_addr: Some(SocketAddr::from((PRIMARY, 0))),
         ..DhtConfig::default()
@@ -250,7 +258,16 @@ async fn check_keyed_reply(runtime: &KadLocalStoreRuntime) {
     .await
     .unwrap();
     peer.set_public_ip_for_udp_keys(Some(PRIMARY)).await;
-    peer.register_peer_key(local, runtime.dht.verify_key_for_ip(PRIMARY));
+    peer.register_peer_key(
+        runtime.dht.bind_addr().unwrap(),
+        runtime.dht.verify_key_for_ip(PRIMARY),
+    );
+    peer
+}
+
+async fn check_keyed_reply(runtime: &KadLocalStoreRuntime) {
+    let local = runtime.dht.bind_addr().unwrap();
+    let peer = keyed_peer(runtime).await;
     let mut replies = peer.subscribe_packets();
     let receiver = peer.start();
     let mut requests = runtime.dht.subscribe_packets();
@@ -267,6 +284,118 @@ async fn check_keyed_reply(runtime: &KadLocalStoreRuntime) {
         reply.packet,
         KadPacket::Pong(pong) if pong.udp_port == peer.bind_addr().unwrap().port()
     ));
+    peer.close_transport();
+    timeout(DEADLINE, receiver).await.unwrap().unwrap();
+}
+
+async fn check_keyed_search(
+    runtime: &KadLocalStoreRuntime,
+    raw: &UdpSocket,
+    entries: &[PublishEntry],
+) {
+    use tokio_stream::StreamExt;
+
+    let local = runtime.dht.bind_addr().unwrap();
+    let target = runtime.dht.own_id();
+    let peer = keyed_peer(runtime).await;
+    peer.add_contact(emulebb_kad_routing::Contact::new(
+        target,
+        runtime.network.bind_ip,
+        local.port(),
+        4662,
+        9,
+    ))
+    .await
+    .unwrap();
+    let receiver = peer.start();
+    let mut requests = runtime.dht.subscribe_packets();
+    let cancel = CancellationToken::new();
+    // Only the normal search registers the exact target and responder socket.
+    let mut results = peer
+        .search_keywords_with_cancel(target, cancel.clone())
+        .await
+        .unwrap();
+    // Allow the ordinary three-second jump-start grace after the last
+    // lookup, even when a preceding response was slow.
+    let request = loop {
+        let request = timeout(DEADLINE * 2, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.from, peer.bind_addr().unwrap());
+        assert!(request.was_obfuscated && request.receiver_verify_key_valid);
+        if matches!(request.packet, KadPacket::SearchKeyReq(_)) {
+            break request;
+        }
+        assert!(matches!(request.packet, KadPacket::Req(_)));
+        handle_kad_local_store_packet(runtime, request, &mut JoinSet::new())
+            .await
+            .unwrap();
+    };
+
+    // The decoded peer stream has no wire length. Replay the same keyed query
+    // from the raw peer while its plaintext request waits. Keep both IPv4s
+    // unchanged so the request's sender and receiver keys remain valid.
+    let capture = UdpSocket::bind((local.ip(), 0)).await.unwrap();
+    peer.send_packet(capture.local_addr().unwrap(), &request.packet)
+        .await
+        .unwrap();
+    let mut wire = [0; 2048];
+    let (len, from) = timeout(DEADLINE, capture.recv_from(&mut wire))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, peer.bind_addr().unwrap());
+    assert_eq!(wire[0] & 3, 2); // No contact at the capture port, only a receiver key.
+    raw.send_to(&wire[..len], local).await.unwrap();
+    let replay = timeout(DEADLINE, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(replay.from, raw.local_addr().unwrap());
+    assert!(replay.was_obfuscated && replay.receiver_verify_key_valid);
+    assert_eq!(
+        replay.packet.encode().unwrap(),
+        request.packet.encode().unwrap()
+    );
+    let mut replies = peer.subscribe_packets();
+    for search in [replay, request] {
+        handle_kad_local_store_packet(runtime, search, &mut JoinSet::new())
+            .await
+            .unwrap();
+    }
+    let mut pages = 0;
+    let mut expected = entries.iter();
+    while !expected.as_slice().is_empty() {
+        let reply = timeout(DEADLINE, replies.recv()).await.unwrap().unwrap();
+        assert_eq!(reply.from, local);
+        assert!(reply.was_obfuscated && reply.receiver_verify_key_valid);
+        let encoded = reply.packet.encode().unwrap();
+        assert!(encoded.len() <= 1420);
+        let (len, sender) = timeout(DEADLINE, raw.recv_from(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sender, local);
+        assert_eq!(wire[0] & 3, 2); // Kad receiver-key mode.
+        assert!(len <= 1420 + 16);
+        assert_eq!(len, emulebb_kad_proto::pack_kad_packet(encoded).len() + 16);
+        let KadPacket::SearchRes(page) = reply.packet else {
+            panic!("expected a keyed search page")
+        };
+        assert_eq!(page.target, target);
+        assert!(!page.results.is_empty());
+        pages += 1;
+        for row in page.results {
+            assert_eq!(row.entry_id, expected.next().unwrap().hash);
+            let accepted = timeout(DEADLINE, results.next()).await.unwrap().unwrap();
+            assert_eq!(accepted.hash, row.entry_id);
+            assert_eq!(accepted.reporter_endpoint.map(SocketAddr::V4), Some(local));
+        }
+    }
+    assert!(pages > 1);
+    cancel.cancel();
+    timeout(DEADLINE, results.completion())
+        .await
+        .unwrap()
+        .unwrap();
     peer.close_transport();
     timeout(DEADLINE, receiver).await.unwrap().unwrap();
 }
@@ -293,5 +422,25 @@ async fn shared_udp_guarded_reply_preserves_crypt_and_cannot_fall_back_after_rev
     );
     assert!(core.connect_ed2k().await.is_err());
     core.disconnect_ed2k().await.unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let adapter = emulebb_ed2k::detect_interfaces()
+            .unwrap()
+            .into_iter()
+            .find(|interface| interface.owns_ipv4(PRIMARY))
+            .unwrap()
+            .routing_id
+            .unwrap();
+        let selected = EgressRoute::AdmittedInterface(adapter);
+        core.publish_p2p_binding(
+            Some(EgressBinding::new(PRIMARY, selected.clone())),
+            None,
+            true,
+        );
+        let restored = start_listener(&core, PRIMARY).await;
+        assert_eq!(restored.network.egress_route, selected);
+        check_keyed_reply(&restored).await;
+        core.disconnect_ed2k().await.unwrap();
+    }
     core.drain_persistence().await.unwrap();
 }
