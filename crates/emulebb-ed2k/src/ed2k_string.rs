@@ -1,3 +1,4 @@
+use emulebb_kad_proto::decode_legacy_text;
 use encoding_rs::WINDOWS_1252;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,7 +28,7 @@ impl Ed2kStringEncoding {
         {
             return value.to_owned();
         }
-        decode_legacy(bytes)
+        decode_legacy_text(bytes)
     }
 
     pub(crate) fn encode(self, value: &str) -> Vec<u8> {
@@ -36,57 +37,6 @@ impl Ed2kStringEncoding {
             Self::Utf8 => value.as_bytes().to_vec(),
         }
     }
-}
-
-#[cfg(windows)]
-fn decode_legacy(bytes: &[u8]) -> String {
-    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
-
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let Ok(source_len) = i32::try_from(bytes.len()) else {
-        return WINDOWS_1252.decode(bytes).0.into_owned();
-    };
-    // SAFETY: the source slice is valid for `source_len` bytes and a null
-    // destination with length zero requests the required UTF-16 capacity.
-    let wide_len = unsafe {
-        MultiByteToWideChar(
-            CP_ACP,
-            0,
-            bytes.as_ptr(),
-            source_len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if wide_len <= 0 {
-        return WINDOWS_1252.decode(bytes).0.into_owned();
-    }
-    let wide_capacity = usize::try_from(wide_len).expect("positive UTF-16 length fits usize");
-    let mut wide = vec![0u16; wide_capacity];
-    // SAFETY: `wide` has exactly the positive capacity returned by the query
-    // above and both buffers remain valid for the duration of the call.
-    let converted = unsafe {
-        MultiByteToWideChar(
-            CP_ACP,
-            0,
-            bytes.as_ptr(),
-            source_len,
-            wide.as_mut_ptr(),
-            wide_len,
-        )
-    };
-    if converted <= 0 {
-        return WINDOWS_1252.decode(bytes).0.into_owned();
-    }
-    let converted = usize::try_from(converted).expect("positive UTF-16 length fits usize");
-    String::from_utf16_lossy(&wide[..converted])
-}
-
-#[cfg(not(windows))]
-fn decode_legacy(bytes: &[u8]) -> String {
-    WINDOWS_1252.decode(bytes).0.into_owned()
 }
 
 #[cfg(windows)]
@@ -186,6 +136,17 @@ mod tests {
         assert_eq!(Ed2kStringEncoding::Legacy.decode(b"caf\xE9"), decoded);
         #[cfg(not(windows))]
         assert_eq!(decoded, "café");
+    }
+
+    #[test]
+    fn legacy_prefixes_survive_both_string_modes() {
+        for bytes in [b"\xFF\xFEAB", b"\xFE\xFFAB"] {
+            let legacy = Ed2kStringEncoding::Legacy.decode(bytes);
+            assert_eq!(Ed2kStringEncoding::Utf8.decode(bytes), legacy);
+            assert_eq!(legacy, super::decode_legacy_text(bytes));
+            #[cfg(not(windows))]
+            assert_eq!(legacy, if bytes[0] == 0xFF { "ÿþAB" } else { "þÿAB" });
+        }
     }
 
     #[test]

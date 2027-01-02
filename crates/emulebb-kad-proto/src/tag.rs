@@ -1,7 +1,6 @@
 use std::io::{Read, Seek};
 
 use binrw::{BinRead, BinReaderExt, BinResult, BinWrite, BinWriterExt, Endian};
-use encoding_rs::WINDOWS_1252;
 
 use crate::constants::tag_name;
 use crate::error::{ProtoError, wire_count_u8, wire_count_u16};
@@ -65,54 +64,9 @@ fn decode_string_bytes(bytes: &[u8], mode: StringDecodeMode) -> String {
         // - aMule src/kademlia/net/KademliaUDPListener.cpp ProcessSearchResponse
         StringDecodeMode::SearchResult => match std::str::from_utf8(bytes) {
             Ok(s) => s.to_owned(),
-            Err(_) => decode_legacy_search_result_string(bytes),
+            Err(_) => crate::decode_legacy_text(bytes),
         },
     }
-}
-
-#[cfg(windows)]
-fn decode_legacy_search_result_string(bytes: &[u8]) -> String {
-    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
-
-    if bytes.is_empty() {
-        return String::new();
-    }
-
-    let src_len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
-    // SAFETY: `bytes` is valid for `src_len` bytes, and Windows permits a null
-    // output pointer with capacity zero for this required-length query.
-    let wide_len =
-        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), src_len, std::ptr::null_mut(), 0) };
-    if wide_len <= 0 {
-        return WINDOWS_1252.decode(bytes).0.into_owned();
-    }
-
-    let wide_len_i32 = wide_len;
-    let wide_len = usize::try_from(wide_len_i32).expect("wide_len is positive");
-    let mut wide = vec![0u16; wide_len];
-    // SAFETY: the input slice remains valid, and `wide` was allocated to the
-    // exact positive capacity returned by the length query above.
-    let converted = unsafe {
-        MultiByteToWideChar(
-            CP_ACP,
-            0,
-            bytes.as_ptr(),
-            src_len,
-            wide.as_mut_ptr(),
-            wide_len_i32,
-        )
-    };
-    if converted <= 0 {
-        return WINDOWS_1252.decode(bytes).0.into_owned();
-    }
-
-    let converted = usize::try_from(converted).expect("converted length is positive");
-    String::from_utf16_lossy(&wide[..converted])
-}
-
-#[cfg(not(windows))]
-fn decode_legacy_search_result_string(bytes: &[u8]) -> String {
-    WINDOWS_1252.decode(bytes).0.into_owned()
 }
 
 impl Tag {

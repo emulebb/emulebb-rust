@@ -10,6 +10,7 @@ pub mod error;
 pub mod hash;
 mod kad_text;
 mod keyword;
+mod legacy_text;
 pub mod node_id;
 pub mod packet;
 mod search_expr;
@@ -26,6 +27,7 @@ pub use error::ProtoError;
 pub use hash::{Ed2kHash, KadUdpKey};
 pub use kad_text::kad_lowercase;
 pub use keyword::{contains_kad_keyword, contains_publish_keyword, kad_keyword_words};
+pub use legacy_text::decode_legacy_text;
 pub use node_id::NodeId;
 pub use packet::{
     BootstrapRes, CallbackCrypt, CallbackReq, ContactEntry, FindBuddyReq, FindBuddyRes,

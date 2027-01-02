@@ -718,6 +718,27 @@ fn test_search_res_entry_id_uses_kad_chunk_byte_order() {
 
 #[test]
 fn test_search_res_decodes_legacy_cp1252_strings() {
+    for (bytes, cp1252) in [
+        (b"T\xE9st", "Tést"),
+        (b"\xFF\xFEAB", "ÿþAB"),
+        (b"\xFE\xFFAB", "þÿAB"),
+    ] {
+        if cfg!(windows) {
+            assert_search_filename(bytes, &crate::decode_legacy_text(bytes));
+        } else {
+            assert_search_filename(bytes, cp1252);
+        }
+    }
+}
+
+#[test]
+fn search_res_keeps_valid_utf8_and_leading_bom() {
+    for name in ["Sample.txt", "Tést.txt", "\u{FEFF}Tést.txt"] {
+        assert_search_filename(name.as_bytes(), name);
+    }
+}
+
+fn assert_search_filename(raw: &[u8], expected: &str) {
     let mut bytes = vec![OP_KADEMLIAHEADER, opcode::SEARCH_RES];
     bytes.extend_from_slice(&[0x11; 16]); // sender_id
     bytes.extend_from_slice(&[0x22; 16]); // target
@@ -727,8 +748,8 @@ fn test_search_res_decodes_legacy_cp1252_strings() {
     bytes.push(0x02); // string tag
     bytes.extend_from_slice(&1u16.to_le_bytes()); // canonical one-byte name length
     bytes.push(crate::constants::tag_name::FILENAME);
-    bytes.extend_from_slice(&4u16.to_le_bytes());
-    bytes.extend_from_slice(&[b'T', 0xE9, b's', b't']); // "Tést" in cp1252
+    bytes.extend_from_slice(&u16::try_from(raw.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(raw);
 
     let decoded = KadPacket::decode(&bytes).expect("decode search res");
     let KadPacket::SearchRes(search_res) = decoded else {
@@ -740,7 +761,7 @@ fn test_search_res_decodes_legacy_cp1252_strings() {
         "33333333333333333333333333333333".parse().unwrap()
     );
     assert_eq!(search_res.results[0].tags.len(), 1);
-    assert_eq!(search_res.results[0].tags[0], Tag::filename("Tést"));
+    assert_eq!(search_res.results[0].tags[0], Tag::filename(expected));
 }
 
 fn stock_keyword_entry() -> (KadPacket, Vec<u8>) {
