@@ -67,6 +67,21 @@ impl DirectCallbackSender {
         Self { dht, endpoint }
     }
 
+    /// A different user hash can still lead to our own UDP socket. Skip only
+    /// the exact bound or advertised route so another port behind the same
+    /// public address remains usable. Check again at dispatch after any wait.
+    #[must_use]
+    pub fn can_target(&self, dest: SocketAddr) -> bool {
+        let (Ok(SocketAddr::V4(bound)), SocketAddr::V4(peer)) = (self.dht.bind_addr(), dest) else {
+            return false;
+        };
+        bound != peer
+            && self.endpoint.current_snapshot().is_some_and(|snapshot| {
+                snapshot.public_ip() != Some(*peer.ip())
+                    || snapshot.advertised_udp_port(bound.port()) != peer.port()
+            })
+    }
+
     /// Send one callback request under the callback ticket's absolute deadline.
     ///
     /// A pre-send cancellation, expired deadline, unavailable obfuscation key,
@@ -90,9 +105,11 @@ impl DirectCallbackSender {
                 reason: "direct callback deadline elapsed before UDP send".to_string(),
             });
         }
-        if !self.endpoint.is_current() {
+        if !self.can_target(args.dest) {
             return Ok(DirectCallbackDispatchOutcome::NotSent {
-                reason: "direct callback endpoint changed before UDP send".into(),
+                reason:
+                    "direct callback endpoint changed or points to our own socket before UDP send"
+                        .into(),
             });
         }
         let public_ip = self.endpoint.public_ip();
@@ -209,6 +226,47 @@ mod tests {
         .await
         .unwrap();
         DirectCallbackSender::new(dht, reachability.callback_endpoint(4662))
+    }
+
+    #[tokio::test]
+    async fn reflected_callback_checks_the_bound_socket_and_live_udp_assignment() {
+        let authority = ReachabilityRuntimeAuthority::new();
+        let lease = authority.begin_runtime();
+        let route = lease.writer();
+        route.set_fallback_public_ip(Ipv4Addr::LOCALHOST);
+        let sender = sender(authority.reader()).await;
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = peer.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let send = |dest| {
+            sender.dispatch(
+                args(dest, 0x08),
+                Instant::now() + Duration::from_secs(5),
+                &cancel,
+            )
+        };
+        let local = sender.dht.bind_addr().unwrap();
+        route.set_peer_confirmed_udp_port(endpoint.port());
+        for dest in [local, endpoint] {
+            assert!(matches!(
+                send(dest).await.unwrap(),
+                DirectCallbackDispatchOutcome::NotSent { .. }
+            ));
+        }
+        assert!(peer.try_recv_from(&mut [0; 64]).is_err());
+        // The TCP assignment has not changed. Only the UDP mapping moved.
+        route.set_peer_confirmed_udp_port(local.port());
+        assert_eq!(
+            send(endpoint).await.unwrap(),
+            DirectCallbackDispatchOutcome::Sent
+        );
+        let mut buf = [0; 64];
+        let (_, from) = tokio::time::timeout(Duration::from_secs(5), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, local);
+        assert_eq!(&buf[..2], &[0xc5, 0x95]);
     }
 
     #[tokio::test]

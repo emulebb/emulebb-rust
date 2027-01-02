@@ -115,6 +115,80 @@ async fn check_admission(mut f: CallbackFixture) {
 }
 
 #[tokio::test]
+async fn reflected_callback_does_not_delay_an_independent_buddy_on_the_same_tcp_endpoint() {
+    for direct_first in [false, true] {
+        let mut f = callback_fixture().await;
+        let (node, reader) = private_kad(&mut f).await;
+        let route = writer(&f.core).await;
+        route.set_fallback_public_ip(Ipv4Addr::LOCALHOST);
+        route.set_nat_mapped_ports(NatPortGrant::new(f.source.tcp_port, None), None);
+        let local = node.bind_addr().unwrap();
+        let buddy = f.receiver.local_addr().unwrap().port();
+        f.source.buddy_endpoint = Some((Ipv4Addr::LOCALHOST, buddy));
+        let user_hash = f.source.user_hash.unwrap();
+        let direct = kad_source_result_to_ed2k_found_source(SourceResult {
+            file_hash: f.target.hash,
+            source_id: Ed2kHash::from_bytes(user_hash),
+            ip: Ipv4Addr::LOCALHOST,
+            tcp_port: f.source.tcp_port,
+            udp_port: local.port(),
+            obfuscation_options: Some(0x08),
+            source_type: 6,
+            buddy_id: None,
+            buddy_ip: None,
+            buddy_port: 0,
+        })
+        .unwrap();
+        let mut sources = [direct, f.source.clone()];
+        if !direct_first {
+            sources.swap(0, 1);
+        }
+        let routes = crate::download_preparation::kad_callback_routes(&sources);
+        let [(primary, Some(alternate))] = routes.as_slice() else {
+            panic!("expected both routes for one identity");
+        };
+        assert!(primary.is_direct_callback_source());
+        f.source = (*primary).clone();
+        let ready = f
+            .core
+            .ed2k_transfers
+            .prepare_callback_download(f.target.download_for_source(&f.source), WINDOW)
+            .unwrap();
+        f.target.preparation_id = ready.download().preparation_id;
+        let cancel = CancellationToken::new();
+        let mut walks = JoinSet::new();
+        assert!(
+            !request(&f, &cancel, &mut walks).await,
+            "armed a callback to our own UDP listener"
+        );
+        assert!(
+            f.core
+                .ed2k_transfers
+                .pending_direct_callback_hashes(f.target.token, f.target.hash)
+                .is_empty()
+        );
+        assert!(
+            f.core
+                .ed2k_transfers
+                .claim_direct_callback(local, user_hash)
+                .unwrap()
+                .cancel()
+        );
+
+        f.source = (*alternate).clone();
+        assert!(request(&f, &cancel, &mut walks).await);
+        assert!(walks.is_empty());
+        let (reply, _) = packet(&f.receiver).await;
+        let KadPacket::CallbackReq(callback) = reply else {
+            panic!("expected the Buddy without waiting out the direct ticket");
+        };
+        assert_eq!(callback.tcp_port, f.source.tcp_port);
+        node.close_transport();
+        reader.abort();
+    }
+}
+
+#[tokio::test]
 async fn direct_callback_rejects_a_replaced_address_before_dispatch() {
     let mut f = callback_fixture().await;
     f.source.obfuscation_options = Some(0x08);

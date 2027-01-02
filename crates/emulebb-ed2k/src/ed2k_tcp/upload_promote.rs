@@ -172,14 +172,20 @@ impl UploadPromoteDriver {
         // WHY: arming binds the permit to one route. Exclude unusable UDP before
         // that point so the exact shared server can still serve this waiter.
         // The sender rechecks reachability after arming, without a second send.
+        let callback = self
+            .reachability
+            .callback_endpoint(self.hello_identity.tcp_port);
         let udp_allowed = DirectCallbackSender::obfuscation_mode(
             self.hello_identity.connect_options,
             permit.peer.connect_options,
             permit.peer.user_hash,
-            self.reachability.get().is_some(),
+            callback.public_ip().is_some(),
         )
         .is_some();
-        let action = plan_upload_callback(&permit.peer, routes, udp_allowed);
+        let sender = DirectCallbackSender::new(self.dht.clone(), callback);
+        let action = plan_upload_callback(&permit.peer, routes, |dest| {
+            udp_allowed && sender.can_target(dest)
+        });
         if action == UploadCallbackAction::Unavailable
             && !routes.we_are_firewalled
             && permit
@@ -236,7 +242,8 @@ impl UploadPromoteDriver {
                 if self.share_direct_callback(endpoint, &permit).await {
                     return;
                 }
-                self.dispatch_direct_callback(endpoint, permit).await;
+                self.dispatch_direct_callback(sender, endpoint, permit)
+                    .await;
             }
             UploadCallbackAction::Server {
                 endpoint,
@@ -410,6 +417,7 @@ impl UploadPromoteDriver {
 
     async fn dispatch_direct_callback(
         &self,
+        sender: DirectCallbackSender,
         endpoint: SocketAddr,
         permit: Ed2kUploadCallbackPermit,
     ) {
@@ -426,12 +434,8 @@ impl UploadPromoteDriver {
             }
             return;
         };
-        let callback = self
-            .reachability
-            .callback_endpoint(self.hello_identity.tcp_port);
         let cancel = permit.cancellation_token();
         let cancel_on_drop = cancel.clone().drop_guard();
-        let sender = DirectCallbackSender::new(self.dht.clone(), callback);
         let outcome = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
@@ -670,7 +674,7 @@ enum UploadCallbackAction {
 fn plan_upload_callback(
     peer: &Ed2kUploadPeerIdentity,
     routes: UploadCallbackRouteSnapshot,
-    udp_allowed: bool,
+    udp_allowed: impl FnOnce(SocketAddr) -> bool,
 ) -> UploadCallbackAction {
     let Some(client_id) = peer
         .client_id
@@ -681,9 +685,9 @@ fn plan_upload_callback(
     if routes.we_are_firewalled {
         return UploadCallbackAction::Unavailable;
     }
-    if udp_allowed
-        && peer.supports_direct_udp_callback
+    if peer.supports_direct_udp_callback
         && let Some(endpoint) = direct_callback_endpoint(peer)
+        && udp_allowed(endpoint)
     {
         return UploadCallbackAction::DirectUdp { endpoint };
     }
@@ -799,7 +803,7 @@ mod tests {
                     we_are_firewalled: false,
                     shared_server: None,
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::DirectUdp {
                 endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 41000)
@@ -818,7 +822,7 @@ mod tests {
                     we_are_firewalled: false,
                     shared_server: None,
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::Unavailable
         );
@@ -833,12 +837,12 @@ mod tests {
             shared_server: None,
         };
         assert_eq!(
-            plan_upload_callback(&peer, routes, true),
+            plan_upload_callback(&peer, routes, |_| true),
             UploadCallbackAction::Unavailable
         );
         let peer_zero = low_id_waiter(true, Some(0));
         assert_eq!(
-            plan_upload_callback(&peer_zero, routes, true),
+            plan_upload_callback(&peer_zero, routes, |_| true),
             UploadCallbackAction::Unavailable
         );
     }
@@ -858,7 +862,7 @@ mod tests {
                         session_generation: 7,
                     }),
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::Unavailable
         );
@@ -879,7 +883,7 @@ mod tests {
                         session_generation: 7,
                     }),
                 },
-                true
+                |_| true
             ),
             UploadCallbackAction::DirectUdp { .. }
         ));
@@ -898,7 +902,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            plan_upload_callback(&peer, routes, true),
+            plan_upload_callback(&peer, routes, |_| true),
             UploadCallbackAction::Server {
                 endpoint: server,
                 session_generation: 7,
@@ -908,13 +912,13 @@ mod tests {
 
         peer.server_endpoint = Some(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 9), 4661)));
         assert_eq!(
-            plan_upload_callback(&peer, routes, true),
+            plan_upload_callback(&peer, routes, |_| true),
             UploadCallbackAction::Unavailable
         );
         peer.supports_direct_udp_callback = true;
         peer.udp_port = Some(41000);
         assert_eq!(
-            plan_upload_callback(&peer, routes, false),
+            plan_upload_callback(&peer, routes, |_| false),
             UploadCallbackAction::Unavailable
         );
     }

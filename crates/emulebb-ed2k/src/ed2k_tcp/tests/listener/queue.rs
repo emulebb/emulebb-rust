@@ -556,6 +556,7 @@ mod packet_pressure;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallbackPath {
     Direct,
+    Reflected,
     Buddy,
     PendingDirect,
     ServerDownload,
@@ -598,6 +599,11 @@ async fn direct_callback_for_download_also_promotes_only_the_matching_waiter() {
 #[tokio::test]
 async fn optional_low_id_callback_survives_address_loss_and_claims_at_hello() {
     check_low_id_upload_callback(0, 0, CallbackPath::Direct).await;
+}
+
+#[tokio::test]
+async fn reflected_callback_preserves_the_upload_waiters_shared_server_route() {
+    check_low_id_upload_callback(0, 0, CallbackPath::Reflected).await;
 }
 
 #[tokio::test]
@@ -988,7 +994,13 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
                 .commit()
         );
     }
-    reachability_lease.retire();
+    if path == CallbackPath::Reflected {
+        let writer = reachability_lease.writer();
+        writer.set_fallback_public_ip(test_bind_ip());
+        writer.set_peer_confirmed_udp_port(callback_hello.udp_port);
+    } else {
+        reachability_lease.retire();
+    }
     runtime
         .transfer_runtime
         .release_upload_session(&active)
@@ -1046,14 +1058,14 @@ async fn check_low_id_upload_callback(local_required: u8, peer_required: u8, pat
         );
         return;
     }
-    if required && !via_buddy {
+    if path == CallbackPath::Reflected || (required && !via_buddy) {
         assert_eq!(workers.len(), 1);
         let command = tokio::time::timeout(
             Duration::from_secs(5),
             server_inbox.confirm_callback_for_test(),
         )
         .await
-        .expect("required UDP obfuscation unavailable, expected shared server callback");
+        .expect("unusable direct route, expected shared server callback");
         assert_eq!(command, (shared_server, 7, callback_hello.client_id));
         workers.join_next().await.unwrap().unwrap();
         assert_eq!(

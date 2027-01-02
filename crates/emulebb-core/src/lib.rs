@@ -3357,7 +3357,11 @@ impl EmulebbCore {
                 continue;
             }
             let dest = SocketAddr::new(IpAddr::V4(source.ip), source_udp_port);
-            if !self.admit_callback_source(target, source).await {
+            // Leave the independent Buddy route eligible without reserving
+            // a direct ticket or charging the peer's callback cooldown.
+            if !direct_callback.can_target(dest)
+                || !self.admit_callback_source(target, source).await
+            {
                 continue;
             }
             let callback_download = target.download_for_source(source);

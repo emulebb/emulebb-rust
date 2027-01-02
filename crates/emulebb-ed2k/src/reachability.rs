@@ -323,8 +323,14 @@ impl CallbackEndpoint {
     }
 
     pub fn is_current(&self) -> bool {
-        let (address, grant, _) = self.reader.callback_binding();
-        (address, grant) == (self.address, self.grant)
+        self.current_snapshot().is_some()
+    }
+
+    /// Read the live UDP assignment with the same address and TCP revision
+    /// check as the callback ticket. A UDP renewal alone keeps the ticket valid.
+    pub(crate) fn current_snapshot(&self) -> Option<ReachabilitySnapshot> {
+        let (address, grant, snapshot) = self.reader.callback_binding();
+        ((address, grant) == (self.address, self.grant)).then_some(snapshot)
     }
 
     /// The server supplies its own public IP during login. Only a change

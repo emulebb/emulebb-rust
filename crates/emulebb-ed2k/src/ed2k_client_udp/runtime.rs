@@ -1155,17 +1155,7 @@ async fn handle_inbound_datagram(
                 }
             }
             ReaskInboundOutcome::DirectCallbackReq { req, from } => {
-                if raise_direct_callback_event(events, req, from) {
-                    (
-                        ClientUdpDumpOutcome::Accepted,
-                        Some("direct_callback_raised".to_string()),
-                    )
-                } else {
-                    (
-                        ClientUdpDumpOutcome::Dropped,
-                        Some("direct_callback_not_delivered".to_string()),
-                    )
-                }
+                raise_direct_callback_event(events, req, from, &our_user_hash)
             }
             ReaskInboundOutcome::PortTest { from } => {
                 if acknowledge_port_test(port_test_registry, from) {
@@ -1218,17 +1208,7 @@ fn handle_reask_disabled_datagram(
     match classify_inbound_reask_datagram(data, from_v4.ip().octets(), &our_user_hash, udp_version)
     {
         Ok(InboundReaskMessage::DirectCallbackReq(req)) => {
-            if raise_direct_callback_event(events, req, from) {
-                (
-                    ClientUdpDumpOutcome::Accepted,
-                    Some("direct_callback_raised".to_string()),
-                )
-            } else {
-                (
-                    ClientUdpDumpOutcome::Dropped,
-                    Some("direct_callback_not_delivered".to_string()),
-                )
-            }
+            raise_direct_callback_event(events, req, from, &our_user_hash)
         }
         Ok(InboundReaskMessage::PortTest) => {
             if acknowledge_port_test(port_test_registry, from) {
@@ -1289,13 +1269,20 @@ fn raise_direct_callback_event(
     events: &ReaskEventSender,
     req: super::codec::DirectCallbackReq,
     from: SocketAddr,
-) -> bool {
-    // We have no TCP-connect / hello-identity / firewalled-verdict state here,
-    // so raise an event for core to gate (Kademlia::IsRunning() &&
-    // IsFirewalled()) and connect out (oracle ClientUDPSocket.cpp
-    // OP_DIRECTCALLBACKREQ -> TryToConnectOrDelete). IPv4-only: a non-V4
-    // requester can never be a client source, so it is dropped.
-    if let SocketAddr::V4(v4) = from {
+    our_user_hash: &[u8; 16],
+) -> (ClientUdpDumpOutcome, Option<String>) {
+    // A hairpin or a stale mapping can return our own request under a
+    // different source address. Reject it before charging any callback work.
+    if &req.user_hash == our_user_hash {
+        trace!("ed2k client udp: dropping reflected OP_DIRECTCALLBACKREQ from {from}");
+        return (
+            ClientUdpDumpOutcome::Dropped,
+            Some("direct_callback_self".into()),
+        );
+    }
+    // Core gates the connect-out on Kad and the firewall verdict
+    // (ClientUDPSocket.cpp OP_DIRECTCALLBACKREQ -> TryToConnectOrDelete).
+    let raised = if let SocketAddr::V4(v4) = from {
         trace!(
             "ed2k client udp: inbound OP_DIRECTCALLBACKREQ from {from} \
              (tcp_port={}); raising connect-out event",
@@ -1312,6 +1299,17 @@ fn raise_direct_callback_event(
     } else {
         trace!("ed2k client udp: dropping OP_DIRECTCALLBACKREQ from non-IPv4 requester {from}");
         false
+    };
+    if raised {
+        (
+            ClientUdpDumpOutcome::Accepted,
+            Some("direct_callback_raised".into()),
+        )
+    } else {
+        (
+            ClientUdpDumpOutcome::Dropped,
+            Some("direct_callback_not_delivered".into()),
+        )
     }
 }
 

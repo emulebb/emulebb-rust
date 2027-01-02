@@ -1253,6 +1253,34 @@ fn refused_registration_keeps_lease_with_tcp_caller() {
 }
 
 #[test]
+fn reflected_callback_never_schedules_a_tcp_return_to_our_identity() {
+    use crate::ed2k_client_udp::codec::OP_DIRECTCALLBACKREQ;
+    use crate::ed2k_client_udp_obfuscation::obfuscate_client_udp_with;
+    use crate::port_test::PortTestRegistry;
+
+    let requester = std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 4672);
+    let our_hash = [0x10; 16];
+    let mut plain = vec![0xc5, OP_DIRECTCALLBACKREQ];
+    plain.extend_from_slice(&4662_u16.to_le_bytes());
+    plain.extend_from_slice(&our_hash);
+    plain.push(0x01);
+    let keyed = obfuscate_client_udp_with(&our_hash, requester.ip().octets(), &plain, 0x1357, 0x40);
+    for datagram in [plain, keyed] {
+        let (events, mut rx) = reask_event_channel();
+        let disposition = handle_reask_disabled_datagram(
+            &events,
+            &PortTestRegistry::new(),
+            our_hash,
+            4,
+            &datagram,
+            requester.into(),
+        );
+        assert!(rx.try_recv().is_err(), "reflected an outgoing callback");
+        assert_eq!(disposition.0, ClientUdpDumpOutcome::Dropped);
+    }
+}
+
+#[test]
 fn inbound_direct_callback_req_raises_connect_out_event_when_reask_is_disabled() {
     use crate::ed2k_client_udp::codec::OP_DIRECTCALLBACKREQ;
     use crate::ed2k_client_udp_obfuscation::obfuscate_client_udp_with;
