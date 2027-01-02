@@ -439,7 +439,8 @@ class ReleasePreflightTests(unittest.TestCase):
                                       "LD_LIBRARY_PATH": "/hosted/libraries"}),
               patch.object(PREFLIGHT.subprocess, "run") as process,
               patch.object(PREFLIGHT, "verify_windows_profile_import_cases") as verify):
-            process.return_value.stdout = json.dumps(names)
+            process.return_value.stdout = json.dumps({"names": names, "schema": 162})
+            verify.return_value = 162
             PREFLIGHT.check_windows_profile_import_collection(source, harness, contract)
             verify.assert_called_once_with(source, names)
 
@@ -470,13 +471,19 @@ class ReleasePreflightTests(unittest.TestCase):
             suite = harness / path
             suite.parent.mkdir(parents=True)
             (harness / "pytest.ini").write_text(
-                "[pytest]\nmarkers = native\naddopts = -ra -m 'not native'\n", encoding="utf-8")
+                "[pytest]\npythonpath = .\nmarkers = native\naddopts = -ra -m 'not native'\n", encoding="utf-8")
+            metadata = harness / "emule_test_harness/rust_metadata.py"
+            metadata.parent.mkdir()
+            (metadata.parent / "__init__.py").touch()
 
-            def collect(target: int, latest_fixture: int) -> None:
+            def collect(target: int, latest_fixture: int, declared: int | None = None) -> None:
+                fixture = target if declared is None else declared
+                metadata.write_text(f"UPGRADE_FIXTURE_SCHEMA = {fixture!r}\n", encoding="utf-8")
                 schema.write_text(f"pub const SCHEMA_VERSION: i64 = {target};\n", encoding="utf-8")
                 profiles = ["current", *(f"schema-{n}" for n in range(latest_fixture, 148, -1)), "published-nightly"]
                 suite.write_text(
                     "import pytest\n"
+                    "from emule_test_harness import rust_metadata\n"
                     "@pytest.mark.native\n"
                     "@pytest.mark.skipif(True, reason='Windows only')\n"
                     "@pytest.mark.parametrize('flavor', ['stock', 'mfc'])\n"
@@ -491,6 +498,11 @@ class ReleasePreflightTests(unittest.TestCase):
             for flavor in ("stock", "mfc"):
                 self.assertIn(f"schema-154-{flavor}", str(caught.exception))
             collect(155, 154)
+            with self.assertRaisesRegex(RuntimeError, "schema 162.*Expected 30 cases, got 26"):
+                collect(162, 159, 160)
+            with self.assertRaisesRegex(RuntimeError, "fixtures require schema 160, selected Rust writes 162"):
+                collect(162, 161, 160)
+            collect(162, 161)
             self.assertFalse((harness / ".pytest_cache").exists())
             self.assertFalse((suite.parent / "__pycache__").exists())
 

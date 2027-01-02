@@ -1106,8 +1106,8 @@ def required_windows_profile_import_cases(target: int) -> set[str]:
     return {f"{test}[{profile}-{flavor}]" for profile in profiles for flavor in ("stock", "mfc")}
 
 
-def verify_windows_profile_import_cases(source_root: Path, names: Sequence[str]) -> None:
-    """Apply the same case requirements to early collection and the final Windows report."""
+def verify_windows_profile_import_cases(source_root: Path, names: Sequence[str]) -> int:
+    """Check the exact import cases at collection and after execution, returning their target schema."""
     target = metadata_schema_version((source_root / METADATA_SCHEMA_PATH).read_text(encoding="utf-8"))
     required = required_windows_profile_import_cases(target)
     observed = Counter(names)
@@ -1120,6 +1120,7 @@ def verify_windows_profile_import_cases(source_root: Path, names: Sequence[str])
             f"Missing {missing}, unexpected {unexpected}, duplicates {duplicates}. "
             "Check the pinned Harness profile fixtures against the selected Rust source."
         )
+    return target
 
 
 def verify_windows_profile_imports(report: Path, source_root: Path) -> None:

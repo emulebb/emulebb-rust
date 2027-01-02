@@ -179,6 +179,7 @@ def check_windows_profile_import_collection(source: Path, harness: Path, contrac
     script = """
 from contextlib import redirect_stdout
 import json
+from pathlib import Path
 import sys
 
 import pytest
@@ -192,7 +193,10 @@ with redirect_stdout(sys.stderr):
     status = pytest.main(sys.argv[1:], plugins=[cases])
 if status:
     raise SystemExit(status)
-print(json.dumps(cases.names))
+metadata = sys.modules.get("emule_test_harness.rust_metadata")
+if metadata is None or Path(metadata.__file__).resolve() != Path.cwd() / "emule_test_harness/rust_metadata.py":
+    raise RuntimeError("Profile collection must use the selected Harness metadata module")
+print(json.dumps({"names": cases.names, "schema": metadata.UPGRADE_FIXTURE_SCHEMA}))
 """
     inherited = {"PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
                  "LD_LIBRARY_PATH",
@@ -204,10 +208,15 @@ print(json.dumps(cases.names))
         sys.executable, "-I", "-B", "-c", script, "-p", "no:cacheprovider", "--collect-only", "-m", "native",
         WINDOWS_PROFILE_IMPORT_TEST,
     ], cwd=harness, check=True, env=environment, stdout=subprocess.PIPE, text=True, timeout=60)
-    names = json.loads(result.stdout)
+    report = json.loads(result.stdout)
+    names = report.get("names") if isinstance(report, dict) else None
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
         raise RuntimeError("Expected a list of Windows profile import case names from pytest")
-    verify_windows_profile_import_cases(source, names)
+    target = verify_windows_profile_import_cases(source, names)
+    fixture = report.get("schema")
+    if type(fixture) is not int or fixture != target:
+        raise RuntimeError(f"Profile fixtures require schema {fixture}, selected Rust writes {target}")
+    print(f"Verified {len(names)} Windows profile import cases for schema {target} (collection only).")
 
 
 def builder_module(builder: Path, name: str):

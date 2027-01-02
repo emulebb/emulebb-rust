@@ -53,7 +53,8 @@ class RestContractPreflightTests(unittest.TestCase):
                 f"harness_sha={pins['emulebb-build-tests']}",
                 f"tooling_sha={pins['emulebb-tooling']}",
             ])
-            with patch.object(REST, "check_openapi_routes") as dispatch:
+            with (patch.object(REST, "check_openapi_routes") as dispatch,
+                  patch.object(REST, "check_windows_profile_import_collection") as profiles):
                 with self.assertRaisesRegex(RuntimeError, "REST Harness checkout does not exist"):
                     REST.check_pinned_contract(source, root / "missing", tooling)
                 write_manifest("0" * 40, digest)
@@ -63,7 +64,12 @@ class RestContractPreflightTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "OpenAPI digest differs"):
                     REST.check_pinned_contract(source, harness, tooling)
                 dispatch.assert_not_called()
+                profiles.assert_not_called()
 
                 write_manifest(pins["emulebb-build-tests"], digest)
                 REST.check_pinned_contract(source, harness, tooling)
                 dispatch.assert_called_once_with(source, harness, contract)
+                profiles.assert_called_once_with(source, harness, contract)
+                profiles.side_effect = RuntimeError("stale profile fixtures")
+                with self.assertRaisesRegex(RuntimeError, "stale profile fixtures"):
+                    REST.check_pinned_contract(source, harness, tooling)

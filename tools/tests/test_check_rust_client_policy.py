@@ -411,6 +411,7 @@ class TestRequiredCiGates(unittest.TestCase):
             ("rest-skipped", "check_rest_contract"), ("no-history", "release.yml validator"),
             ("missing-workspace", "hosted Harness workspace"),
             ("missing-validator-deps", "requirements-release-preflight.txt"),
+            ("missing-profile-test", "pinned profile suite"), ("missing-pytest-config", "pinned profile suite"),
         ):
             with self.subTest(fault=fault):
                 gates = CHECKER.load_workflow_yaml((workflows / "ci-preflight.yml").read_bytes())
@@ -434,6 +435,11 @@ class TestRequiredCiGates(unittest.TestCase):
                     del steps[-2]["with"]["fetch-depth"]
                 elif fault == "missing-workspace":
                     del contracts["jobs"]["contracts"]["env"]["EMULEBB_WORKSPACE_ROOT"]
+                elif fault in ("missing-profile-test", "missing-pytest-config"):
+                    files = next(step["with"] for step in steps
+                                 if step.get("with", {}).get("repository") == "emulebb/emulebb-build-tests")
+                    name = "/pyproject.toml" if fault == "missing-pytest-config" else "/tests/python/test_profile_import_job.py"
+                    files["sparse-checkout"] = files["sparse-checkout"].replace(name, "")
                 elif fault == "missing-validator-deps":
                     install = next(step for step in steps if "pip install" in step.get("run", ""))
                     install["run"] = "python -m pip install -r tools/requirements-ci.txt"

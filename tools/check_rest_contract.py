@@ -1,4 +1,4 @@
-"""Bind the host CI REST inventory check to the source manifest and exact inputs."""
+"""Bind the REST inventory and profile fixtures to the exact CI inputs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from check_release_preflight import check_openapi_digest, check_openapi_routes
+from check_release_preflight import check_openapi_digest, check_openapi_routes, check_windows_profile_import_collection
 from release_publish import ROOT, checked_checkout
 from rest_ci_replay import source_inputs
 
@@ -33,6 +33,8 @@ def check_pinned_contract(source: Path, harness: Path, tooling: Path) -> None:
         flush=True,
     )
     check_openapi_routes(source, harness, contract)
+    # These same pins supply the Windows import suite. Reject stale fixtures before compiling.
+    check_windows_profile_import_collection(source, harness, contract)
 
 
 def main() -> int:
@@ -50,7 +52,7 @@ def main() -> int:
         else:
             check_pinned_contract(source, args.harness, args.tooling)
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print(f"REST contract preflight: {error}", file=sys.stderr)
+        print(f"REST and profile contract preflight: {error}", file=sys.stderr)
         return 1
     return 0
 

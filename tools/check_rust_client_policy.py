@@ -783,6 +783,13 @@ def check_source_contracts(preflight_jobs: dict, contracts_text: str | None) -> 
         refs = [step["with"].get("ref") for step in checkouts if step.get("with", {}).get("repository") == f"emulebb/{repo}"]
         if refs != [pins[repo]] or not isinstance(refs[0], str) or not re.fullmatch(r"[0-9a-f]{40}", refs[0]):
             errors.append(f"shared preflight must use literal checkout refs matching the Rust REST manifest pins for {repo}")
+    harness = next((step["with"] for step in checkouts
+                    if step.get("with", {}).get("repository") == "emulebb/emulebb-build-tests"), {})
+    profile_files = {"/pyproject.toml", "/emule_test_harness/", "/" + WINDOWS_PROFILE_IMPORT_TEST.split("::")[0]}
+    selected = harness.get("sparse-checkout")
+    if (not isinstance(selected, str) or not profile_files.issubset(selected.splitlines())
+            or harness.get("sparse-checkout-cone-mode") is not False):
+        errors.append("shared preflight must check out the pinned profile suite and its pytest configuration")
     return errors
 
 
